@@ -21,28 +21,50 @@
 //! Note: Even fresh requests may be linkable via metadata (e.g. client IP, request timing),
 //! but request reuse makes correlation trivial for the relay.
 
+#[cfg(feature = "v2-ohttp")]
+use bitcoin::hashes::sha256;
+#[cfg(feature = "v2-ohttp")]
+use bitcoin::hashes::Hash;
+#[cfg(feature = "v2-ohttp")]
 use bitcoin::Address;
 pub use error::{CreateRequestError, DecapsulationError};
+#[cfg(feature = "v2-ohttp")]
 use error::{InternalCreateRequestError, InternalDecapsulationError};
-use ohttp::ClientResponse;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "v2-ohttp")]
 pub use session::{
     replay_event_log, replay_event_log_async, SessionEvent, SessionHistory, SessionOutcome,
     SessionStatus,
 };
 
+#[cfg(feature = "v2-ohttp")]
 use super::error::BuildSenderError;
 use super::*;
+#[cfg(feature = "v2-ohttp")]
+use crate::core::uri::PjUri;
+#[cfg(feature = "v2-ohttp")]
 use crate::core::Url;
+#[cfg(feature = "v2-ohttp")]
 use crate::error::{InternalReplayError, ReplayError};
-use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
-use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse};
+#[cfg(feature = "v2-ohttp")]
+use crate::hpke::decrypt_message_b;
+#[cfg(feature = "v2-ohttp")]
+use crate::hpke::{encrypt_message_a, HpkeSecretKey};
+#[cfg(feature = "v2-ohttp")]
+use crate::ohttp::OhttpResponse;
+#[cfg(feature = "v2-ohttp")]
+use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res};
+#[cfg(feature = "v2-ohttp")]
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
+#[cfg(feature = "v2-ohttp")]
 use crate::uri::v2::PjParam;
-use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
+#[cfg(feature = "v2-ohttp")]
+use crate::uri::ShortId;
+#[cfg(feature = "v2-ohttp")]
+use crate::{HpkeKeyPair, IntoUrl, Request};
 
 mod error;
 mod session;
@@ -52,6 +74,7 @@ mod session;
 /// This is because all communications with the receiver are end-to-end authenticated. So a
 /// malicious man in the middle can't substitute outputs, only the receiver can.
 /// The receiver can always choose not to substitute outputs, however.
+#[cfg(feature = "v2-ohttp")]
 #[derive(Clone)]
 pub struct SenderBuilder {
     pj_param: crate::uri::v2::PjParam,
@@ -59,6 +82,7 @@ pub struct SenderBuilder {
     psbt_ctx_builder: PsbtContextBuilder,
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl SenderBuilder {
     /// Prepare the context from which to make Sender requests
     ///
@@ -76,6 +100,7 @@ impl SenderBuilder {
         since = "1.1.0",
         note = "panics on v1 payjoin URIs; match on the URI's `PjParam` and use `SenderBuilder::from_parts`"
     )]
+    #[cfg(feature = "std")]
     pub fn new(psbt: Psbt, uri: PjUri) -> Self {
         match uri.extras().pj_param() {
             #[cfg(feature = "v1")]
@@ -231,6 +256,7 @@ impl<S: sealed::State> State for S {}
 /// changes/checks in the current typestate and move to the next one. For more information on the
 /// typestate pattern, see
 /// [The Typestate Pattern in Rust](https://cliffle.com/blog/rust-typestate/).
+#[cfg(feature = "v2-ohttp")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sender<State> {
     /// Data associated with the current state of the sender.
@@ -238,6 +264,7 @@ pub struct Sender<State> {
     pub(crate) session_context: SessionContext,
 }
 
+#[cfg(feature = "v2-ohttp")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionContext {
     /// The endpoint in the Payjoin URI
@@ -248,6 +275,7 @@ pub struct SessionContext {
     pub(crate) reply_key: HpkeSecretKey,
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl SessionContext {
     fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
         let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
@@ -266,21 +294,25 @@ impl SessionContext {
     }
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl<State> core::ops::Deref for Sender<State> {
     type Target = State;
 
     fn deref(&self) -> &Self::Target { &self.state }
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl<State> core::ops::DerefMut for Sender<State> {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl<State> Sender<State> {
     /// The endpoint in the Payjoin URI
     pub fn endpoint(&self) -> String { self.session_context.pj_param.endpoint().to_string() }
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl<S: State> Sender<S> {
     /// Cancel the Payjoin session and return pending fallback handling.
     ///
@@ -308,6 +340,7 @@ impl<S: State> Sender<S> {
 ///
 /// This provides type erasure for the send session state, allowing the session to be replayed
 /// and the state to be updated with the next event over a uniform interface.
+#[cfg(feature = "v2-ohttp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendSession {
     WithReplyKey(Sender<WithReplyKey>),
@@ -316,6 +349,7 @@ pub enum SendSession {
     Closed(SessionOutcome),
 }
 
+#[cfg(feature = "v2-ohttp")]
 impl SendSession {
     fn new(session_context: SessionContext) -> Self {
         SendSession::WithReplyKey(Sender { state: WithReplyKey, session_context })
@@ -378,6 +412,7 @@ pub struct WithReplyKey;
 /// Directory: build a request with [`Sender<WithReplyKey>::create_v2_post_request`], then pass
 /// the response to [`Sender<WithReplyKey>::process_response`] to advance to
 /// [`Sender<PollingForProposal>`].
+#[cfg(feature = "v2-ohttp")]
 impl Sender<WithReplyKey> {
     fn new(pj_param: PjParam, psbt_ctx: PsbtContext) -> Self {
         Sender {
@@ -403,6 +438,7 @@ impl Sender<WithReplyKey> {
         &self,
         ohttp_relay: impl IntoUrl,
     ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        #[cfg(feature = "std")]
         if self.session_context.pj_param.expiration().elapsed() {
             return Err(InternalCreateRequestError::Expired(
                 self.session_context.pj_param.expiration(),
@@ -418,8 +454,21 @@ impl Sender<WithReplyKey> {
             self.session_context.psbt_ctx.fee_contribution,
             self.session_context.psbt_ctx.min_fee_rate,
         )?;
-        let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
-        Ok((request, OhttpResponse::new(ohttp_ctx)))
+
+        #[cfg(all(feature = "std", feature = "v2-ohttp"))]
+        {
+            let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
+            Ok((request, ohttp_ctx))
+        }
+
+        #[cfg(not(all(feature = "std", feature = "v2-ohttp")))]
+        {
+            let _ = (ohttp_relay, body);
+            return Err(InternalCreateRequestError::Implementation(
+                crate::error::ImplementationError::std_required(),
+            )
+            .into());
+        }
     }
 
     /// Process the Payjoin directory response to the posted Original PSBT.
@@ -434,26 +483,48 @@ impl Sender<WithReplyKey> {
         self,
         response: &[u8],
         post_ctx: OhttpResponse,
-    ) -> MaybeFatalTransition<SessionEvent, Sender<PollingForProposal>, DecapsulationError, (), Self>
-    {
-        match process_post_res(response, post_ctx.into_inner()) {
-            Ok(()) => {}
-            Err(e) =>
-                if e.is_fatal() {
-                    return MaybeFatalTransition::fatal(
-                        SessionEvent::Closed(SessionOutcome::Aborted),
-                        InternalDecapsulationError::DirectoryResponse(e).into(),
-                    );
-                } else {
-                    return MaybeFatalTransition::transient(
-                        InternalDecapsulationError::DirectoryResponse(e).into(),
-                        self,
-                    );
-                },
+    ) -> MaybeFatalTransition<
+        SessionEvent,
+        Sender<PollingForProposal>,
+        DecapsulationError,
+        (),
+        Sender<WithReplyKey>,
+    > {
+        let current_state = self.clone();
+        #[cfg(all(feature = "std", feature = "v2-ohttp"))]
+        {
+            match process_post_res(response, post_ctx.into_inner()) {
+                Ok(()) => {}
+                Err(e) =>
+                    if e.is_fatal() {
+                        return MaybeFatalTransition::fatal(
+                            SessionEvent::Closed(SessionOutcome::Aborted),
+                            InternalDecapsulationError::DirectoryResponse(e).into(),
+                        );
+                    } else {
+                        return MaybeFatalTransition::transient(
+                            InternalDecapsulationError::DirectoryResponse(e).into(),
+                            current_state,
+                        );
+                    },
+            }
+
+            let sender =
+                Sender { state: PollingForProposal, session_context: self.session_context };
+            MaybeFatalTransition::success(SessionEvent::PostedOriginalPsbt(), sender)
         }
 
-        let sender = Sender { state: PollingForProposal, session_context: self.session_context };
-        MaybeFatalTransition::success(SessionEvent::PostedOriginalPsbt(), sender)
+        #[cfg(not(all(feature = "std", feature = "v2-ohttp")))]
+        {
+            let _ = (response, post_ctx);
+            return MaybeFatalTransition::fatal(
+                SessionEvent::Closed(SessionOutcome::Aborted),
+                InternalDecapsulationError::Implementation(
+                    crate::error::ImplementationError::std_required(),
+                )
+                .into(),
+            );
+        }
     }
 
     pub(crate) fn apply_polling_for_proposal(self) -> SendSession {
@@ -464,11 +535,12 @@ impl Sender<WithReplyKey> {
     }
 }
 
+#[cfg(all(feature = "std", feature = "v2-ohttp"))]
 pub(crate) fn extract_request(
     session_context: &SessionContext,
     ohttp_relay: impl IntoUrl,
     body: Vec<u8>,
-) -> Result<(Request, ClientResponse), CreateRequestError> {
+) -> Result<(Request, OhttpResponse), CreateRequestError> {
     let body = encrypt_message_a(
         body,
         HpkeKeyPair::from_secret_key(&session_context.reply_key).public_key(),
@@ -486,9 +558,10 @@ pub(crate) fn extract_request(
     let full_relay_url = session_context.full_relay_url(ohttp_relay)?;
     tracing::debug!("ohttp_relay_url: {full_relay_url:?}");
     let request = Request::new_v2(&full_relay_url, &body);
-    Ok((request, ohttp_ctx))
+    Ok((request, OhttpResponse::new(ohttp_ctx)))
 }
 
+#[cfg(feature = "v2-ohttp")]
 pub(crate) fn serialize_v2_body(
     psbt: &Psbt,
     output_substitution: OutputSubstitution,
@@ -512,7 +585,8 @@ pub(crate) fn serialize_v2_body(
 pub struct PollingForProposal;
 
 impl ResponseError {
-    fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+    #[cfg(not(feature = "v2"))]
+    fn from_slice_v2(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let trimmed_bytes = bytes.split(|&byte| byte == 0).next().unwrap_or(bytes);
         let value: serde_json::Value = serde_json::from_slice(trimmed_bytes)?;
         Ok(ResponseError::from_json(value))
@@ -527,6 +601,7 @@ impl ResponseError {
 /// [`Sender<PollingForProposal>::process_response`] until it yields the Payjoin proposal
 /// PSBT, validated against the Original PSBT, and closes the session. The sender then signs
 /// and finalizes that PSBT and broadcasts the resulting transaction.
+#[cfg(feature = "v2-ohttp")]
 impl Sender<PollingForProposal> {
     /// Construct an OHTTP Encapsulated HTTP GET request for the Proposal PSBT
     pub fn create_poll_request(
@@ -540,8 +615,12 @@ impl Sender<PollingForProposal> {
             .into());
         }
 
-        let mailbox = crate::uri::ShortId::from(
-            HpkeKeyPair::from_secret_key(&self.session_context.reply_key).public_key(),
+        // TODO unify with receiver's fn short_id_from_pubkey
+        use crate::ohttp::ohttp_encapsulate;
+        let hash = sha256::Hash::hash(
+            &HpkeKeyPair::from_secret_key(&self.session_context.reply_key)
+                .public_key()
+                .to_compressed_bytes(),
         );
         let url = Url::parse(self.session_context.pj_param.endpoint().as_str())
             .expect("Could not parse url")
@@ -587,71 +666,91 @@ impl Sender<PollingForProposal> {
         Sender<PollingForProposal>,
         ResponseError,
     > {
-        let body = match process_get_res(response, ohttp_ctx.into_inner()) {
-            Ok(Some(body)) => body,
-            Ok(None) => return MaybeSuccessTransitionWithNoResults::no_results(self),
-            Err(e) =>
-                if e.is_fatal() {
-                    return MaybeSuccessTransitionWithNoResults::fatal(
-                        SessionEvent::Closed(SessionOutcome::Aborted),
-                        InternalDecapsulationError::DirectoryResponse(e).into(),
-                    );
-                } else {
-                    return MaybeSuccessTransitionWithNoResults::transient(
-                        InternalDecapsulationError::DirectoryResponse(e).into(),
-                        self,
-                    );
-                },
-        };
-
-        let body = match decrypt_message_b(
-            &body,
-            self.session_context.pj_param.receiver_pubkey().clone(),
-            &self.session_context.reply_key,
-        ) {
-            Ok(body) => body,
-            Err(e) =>
-                return MaybeSuccessTransitionWithNoResults::fatal(
-                    SessionEvent::Closed(SessionOutcome::Aborted),
-                    InternalDecapsulationError::Hpke(e).into(),
-                ),
-        };
-
-        if let Ok(resp_err) = ResponseError::from_slice(&body) {
+        #[cfg(not(all(feature = "std", feature = "v2-ohttp")))]
+        {
+            let _ = (response, ohttp_ctx);
             return MaybeSuccessTransitionWithNoResults::fatal(
                 SessionEvent::Closed(SessionOutcome::Aborted),
-                resp_err,
+                InternalDecapsulationError::Implementation(
+                    crate::error::ImplementationError::std_required(),
+                )
+                .into(),
             );
         }
 
-        let proposal = match Psbt::deserialize(&body) {
-            Ok(proposal) => proposal,
-            Err(e) =>
-                return MaybeSuccessTransitionWithNoResults::fatal(
-                    SessionEvent::Closed(SessionOutcome::Aborted),
-                    InternalProposalError::Psbt(e).into(),
-                ),
-        };
-        let processed_proposal =
-            match self.session_context.psbt_ctx.clone().process_proposal(proposal) {
-                Ok(processed_proposal) => processed_proposal,
+        #[cfg(all(feature = "std", feature = "v2-ohttp"))]
+        {
+            let body = match process_get_res(response, ohttp_ctx.into_inner()) {
+                Ok(Some(body)) => body,
+                Ok(None) => return MaybeSuccessTransitionWithNoResults::no_results(self.clone()),
                 Err(e) =>
-                    return MaybeSuccessTransitionWithNoResults::fatal(
-                        SessionEvent::Closed(SessionOutcome::Aborted),
-                        e.into(),
-                    ),
+                    if e.is_fatal() {
+                        return MaybeSuccessTransitionWithNoResults::fatal(
+                            SessionEvent::Closed(SessionOutcome::Aborted),
+                            InternalDecapsulationError::DirectoryResponse(e).into(),
+                        );
+                    } else {
+                        return MaybeSuccessTransitionWithNoResults::transient(
+                            InternalDecapsulationError::DirectoryResponse(e).into(),
+                            self.clone(),
+                        );
+                    },
             };
 
-        MaybeSuccessTransitionWithNoResults::success(
-            processed_proposal.clone(),
-            SessionEvent::Closed(SessionOutcome::Success(processed_proposal)),
-        )
+            let body = match decrypt_message_b(
+                &body,
+                self.session_context.pj_param.receiver_pubkey().clone(),
+                &self.session_context.reply_key.clone(),
+            ) {
+                Ok(body) => body,
+                Err(e) => {
+                    return MaybeSuccessTransitionWithNoResults::fatal(
+                        SessionEvent::Closed(SessionOutcome::Aborted),
+                        InternalDecapsulationError::Hpke(e).into(),
+                    );
+                }
+            };
+
+            if let Ok(resp_err) = ResponseError::from_slice(&body) {
+                return MaybeSuccessTransitionWithNoResults::fatal(
+                    SessionEvent::Closed(SessionOutcome::Aborted),
+                    resp_err,
+                );
+            }
+
+            let proposal = match Psbt::deserialize(&body) {
+                Ok(proposal) => proposal,
+                Err(e) => {
+                    return MaybeSuccessTransitionWithNoResults::fatal(
+                        SessionEvent::Closed(SessionOutcome::Aborted),
+                        InternalProposalError::Psbt(e).into(),
+                    );
+                }
+            };
+
+            let processed_proposal =
+                match self.session_context.psbt_ctx.clone().process_proposal(proposal) {
+                    Ok(processed_proposal) => processed_proposal,
+                    Err(e) => {
+                        return MaybeSuccessTransitionWithNoResults::fatal(
+                            SessionEvent::Closed(SessionOutcome::Aborted),
+                            e.into(),
+                        );
+                    }
+                };
+
+            MaybeSuccessTransitionWithNoResults::success(
+                processed_proposal.clone(),
+                SessionEvent::Closed(SessionOutcome::Success(processed_proposal)),
+            )
+        }
     }
 }
 
 /// The fallback transaction for a cancelled sender session.
 ///
 /// See [`Sender<PendingFallback>`] for further documentation.
+#[cfg(feature = "v2-ohttp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingFallback {
     fallback_tx: bitcoin::Transaction,
@@ -662,6 +761,7 @@ pub struct PendingFallback {
 /// The sender may broadcast the fallback transaction returned by
 /// [`Sender<PendingFallback>::fallback_tx`] to complete the payment without Payjoin, then call
 /// [`Sender<PendingFallback>::close`] to close the session.
+#[cfg(feature = "v2-ohttp")]
 impl Sender<PendingFallback> {
     /// Returns the fallback transaction that should be broadcast to complete the payment without Payjoin.
     pub fn fallback_tx(&self) -> &bitcoin::Transaction { &self.fallback_tx }

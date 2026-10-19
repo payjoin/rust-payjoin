@@ -525,4 +525,169 @@ mod tests {
         // re-serialized.
         assert!(params.iter().all(|(key, _)| *key != "pjos"));
     }
+
+    /// Tests pinning how this crate consumes `bitcoin_uri`'s BIP 321
+    /// tokenizer: which URIs it must reject, and that whatever it accepts
+    /// re-serializes to one canonical form.
+    mod bip321 {
+        use super::*;
+
+        const ADDRESS: &str = "12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX";
+        /// A v2 endpoint, which also parses as a plain https v1 endpoint,
+        /// so these tests run under either feature.
+        const PJ: &str = "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                          %23EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC\
+                          -RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+
+        fn uri(query: &str) -> String { format!("bitcoin:{ADDRESS}?{query}") }
+
+        fn parse_pj(s: &str) -> PjUri {
+            Uri::try_from(s)
+                .unwrap_or_else(|e| panic!("{s} should parse: {e}"))
+                .assume_checked()
+                .check_pj_supported()
+                .unwrap_or_else(|_| panic!("{s} should support payjoin"))
+        }
+
+        fn assert_same_payment(a: &PjUri, b: &PjUri) {
+            assert_eq!(a.address(), b.address());
+            assert_eq!(a.amount(), b.amount());
+            assert_eq!(a.label(), b.label());
+            assert_eq!(a.message(), b.message());
+            assert_eq!(a.extras().endpoint(), b.extras().endpoint());
+            assert_eq!(a.extras().output_substitution(), b.extras().output_substitution());
+        }
+
+        #[test]
+        fn rejects_unsatisfied_required_params() {
+            // BIP 321: a client MUST reject a URI with a req- param it does
+            // not understand, whether or not it requests payjoin.
+            for query in [
+                "req-foo=1".to_string(),
+                format!("pj={PJ}&req-foo=1"),
+                format!("req-sp=sp1qq&pj={PJ}"),
+                format!("req-label=tip&pj={PJ}"),
+            ] {
+                let err =
+                    Uri::try_from(uri(&query)).expect_err("unknown req- param must be rejected");
+                assert!(err.to_string().contains("req-"), "{query}: unexpected error {err}");
+            }
+        }
+
+        #[test]
+        fn understands_required_payjoin_params() {
+            let pjuri = parse_pj(&uri(&format!("req-pj={PJ}")));
+            assert_eq!(pjuri.extras().output_substitution(), OutputSubstitution::Enabled);
+
+            let pjuri = parse_pj(&uri(&format!("req-pjos=0&pj={PJ}")));
+            assert_eq!(pjuri.extras().output_substitution(), OutputSubstitution::Disabled);
+
+            let pjuri = parse_pj(&uri(&format!("req-amount=0.01&pj={PJ}")));
+            assert_eq!(pjuri.amount(), Some(Amount::from_sat(1_000_000)));
+
+            // `pj` and `req-pj` share a base key, so together they repeat it.
+            let err = Uri::try_from(uri(&format!("pj={PJ}&req-pj={PJ}"))).expect_err("pj repeated");
+            assert!(err.to_string().contains("Multiple instances of parameter 'pj'"), "{err}");
+        }
+
+        #[test]
+        fn keys_are_case_insensitive() {
+            let lower = parse_pj(&uri(&format!("amount=0.01&pjos=0&pj={PJ}")));
+            let upper = parse_pj(&format!("BITCOIN:{ADDRESS}?AMOUNT=0.01&PJOS=0&PJ={PJ}"));
+            assert_same_payment(&lower, &upper);
+
+            let err = Uri::try_from(uri(&format!("pj={PJ}&PJ={PJ}"))).expect_err("pj repeated");
+            assert!(err.to_string().contains("Multiple instances of parameter 'pj'"), "{err}");
+        }
+
+        #[test]
+        fn display_prints_parsed_input() {
+            let inputs = [
+                uri(&format!("pj={PJ}")),
+                uri(&format!("pjos=1&pj={PJ}")),
+                uri(&format!("pj={PJ}&amount=21&label=%F0%9F%A5%A9")),
+                uri(&format!("message=a+b%2Bc&pj={PJ}")),
+                format!("BITCOIN:{ADDRESS}?Label=x&PJ={PJ}&Amount=0.00000001"),
+                format!("bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?pj={PJ}"),
+            ];
+            for input in inputs {
+                assert_eq!(parse_pj(&input).to_string(), input);
+            }
+        }
+
+        #[test]
+        fn display_keeps_unrecognized_params() {
+            let input = uri(&format!(
+                "amount=0.01&lightning=lnbc1pvjluezpp5qqqsyq&sp=sp1qqgste7&lno=lno1qcp4&pj={PJ}"
+            ));
+            let printed = parse_pj(&input).to_string();
+            assert_eq!(printed, input);
+
+            let reparsed = Uri::try_from(printed).unwrap().assume_checked();
+            for key in ["lightning", "sp", "lno"] {
+                assert!(reparsed.inner.get(key).is_some(), "{key} was dropped");
+            }
+        }
+
+        #[test]
+        fn uri_decodes_standard_params_before_pj_check() {
+            // The BIP 21 example query: no payjoin, so it stays a plain `Uri`.
+            let query = "amount=50&label=Luke-Jr&message=Donation%20for%20project%20xyz";
+            let parsed = Uri::try_from(uri(query)).unwrap().assume_checked();
+            assert_eq!(parsed.amount(), Some(Amount::from_btc(50.0).unwrap()));
+            assert_eq!(parsed.label().as_deref(), Some("Luke-Jr"));
+            assert_eq!(parsed.message().as_deref(), Some("Donation for project xyz"));
+            assert!(!parsed.extras().pj_is_supported());
+
+            // A value that is not UTF-8 reads as absent rather than failing.
+            let parsed = Uri::try_from(uri(&format!("label=%FF&message=%C3&pj={PJ}"))).unwrap();
+            assert_eq!(parsed.amount(), None);
+            assert_eq!(parsed.label(), None);
+            assert_eq!(parsed.message(), None);
+        }
+
+        #[test]
+        fn requires_an_on_chain_address() {
+            // BIP 321 makes the body optional; a payjoin sender needs it.
+            let err = Uri::try_from(format!("bitcoin:?pj={PJ}&lightning=lnbc1pvjluezpp5qqqsyq"))
+                .expect_err("payjoin needs an address");
+            assert!(err.to_string().contains("no on-chain address"), "{err}");
+        }
+
+        #[test]
+        fn reports_network_mismatch() {
+            let err = Uri::try_from(uri(&format!("pj={PJ}")))
+                .unwrap()
+                .require_network(bitcoin::Network::Testnet)
+                .expect_err("mainnet address on testnet");
+            assert!(err.to_string().contains("Invalid network"), "{err}");
+        }
+
+        #[test]
+        fn set_amount_keeps_payjoin_params() {
+            let mut pjuri = parse_pj(&uri(&format!("label=tip&message=thanks&pjos=0&pj={PJ}")));
+            pjuri.set_amount(Amount::from_sat(2_100));
+
+            let reparsed = parse_pj(&pjuri.to_string());
+            assert_eq!(reparsed.amount(), Some(Amount::from_sat(2_100)));
+            assert_eq!(reparsed.label().as_deref(), Some("tip"));
+            assert_eq!(reparsed.message().as_deref(), Some("thanks"));
+            assert_eq!(reparsed.extras().output_substitution(), OutputSubstitution::Disabled);
+            assert_eq!(reparsed.extras().endpoint(), pjuri.extras().endpoint());
+        }
+
+        #[test]
+        fn set_amount_keeps_req_prefixes() {
+            let mut pjuri = parse_pj(&uri(&format!("req-amount=0.01&req-pjos=0&req-pj={PJ}")));
+            pjuri.set_amount(Amount::from_sat(2_100));
+
+            let printed = pjuri.to_string();
+            for key in ["req-amount=", "req-pjos=", "req-pj="] {
+                assert!(printed.contains(key), "{key} lost in {printed}");
+            }
+            let reparsed = parse_pj(&printed);
+            assert_eq!(reparsed.amount(), Some(Amount::from_sat(2_100)));
+            assert_eq!(reparsed.extras().output_substitution(), OutputSubstitution::Disabled);
+        }
+    }
 }

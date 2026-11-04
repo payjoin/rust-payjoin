@@ -1,0 +1,1 @@
+- Reject request bodies larger than a route accepts before buffering them, closing an unbounded-memory read on the OHTTP gateway and the V1 routes (#2031)

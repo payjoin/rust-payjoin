@@ -731,7 +731,7 @@ impl App {
             }
             SendSession::Closed(SenderSessionOutcome::Aborted) => {
                 persister.print(
-                    "Session was already cancelled. Broadcast the original transaction manually:",
+                    "Session was already cancelled. If the fallback isn't already on chain and its inputs are unspent, broadcast it yourself:",
                 );
                 println!("{}", serialize_hex(&history.fallback_tx()));
                 return Ok(());

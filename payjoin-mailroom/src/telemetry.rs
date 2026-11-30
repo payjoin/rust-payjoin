@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use opentelemetry_http::hyper::HyperClient;
@@ -53,6 +54,10 @@ pub(crate) fn export_resource(operator_domain: &OperatorDomain) -> Resource {
 /// subscriber; this function deliberately touches no global state so it remains
 /// unit-testable.
 ///
+/// # Errors
+/// Returns an error if the exporter fails to build, e.g. for an invalid
+/// `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`.
+///
 /// # Panics
 /// Panics if no Tokio runtime is active on the current thread. The OTLP
 /// exporter's `HyperClient` requires a Tokio context, which we capture here
@@ -62,7 +67,7 @@ pub fn build_otlp_meter_provider(
     endpoint: &str,
     auth_token: &str,
     operator_domain: &OperatorDomain,
-) -> SdkMeterProvider {
+) -> anyhow::Result<SdkMeterProvider> {
     let resource = export_resource(operator_domain);
 
     let headers: std::collections::HashMap<String, String> =
@@ -92,11 +97,11 @@ pub fn build_otlp_meter_provider(
         .with_headers(headers)
         .with_http_client(http_client)
         .build()
-        .expect("Failed to build OTLP metric exporter");
+        .context("failed to build OTLP metric exporter")?;
 
     let reader = PeriodicReader::builder(metric_exporter).with_interval(EXPORT_INTERVAL).build();
 
-    SdkMeterProvider::builder().with_reader(reader).with_resource(resource).build()
+    Ok(SdkMeterProvider::builder().with_reader(reader).with_resource(resource).build())
 }
 
 /// `HttpClient` adapter that runs the inner client on a captured Tokio handle.
@@ -143,6 +148,11 @@ mod tests {
 
     fn operator_domain() -> OperatorDomain {
         OperatorDomain::try_from("test.example.com".to_string()).expect("non-blank")
+    }
+
+    #[tokio::test]
+    async fn invalid_endpoint_is_an_error() {
+        assert!(build_otlp_meter_provider("not a uri", "token", &operator_domain()).is_err());
     }
 
     #[test]
@@ -192,7 +202,8 @@ mod tests {
             .create_async()
             .await;
 
-        let provider = build_otlp_meter_provider(&server.url(), "dXNlcjpwYXNz", &operator_domain());
+        let provider = build_otlp_meter_provider(&server.url(), "dXNlcjpwYXNz", &operator_domain())
+            .expect("builds");
 
         // Drive a real meter through the same MetricsService the app uses so
         // the export batch is non-empty.

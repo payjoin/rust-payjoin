@@ -1,0 +1,1 @@
+- Refuse to start with an error, instead of panicking, when the OTLP metric exporter cannot be built. `telemetry::build_otlp_meter_provider` now returns `anyhow::Result<SdkMeterProvider>`

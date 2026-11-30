@@ -3,7 +3,9 @@
 # Configuration can also be set via environment variables with the `PJ_`
 # prefix.  Nested values use double underscores as separators, e.g.
 # PJ_TELEMETRY__OPERATOR_DOMAIN="your-domain.example.com"
-# An environment variable overrides the same setting in this file.
+# An environment variable overrides the same setting in this file. For a
+# list setting, separate the values with commas. Spaces around each value
+# are ignored, except in extra_allowed_purposes.
 
 # Address and port to listen on
 # listener = "[::]:8080"

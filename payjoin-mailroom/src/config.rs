@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use config::{ConfigError, File};
+use config::{ConfigError, Environment, File, FileFormat, Source};
 use serde::Deserialize;
 use tokio_listener::ListenerAddress;
 
@@ -58,6 +58,7 @@ pub struct OhttpRelayConfig {
     /// Gateway purposes, besides BIP77, that the relay forwards to. A gateway
     /// is reached only if its `/.well-known/ohttp-gateway?allowed_purposes`
     /// response lists BIP77 or one of these. Each must be 1 to 255 bytes.
+    #[serde(deserialize_with = "deserialize_string_list")]
     pub extra_allowed_purposes: Vec<String>,
 }
 
@@ -103,7 +104,9 @@ impl OperatorDomain {
 #[cfg(feature = "acme")]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcmeConfig {
+    #[serde(deserialize_with = "deserialize_trimmed_list")]
     pub domains: Vec<String>,
+    #[serde(deserialize_with = "deserialize_trimmed_list")]
     pub contact: Vec<String>,
     #[serde(default)]
     pub directory_url: Option<String>,
@@ -114,7 +117,9 @@ pub struct AcmeConfig {
 #[serde(default)]
 pub struct AccessControlConfig {
     pub geo_db_path: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_trimmed_list")]
     pub blocked_regions: Vec<String>,
+    #[serde(deserialize_with = "deserialize_trimmed_list")]
     pub blocked_ips: Vec<String>,
 }
 
@@ -163,6 +168,55 @@ where
     Ok(Duration::from_secs(secs))
 }
 
+/// A list given as a TOML array, or as one comma-separated string from an
+/// environment variable. An empty string is an empty list.
+fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringListVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StringListVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list or a comma-separated string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, joined: &str) -> Result<Vec<String>, E> {
+            if joined.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(joined.split(',').map(str::to_owned).collect())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut list = Vec::new();
+            while let Some(entry) = seq.next_element()? {
+                list.push(entry);
+            }
+            Ok(list)
+        }
+    }
+
+    deserializer.deserialize_any(StringListVisitor)
+}
+
+/// Like [`deserialize_string_list`], with whitespace trimmed from each entry
+/// so that `"CU, IR"` gives `["CU", "IR"]`. For settings whose entries cannot
+/// meaningfully start or end with whitespace.
+#[cfg(any(feature = "acme", feature = "access-control"))]
+fn deserialize_trimmed_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let list = deserialize_string_list(deserializer)?;
+    Ok(list.into_iter().map(|entry| entry.trim().to_owned()).collect())
+}
+
 impl Config {
     pub fn new(
         listener: ListenerAddress,
@@ -188,42 +242,86 @@ impl Config {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
-        config::Config::builder()
-            // Add from optional config file
-            .add_source(File::from(path).required(false))
-            // Add from the environment (with a prefix of PJ)
-            // Nested values are separated with a double underscore,
-            // e.g. `PJ_ACME__DOMAINS=payjo.in`
-            .add_source(
-                config::Environment::with_prefix("PJ")
-                    .separator("__")
-                    .prefix_separator("_")
-                    .list_separator(",")
-                    .with_list_parse_key("acme.domains")
-                    .with_list_parse_key("acme.contact")
-                    .with_list_parse_key("access_control.blocked_regions")
-                    .with_list_parse_key("access_control.blocked_ips")
-                    .with_list_parse_key("ohttp_relay.extra_allowed_purposes")
-                    .try_parsing(true),
-            )
-            .build()?
-            .try_deserialize()
+        Self::load(File::from(path).required(false), env_source())
     }
+
+    fn load<F>(file: File<F, FileFormat>, env: Environment) -> Result<Self, ConfigError>
+    where
+        File<F, FileFormat>: Source + Send + Sync + 'static,
+    {
+        // Sources added later override earlier ones, so environment
+        // variables take precedence over the file.
+        config::Config::builder().add_source(file).add_source(env).build()?.try_deserialize()
+    }
+}
+
+/// Environment variables with a prefix of PJ. Nested values are separated
+/// with a double underscore, e.g. `PJ_ACME__DOMAINS=payjo.in`.
+///
+/// Values stay strings rather than being guessed as numbers or booleans, so a
+/// token such as `007` keeps its leading zeros. Numeric fields parse their
+/// string when deserialized, and list fields split it on commas.
+fn env_source() -> Environment {
+    Environment::with_prefix("PJ").separator("__").prefix_separator("_")
 }
 
 #[cfg(test)]
 mod tests {
-    use config::FileFormat;
-
     use super::*;
 
-    fn parse(toml: &str) -> Config {
-        config::Config::builder()
-            .add_source(File::from_str(toml, FileFormat::Toml))
-            .build()
-            .expect("builds")
-            .try_deserialize()
-            .expect("deserializes")
+    /// Load `toml` as the config file alongside the given environment
+    /// variables, without reading the process environment.
+    fn load(toml: &str, env: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Config::load(File::from_str(toml, FileFormat::Toml), env_source().source(Some(env)))
+    }
+
+    fn parse(toml: &str) -> Config { load(toml, &[]).expect("loads") }
+
+    #[test]
+    fn env_overrides_file_which_overrides_default() {
+        assert_eq!(parse("").timeout, Duration::from_secs(30));
+        assert_eq!(parse("timeout = 10").timeout, Duration::from_secs(10));
+        let config = load("timeout = 10", &[("PJ_TIMEOUT", "20")]).expect("loads");
+        assert_eq!(config.timeout, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn env_lists_split_on_commas() {
+        let purposes = |value| {
+            load("", &[("PJ_OHTTP_RELAY__EXTRA_ALLOWED_PURPOSES", value)])
+                .expect("loads")
+                .ohttp_relay
+                .extra_allowed_purposes
+        };
+        assert_eq!(purposes("a,b"), ["a", "b"]);
+        assert!(purposes("").is_empty());
+        // Values that look like booleans or numbers stay strings.
+        assert_eq!(purposes("true"), ["true"]);
+        assert_eq!(purposes("1"), ["1"]);
+        // Purposes are raw bytes, so whitespace is kept.
+        assert_eq!(purposes("a, b"), ["a", " b"]);
+    }
+
+    #[test]
+    fn list_of_the_wrong_type_says_what_is_expected() {
+        let err = load("[ohttp_relay]\nextra_allowed_purposes = 5", &[]).expect_err("rejects");
+        assert!(
+            err.to_string()
+                .contains("invalid type: integer `5`, expected a list or a comma-separated string"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "access-control")]
+    #[test]
+    fn env_lists_trim_whitespace_where_it_cannot_matter() {
+        let config = load("", &[("PJ_ACCESS_CONTROL__BLOCKED_IPS", " 192.0.2.1 , 192.0.2.2")])
+            .expect("loads");
+        assert_eq!(
+            config.access_control.expect("access control set").blocked_ips,
+            ["192.0.2.1", "192.0.2.2"]
+        );
     }
 
     #[test]
@@ -251,5 +349,23 @@ mod tests {
         assert!(OperatorDomain::try_from(String::new()).is_err());
         assert!(OperatorDomain::try_from("   ".to_string()).is_err());
         assert_eq!(OperatorDomain::try_from("payjo.in".to_string()).unwrap().as_str(), "payjo.in");
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn telemetry_toml(endpoint: &str, auth_token: &str) -> String {
+        format!(
+            "[telemetry]\nendpoint = {endpoint:?}\nauth_token = {auth_token:?}\noperator_domain = \"payjo.in\""
+        )
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn env_strings_are_not_parsed_as_numbers() {
+        let config = load(
+            &telemetry_toml("https://otlp.example.com", "token"),
+            &[("PJ_TELEMETRY__AUTH_TOKEN", "007")],
+        )
+        .expect("loads");
+        assert_eq!(config.telemetry.expect("telemetry set").auth_token, "007");
     }
 }

@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use http::HeaderValue;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::connect::HttpConnector;
 use opentelemetry::KeyValue;
 use opentelemetry_http::hyper::HyperClient;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
-use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use opentelemetry_sdk::Resource;
 use url::Url;
 
@@ -74,9 +77,14 @@ pub(crate) fn export_resource(operator_domain: &OperatorDomain) -> Resource {
 /// subscriber; this function deliberately touches no global state so it remains
 /// unit-testable.
 ///
+/// Settings passed here take precedence over the `OTEL_*` environment
+/// variables the exporter also reads.
+///
 /// # Errors
-/// Returns an error if the exporter fails to build, e.g. for an invalid
-/// `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`.
+/// Returns an error if `endpoint` is not an `http` or `https` URL without a
+/// query or fragment, if `auth_token` is not a valid header value, or if the
+/// exporter fails to build, e.g. because `OTEL_EXPORTER_OTLP_COMPRESSION` is
+/// set.
 ///
 /// # Panics
 /// Panics if no Tokio runtime is active on the current thread. The OTLP
@@ -89,9 +97,38 @@ pub fn build_otlp_meter_provider(
     operator_domain: &OperatorDomain,
 ) -> anyhow::Result<SdkMeterProvider> {
     let resource = export_resource(operator_domain);
+    let http_client = http_client(auth_token)?;
 
-    let headers: std::collections::HashMap<String, String> =
-        [("Authorization".to_string(), format!("Basic {auth_token}"))].into();
+    // Set temporality and protocol explicitly so that the exporter does not
+    // read `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` or
+    // `OTEL_EXPORTER_OTLP_*PROTOCOL`.
+    let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
+        .with_temporality(Temporality::Cumulative)
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(metrics_url(endpoint).map_err(anyhow::Error::msg)?)
+        .with_http_client(http_client)
+        .build()
+        .context("failed to build OTLP metric exporter")?;
+
+    let reader = PeriodicReader::builder(metric_exporter).with_interval(EXPORT_INTERVAL).build();
+
+    Ok(SdkMeterProvider::builder().with_reader(reader).with_resource(resource).build())
+}
+
+/// The HTTP client that sends each export request.
+///
+/// It sets the `Authorization` header itself, replacing any value the
+/// exporter took from `OTEL_EXPORTER_OTLP_HEADERS`, so `auth_token` wins.
+///
+/// # Panics
+/// Panics if no Tokio runtime is active on the current thread.
+fn http_client(
+    auth_token: &str,
+) -> anyhow::Result<TokioDispatchClient<HttpsConnector<HttpConnector>>> {
+    let mut authorization = HeaderValue::from_str(&format!("Basic {auth_token}"))
+        .context("telemetry.auth_token is not a valid HTTP header value")?;
+    authorization.set_sensitive(true);
 
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -106,22 +143,10 @@ pub fn build_otlp_meter_provider(
     // ambient handle and dispatch each request onto it.
     let handle = tokio::runtime::Handle::try_current()
         .expect("build_otlp_meter_provider must be called from a Tokio runtime");
-    let http_client = TokioDispatchClient {
-        inner: HyperClient::new(connector, Duration::from_secs(10), None),
+    Ok(TokioDispatchClient {
+        inner: HyperClient::new(connector, Duration::from_secs(10), Some(authorization)),
         handle,
-    };
-
-    let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
-        .with_http()
-        .with_endpoint(metrics_url(endpoint).map_err(anyhow::Error::msg)?)
-        .with_headers(headers)
-        .with_http_client(http_client)
-        .build()
-        .context("failed to build OTLP metric exporter")?;
-
-    let reader = PeriodicReader::builder(metric_exporter).with_interval(EXPORT_INTERVAL).build();
-
-    Ok(SdkMeterProvider::builder().with_reader(reader).with_resource(resource).build())
+    })
 }
 
 /// `HttpClient` adapter that runs the inner client on a captured Tokio handle.
@@ -191,6 +216,90 @@ mod tests {
         OperatorDomain::try_from("test.example.com".to_string()).expect("non-blank")
     }
 
+    /// Run the test `name` from this module again in a child process, with
+    /// every `OTEL_*` variable removed and `env` set, and assert that it
+    /// passes. Returns `true` inside the child, where the caller should run
+    /// the test body, and `false` in the parent.
+    ///
+    /// The exporter reads `OTEL_*` variables from the process environment.
+    /// A child process lets a test set them without affecting other tests,
+    /// and keeps the developer's own variables out of the result.
+    fn rerun_with_otel_env(name: &str, env: &[(&str, &str)]) -> bool {
+        const CHILD: &str = "PAYJOIN_MAILROOM_OTEL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let module = module_path!().split_once("::").expect("crate prefix").1;
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        child.args(["--exact", &format!("{module}::{name}"), "--test-threads=1"]).env(CHILD, "1");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("OTEL_") {
+                child.env_remove(key);
+            }
+        }
+        let output = child.envs(env.iter().copied()).output().expect("runs child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} failed in child process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Export one batch through the real exporter to a mock collector and
+    /// assert that the request matched `mock`.
+    async fn export_once(server: &mockito::ServerGuard, mock: mockito::Mock, auth_token: &str) {
+        let provider = build_otlp_meter_provider(&server.url(), auth_token, &operator_domain())
+            .expect("builds");
+
+        // Drive a real meter through the same MetricsService the app uses so
+        // the export batch is non-empty.
+        let metrics = MetricsService::new(Some(provider.clone()));
+        metrics.record_http_request("/health", "GET", 200);
+
+        provider.force_flush().expect("force_flush");
+
+        mock.assert_async().await;
+
+        let _ = provider.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_token_wins_over_otel_headers() {
+        if !rerun_with_otel_env(
+            "auth_token_wins_over_otel_headers",
+            &[("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Basic%20from-env,x-extra=1")],
+        ) {
+            return;
+        }
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/metrics")
+            .match_header("authorization", "Basic mine")
+            .match_header("x-extra", "1")
+            .with_status(200)
+            .create_async()
+            .await;
+        export_once(&server, mock, "mine").await;
+    }
+
+    #[tokio::test]
+    async fn otel_temporality_is_ignored() {
+        if !rerun_with_otel_env(
+            "otel_temporality_is_ignored",
+            &[("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "invalid")],
+        ) {
+            return;
+        }
+        build_otlp_meter_provider("https://x.io", "token", &operator_domain()).expect("builds");
+    }
+
+    #[tokio::test]
+    async fn auth_token_must_be_a_valid_header_value() {
+        assert!(http_client("line\nbreak").is_err());
+    }
+
     #[tokio::test]
     async fn invalid_endpoint_is_an_error() {
         assert!(build_otlp_meter_provider("not a uri", "token", &operator_domain()).is_err());
@@ -234,6 +343,9 @@ mod tests {
     /// guard the rustls provider selection catch that; this test does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn otlp_exporter_posts_metrics_over_http() {
+        if !rerun_with_otel_env("otlp_exporter_posts_metrics_over_http", &[]) {
+            return;
+        }
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("POST", "/v1/metrics")
@@ -242,19 +354,6 @@ mod tests {
             .with_status(200)
             .create_async()
             .await;
-
-        let provider = build_otlp_meter_provider(&server.url(), "dXNlcjpwYXNz", &operator_domain())
-            .expect("builds");
-
-        // Drive a real meter through the same MetricsService the app uses so
-        // the export batch is non-empty.
-        let metrics = MetricsService::new(Some(provider.clone()));
-        metrics.record_http_request("/health", "GET", 200);
-
-        provider.force_flush().expect("force_flush");
-
-        mock.assert_async().await;
-
-        let _ = provider.shutdown();
+        export_once(&server, mock, "dXNlcjpwYXNz").await;
     }
 }

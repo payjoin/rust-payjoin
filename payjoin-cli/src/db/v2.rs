@@ -331,10 +331,12 @@ mod tests {
     use super::*;
 
     fn create_test_db() -> Arc<Database> {
-        // Use an in-memory database for tests
+        // Use an in-memory database for tests. Each in-memory connection is
+        // a separate database, so keep one connection like production does.
         let manager = r2d2_sqlite::SqliteConnectionManager::memory()
             .with_init(|conn| conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;"));
-        let pool = r2d2::Pool::new(manager).expect("pool creation should succeed");
+        let pool =
+            r2d2::Pool::builder().max_size(1).build(manager).expect("pool creation should succeed");
         let conn = pool.get().expect("connection should succeed");
         Database::init_schema(&conn).expect("schema init should succeed");
         Arc::new(Database(pool))

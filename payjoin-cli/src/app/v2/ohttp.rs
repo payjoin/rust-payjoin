@@ -1,15 +1,18 @@
 //! OHTTP relay and payjoin directory selection / key bootstrapping for the payjoin-cli.
 //!
-//! [`MailroomManager`] tracks relays and directories that have failed,
-//! excluding them from future selections for the lifetime of the [`MailroomManager`].
+//! [`MailroomManager`] hands out the configured relays in a fresh random order
+//! for every request, so a caller tries each relay at most once per request and
+//! moves on to the next one when a relay fails. A relay that fails one request
+//! is still tried on later requests.
+//!
+//! Directories that fail are excluded from future selections for the lifetime
+//! of the [`MailroomManager`].
 //!
 //! `unwrap_ohttp_keys_or_else_fetch_from_directory` returns user-supplied keys
-//! when present, otherwise selects a relay at random from the configured list
-//! (excluding failed relays) to fetch OHTTP keys from the given directory.
-//!
-//! `fetch_ohttp_keys_from_directory` retries on relay failures (e.g. connection
-//! errors) by selecting another relay. Once a directory is chosen for a session
-//! it must not change — the directory is embedded in the BIP21 URI at session
+//! when present, otherwise fetches OHTTP keys from the given directory through
+//! the relays in random order. It fails only when every relay fails, and the
+//! caller then drops the directory. Once a directory is chosen for a session
+//! it must not change. The directory is embedded in the BIP21 URI at session
 //! creation and recovered from the session event log on resume.
 use std::sync::{Arc, Mutex};
 
@@ -21,46 +24,27 @@ use super::Config;
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
-    failed_relays: Arc<Mutex<Vec<Url>>>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
 }
 
 impl MailroomManager {
     pub fn new(config: Config) -> Self {
-        MailroomManager {
-            config,
-            failed_relays: Arc::new(Mutex::new(Vec::new())),
-            failed_directories: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    pub fn add_failed_relay(&self, relay: Url) {
-        self.failed_relays.lock().expect("Lock should not be poisoned").push(relay);
-    }
-
-    pub fn clear_failed_relays(&self) {
-        self.failed_relays.lock().expect("Lock should not be poisoned").clear();
+        MailroomManager { config, failed_directories: Arc::new(Mutex::new(Vec::new())) }
     }
 
     pub fn add_failed_directory(&self, directory: Url) {
         self.failed_directories.lock().expect("Lock should not be poisoned").push(directory);
     }
 
-    pub fn choose_relay(&self) -> Result<Url> {
+    /// The configured relays in a new random order.
+    pub fn shuffled_relays(&self) -> Result<Vec<Url>> {
         use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
-        let relays = &self.config.v2()?.ohttp_relays;
-        let failed_relays = self.failed_relays.lock().expect("Lock should not be poisoned");
-        let remaining_relays: Vec<_> =
-            relays.iter().filter(|r| !failed_relays.contains(r)).cloned().collect();
-
-        if remaining_relays.is_empty() {
-            return Err(anyhow!("No valid relays available"));
+        let mut relays = self.config.v2()?.ohttp_relays.clone();
+        if relays.is_empty() {
+            return Err(anyhow!("No OHTTP relays configured"));
         }
-
-        remaining_relays
-            .choose(&mut payjoin::bitcoin::key::rand::thread_rng())
-            .cloned()
-            .ok_or_else(|| anyhow!("Failed to select from remaining relays"))
+        relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
+        Ok(relays)
     }
 
     pub fn choose_directory(&self) -> Result<Url> {
@@ -92,56 +76,170 @@ impl MailroomManager {
     }
 
     async fn fetch_ohttp_keys_from_directory(&self, directory: &Url) -> Result<ValidatedOhttpKeys> {
-        loop {
-            let selected_relay = self.choose_relay()?;
+        self.fetch_ohttp_keys_via(self.shuffled_relays()?, directory).await
+    }
 
+    /// Fetch OHTTP keys from `directory`, trying `relays` in the given order.
+    async fn fetch_ohttp_keys_via(
+        &self,
+        relays: Vec<Url>,
+        directory: &Url,
+    ) -> Result<ValidatedOhttpKeys> {
+        #[cfg(feature = "_manual-tls")]
+        let cert_der = match self.config.root_certificate.as_ref() {
+            Some(cert_path) => Some(std::fs::read(cert_path)?),
+            None => None,
+        };
+
+        let relay_count = relays.len();
+        let mut last_error = None;
+        for relay in relays {
             let ohttp_keys = {
                 #[cfg(feature = "_manual-tls")]
                 {
-                    if let Some(cert_path) = self.config.root_certificate.as_ref() {
-                        let cert_der = std::fs::read(cert_path)?;
+                    if let Some(cert_der) = cert_der.as_ref() {
                         payjoin::io::fetch_ohttp_keys_with_cert(
-                            selected_relay.as_str(),
+                            relay.as_str(),
                             directory.as_str(),
-                            &cert_der,
+                            cert_der,
                         )
                         .await
                     } else {
-                        payjoin::io::fetch_ohttp_keys(selected_relay.as_str(), directory.as_str())
-                            .await
+                        payjoin::io::fetch_ohttp_keys(relay.as_str(), directory.as_str()).await
                     }
                 }
                 #[cfg(not(feature = "_manual-tls"))]
-                payjoin::io::fetch_ohttp_keys(selected_relay.as_str(), directory.as_str()).await
+                payjoin::io::fetch_ohttp_keys(relay.as_str(), directory.as_str()).await
             };
 
             match ohttp_keys {
                 Ok(keys) => return Ok(ValidatedOhttpKeys { ohttp_keys: keys }),
-                Err(payjoin::io::Error::UnexpectedStatusCode(e)) => {
-                    tracing::debug!(
-                        "Directory {directory} returned unexpected status via relay {selected_relay}: {e:?}"
-                    );
-                    self.add_failed_directory(directory.clone());
-                    return Err(anyhow!("Directory {directory} returned unexpected status: {e}"));
-                }
-                Err(payjoin::io::Error::OhttpKeysBodyTooLarge(len)) => {
-                    tracing::debug!(
-                        "Directory {directory} returned an oversized OHTTP keys body via relay {selected_relay}: {len} bytes"
-                    );
-                    self.add_failed_directory(directory.clone());
-                    return Err(anyhow!(
-                        "Directory {directory} returned an oversized OHTTP keys body: {len} bytes"
-                    ));
-                }
+                // Every failure moves on to the next relay, including an
+                // unexpected status or an oversized body that look like the
+                // directory's fault. An honest, working relay fails these only
+                // when the others do too, so the directory is not blamed until
+                // every relay has failed.
                 Err(e) => {
-                    tracing::debug!("Failed to connect to relay: {selected_relay}, {e:?}");
-                    self.add_failed_relay(selected_relay);
+                    tracing::debug!("Failed to fetch OHTTP keys via relay {relay}: {e:?}");
+                    last_error = Some(e);
                 }
             }
         }
+        Err(anyhow!(
+            "Failed to fetch OHTTP keys from {directory} via all {relay_count} relays, last error: {}",
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        ))
     }
 }
 
 pub(crate) struct ValidatedOhttpKeys {
     pub(crate) ohttp_keys: payjoin::OhttpKeys,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::cli::Cli;
+
+    /// Never contacted: the relay answers in its place.
+    const DIRECTORY: &str = "http://directory.invalid/";
+
+    struct MockRelay {
+        url: Url,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl MockRelay {
+        fn requests(&self) -> usize { self.requests.load(Ordering::SeqCst) }
+    }
+
+    /// Start an HTTP proxy that answers every request with `status` and `body`.
+    async fn mock_relay(status: &'static str, body: Vec<u8>) -> MockRelay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let addr = listener.local_addr().expect("listener should have an address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    // A GET has no body, so the request ends with its head.
+                    let mut buf = vec![0u8; 4096];
+                    let mut read = 0;
+                    while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf[read..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read += n,
+                        }
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}")).expect("relay URL should be valid");
+        MockRelay { url, requests }
+    }
+
+    fn manager(relays: &[&MockRelay]) -> MailroomManager {
+        let relays = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(",");
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--ohttp-relays",
+            &relays,
+            "--pj-directories",
+            DIRECTORY,
+            "history",
+        ]);
+        MailroomManager::new(Config::new(&cli).expect("config should be valid"))
+    }
+
+    /// An error status from one relay does not stop the others being tried.
+    #[tokio::test]
+    async fn error_status_falls_through_to_every_relay() {
+        let a = mock_relay("503 Service Unavailable", vec![]).await;
+        let b = mock_relay("503 Service Unavailable", vec![]).await;
+        let manager = manager(&[&a, &b]);
+        let directory = Url::parse(DIRECTORY).expect("directory URL should be valid");
+
+        let err = manager
+            .fetch_ohttp_keys_from_directory(&directory)
+            .await
+            .err()
+            .expect("every relay failed");
+        assert!(err.to_string().contains("via all 2 relays"), "unexpected error: {err}");
+
+        for relay in [&a, &b] {
+            assert_eq!(relay.requests(), 1, "{}", relay.url);
+        }
+    }
+
+    /// After a relay returns an error status, keys are fetched through the
+    /// next relay.
+    #[tokio::test]
+    async fn error_status_does_not_prevent_fetch_via_another_relay() {
+        let bad = mock_relay("503 Service Unavailable", vec![]).await;
+        let good = mock_relay("200 OK", payjoin_test_utils::ohttp_key_config_bytes()).await;
+        let manager = manager(&[&bad, &good]);
+        let directory = Url::parse(DIRECTORY).expect("directory URL should be valid");
+
+        // Try the bad relay first, so the fall-through always runs.
+        let relays = vec![bad.url.clone(), good.url.clone()];
+        manager.fetch_ohttp_keys_via(relays, &directory).await.expect("keys should be fetched");
+
+        assert_eq!(bad.requests(), 1);
+        assert_eq!(good.requests(), 1);
+    }
 }

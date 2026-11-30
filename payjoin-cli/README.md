@@ -144,6 +144,10 @@ for inspiration.
 
 Sender and receiver state is saved to a database in the directory from which `payjoin-cli` is run, called `payjoin.sqlite`. Once a send or receive session is started, it may resume using the `resume` argument if prior payjoin sessions have not yet complete.
 
+### OHTTP relays
+
+Each v2 request goes to one of the configured `ohttp_relays`, picked at random. If that relay fails, `payjoin-cli` tries the others in random order and fails the request only when every relay has failed.
+
 ## Usage
 
 Get a list of commands and options:

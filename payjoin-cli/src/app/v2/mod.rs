@@ -80,8 +80,9 @@ impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
 }
 
 /// Outcome of building and posting a request via `post_via_relay`. HTTP
-/// failures are retried against other relays inside the helper; only session
-/// expiry and fatal build errors escape to the caller.
+/// failures are retried against the other relays inside the helper; only
+/// session expiry, fatal build errors, and the failure of every relay escape
+/// to the caller.
 enum RelayPost<T> {
     Posted(reqwest::Response, T),
     Expired,
@@ -521,7 +522,6 @@ impl AppTrait for App {
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
-                    self.mailroom_manager.clear_failed_relays();
                     continue;
                 }
             }
@@ -1390,8 +1390,10 @@ impl App {
         F: FnMut(&str) -> std::result::Result<(payjoin::Request, T), E>,
         E: RequestExpiry + Into<anyhow::Error>,
     {
-        loop {
-            let relay = self.mailroom_manager.choose_relay()?;
+        let relays = self.mailroom_manager.shuffled_relays()?;
+        let relay_count = relays.len();
+        let mut last_error = None;
+        for relay in relays {
             let (req, ctx) = match build(relay.as_str()) {
                 Ok(r) => r,
                 Err(e) if e.expired() => return Ok(RelayPost::Expired),
@@ -1401,9 +1403,11 @@ impl App {
                 Ok(resp) => return Ok(RelayPost::Posted(resp, ctx)),
                 Err(e) => {
                     tracing::debug!("Request to relay {relay} failed: {e:?}");
-                    self.mailroom_manager.add_failed_relay(relay);
+                    last_error = Some(e);
                 }
             }
         }
+        let last_error = last_error.unwrap_or_else(|| anyhow!("No OHTTP relays configured"));
+        Err(last_error.context(format!("Request failed via all {relay_count} relays")))
     }
 }

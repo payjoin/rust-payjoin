@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use config::{ConfigError, Environment, File, FileFormat, Source};
+use serde::de::Error as _;
 use serde::Deserialize;
 use tokio_listener::ListenerAddress;
 
@@ -48,6 +49,7 @@ pub struct V1Config {
     #[cfg(feature = "access-control")]
     pub blocked_addresses_url: Option<String>,
     #[cfg(feature = "access-control")]
+    #[serde(deserialize_with = "deserialize_optional_nonzero_secs")]
     pub blocked_addresses_refresh_secs: Option<u64>,
 }
 
@@ -58,14 +60,17 @@ pub struct OhttpRelayConfig {
     /// Gateway purposes, besides BIP77, that the relay forwards to. A gateway
     /// is reached only if its `/.well-known/ohttp-gateway?allowed_purposes`
     /// response lists BIP77 or one of these. Each must be 1 to 255 bytes.
-    #[serde(deserialize_with = "deserialize_string_list")]
+    #[serde(deserialize_with = "deserialize_purposes")]
     pub extra_allowed_purposes: Vec<String>,
 }
 
 #[cfg(feature = "telemetry")]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelemetryConfig {
+    /// Base URL of the OTLP/HTTP collector. Metrics go to `{endpoint}/v1/metrics`.
+    #[serde(deserialize_with = "deserialize_otlp_endpoint")]
     pub endpoint: String,
+    #[serde(deserialize_with = "deserialize_non_blank")]
     pub auth_token: String,
     /// Operator-chosen label attached to every exported metric as the
     /// `operator.domain` resource attribute. Using your public domain is
@@ -104,9 +109,11 @@ impl OperatorDomain {
 #[cfg(feature = "acme")]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcmeConfig {
-    #[serde(deserialize_with = "deserialize_trimmed_list")]
+    #[serde(deserialize_with = "deserialize_acme_domains")]
     pub domains: Vec<String>,
-    #[serde(deserialize_with = "deserialize_trimmed_list")]
+    /// Account contact URLs, e.g. `mailto:admin@example.com`. ACME accounts
+    /// may have none, so an empty list is allowed.
+    #[serde(deserialize_with = "deserialize_non_blank_list")]
     pub contact: Vec<String>,
     #[serde(default)]
     pub directory_url: Option<String>,
@@ -117,7 +124,8 @@ pub struct AcmeConfig {
 #[serde(default)]
 pub struct AccessControlConfig {
     pub geo_db_path: Option<PathBuf>,
-    #[serde(deserialize_with = "deserialize_trimmed_list")]
+    /// ISO 3166-1 alpha-2 country codes, stored uppercase to match GeoIP.
+    #[serde(deserialize_with = "deserialize_country_codes")]
     pub blocked_regions: Vec<String>,
     #[serde(deserialize_with = "deserialize_trimmed_list")]
     pub blocked_ips: Vec<String>,
@@ -165,7 +173,22 @@ where
     D: serde::Deserializer<'de>,
 {
     let secs = u64::deserialize(deserializer)?;
+    if secs == 0 {
+        return Err(D::Error::custom("must be at least 1 second"));
+    }
     Ok(Duration::from_secs(secs))
+}
+
+#[cfg(feature = "access-control")]
+fn deserialize_optional_nonzero_secs<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let secs = Option::<u64>::deserialize(deserializer)?;
+    if secs == Some(0) {
+        return Err(D::Error::custom("must be at least 1 second"));
+    }
+    Ok(secs)
 }
 
 /// A list given as a TOML array, or as one comma-separated string from an
@@ -205,6 +228,16 @@ where
     deserializer.deserialize_any(StringListVisitor)
 }
 
+/// A list of purposes that [`crate::ohttp_relay::AllowedPurposes`] accepts.
+fn deserialize_purposes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let purposes = deserialize_string_list(deserializer)?;
+    crate::ohttp_relay::AllowedPurposes::new(&purposes).map_err(D::Error::custom)?;
+    Ok(purposes)
+}
+
 /// Like [`deserialize_string_list`], with whitespace trimmed from each entry
 /// so that `"CU, IR"` gives `["CU", "IR"]`. For settings whose entries cannot
 /// meaningfully start or end with whitespace.
@@ -215,6 +248,72 @@ where
 {
     let list = deserialize_string_list(deserializer)?;
     Ok(list.into_iter().map(|entry| entry.trim().to_owned()).collect())
+}
+
+#[cfg(feature = "acme")]
+fn deserialize_non_blank_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let list = deserialize_trimmed_list(deserializer)?;
+    if list.iter().any(String::is_empty) {
+        return Err(D::Error::custom("entries must not be blank"));
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "acme")]
+fn deserialize_acme_domains<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let domains = deserialize_non_blank_list(deserializer)?;
+    if domains.is_empty() {
+        return Err(D::Error::custom("must list at least one domain"));
+    }
+    Ok(domains)
+}
+
+#[cfg(feature = "access-control")]
+fn deserialize_country_codes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_trimmed_list(deserializer)?
+        .into_iter()
+        .map(|code| {
+            if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+                Ok(code.to_ascii_uppercase())
+            } else {
+                Err(D::Error::custom(format!(
+                    "{code:?} is not a two-letter ISO 3166-1 country code"
+                )))
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "telemetry")]
+fn deserialize_non_blank<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.trim().is_empty() {
+        return Err(D::Error::custom("must not be blank"));
+    }
+    Ok(value)
+}
+
+/// An endpoint that [`crate::telemetry::metrics_url`] accepts.
+#[cfg(feature = "telemetry")]
+fn deserialize_otlp_endpoint<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let endpoint = String::deserialize(deserializer)?;
+    crate::telemetry::metrics_url(&endpoint).map_err(D::Error::custom)?;
+    Ok(endpoint)
 }
 
 impl Config {
@@ -278,6 +377,13 @@ mod tests {
 
     fn parse(toml: &str) -> Config { load(toml, &[]).expect("loads") }
 
+    /// Assert that loading failed with an error that names `key`.
+    #[track_caller]
+    fn assert_rejects<T: std::fmt::Debug>(result: Result<T, ConfigError>, key: &str) {
+        let err = result.expect_err(key).to_string();
+        assert!(err.contains(&format!("for key `{key}`")), "{err}");
+    }
+
     #[test]
     fn env_overrides_file_which_overrides_default() {
         assert_eq!(parse("").timeout, Duration::from_secs(30));
@@ -325,6 +431,21 @@ mod tests {
     }
 
     #[test]
+    fn zero_durations_are_rejected() {
+        assert_rejects(load("timeout = 0", &[]), "timeout");
+        assert_rejects(load("mailbox_ttl = 0", &[]), "mailbox_ttl");
+        assert_rejects(load("", &[("PJ_TIMEOUT", "0")]), "timeout");
+    }
+
+    #[test]
+    fn extra_allowed_purposes_are_1_to_255_bytes() {
+        let purposes = |value: &str| load("", &[("PJ_OHTTP_RELAY__EXTRA_ALLOWED_PURPOSES", value)]);
+        assert!(purposes(&"a".repeat(255)).is_ok());
+        assert_rejects(purposes("a,"), "ohttp_relay.extra_allowed_purposes");
+        assert_rejects(purposes(&"a".repeat(256)), "ohttp_relay.extra_allowed_purposes");
+    }
+
+    #[test]
     fn log_format_defaults_to_text_and_accepts_json() {
         assert_eq!(parse("").log_format, LogFormat::Text);
         assert_eq!(parse("log_format = \"text\"").log_format, LogFormat::Text);
@@ -367,5 +488,77 @@ mod tests {
         )
         .expect("loads");
         assert_eq!(config.telemetry.expect("telemetry set").auth_token, "007");
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn telemetry_endpoint_must_be_an_http_url() {
+        for endpoint in ["https://otlp.example.com", "http://localhost:4318", "https://x.io/otlp/"]
+        {
+            assert!(load(&telemetry_toml(endpoint, "token"), &[]).is_ok(), "{endpoint}");
+        }
+        for endpoint in [
+            "",
+            "otlp.example.com",
+            "ftp://otlp.example.com",
+            "https://x.io/?a=b",
+            "https://x.io#a",
+        ] {
+            assert_rejects(load(&telemetry_toml(endpoint, "token"), &[]), "telemetry.endpoint");
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn telemetry_auth_token_rejects_blank() {
+        assert_rejects(
+            load(&telemetry_toml("https://otlp.example.com", " "), &[]),
+            "telemetry.auth_token",
+        );
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn acme_requires_a_domain() {
+        let acme = |domains: &str, contact: &str| {
+            load(&format!("[acme]\ndomains = {domains}\ncontact = {contact}"), &[])
+        };
+        assert!(acme("[\"payjo.in\"]", "[]").is_ok());
+        assert_rejects(acme("[]", "[]"), "acme.domains");
+        assert_rejects(acme("[\" \"]", "[]"), "acme.domains");
+        assert_rejects(acme("[\"payjo.in\"]", "[\"\"]"), "acme.contact");
+        let config = load("", &[("PJ_ACME__DOMAINS", "a.io,b.io"), ("PJ_ACME__CONTACT", "")])
+            .expect("loads");
+        let acme = config.acme.expect("acme set");
+        assert_eq!(acme.domains, ["a.io", "b.io"]);
+        assert!(acme.contact.is_empty());
+    }
+
+    #[cfg(feature = "access-control")]
+    #[test]
+    fn blocked_regions_are_uppercase_country_codes() {
+        let regions = |list: &str| {
+            load(&format!("[access_control]\nblocked_regions = {list}"), &[])
+                .map(|c| c.access_control.expect("access control set").blocked_regions)
+        };
+        assert_eq!(regions("[\"gb\", \"US\"]").expect("loads"), ["GB", "US"]);
+        assert_rejects(regions("[\"GBR\"]"), "access_control.blocked_regions");
+        assert_rejects(regions("[\"G1\"]"), "access_control.blocked_regions");
+        let config = load("", &[("PJ_ACCESS_CONTROL__BLOCKED_REGIONS", "cu, IR")]).expect("loads");
+        assert_eq!(
+            config.access_control.expect("access control set").blocked_regions,
+            ["CU", "IR"]
+        );
+    }
+
+    #[cfg(feature = "access-control")]
+    #[test]
+    fn blocked_addresses_refresh_rejects_zero() {
+        assert_rejects(
+            load("[v1]\nblocked_addresses_refresh_secs = 0", &[]),
+            "v1.blocked_addresses_refresh_secs",
+        );
+        let config = load("[v1]\nblocked_addresses_refresh_secs = 60", &[]).expect("loads");
+        assert_eq!(config.v1.expect("v1 set").blocked_addresses_refresh_secs, Some(60));
     }
 }

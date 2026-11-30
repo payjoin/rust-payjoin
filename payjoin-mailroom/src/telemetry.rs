@@ -13,6 +13,7 @@ use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::Resource;
+use url::Url;
 
 use crate::config::OperatorDomain;
 
@@ -24,6 +25,25 @@ use crate::config::OperatorDomain;
 /// that misses one push has many more chances to land. The interval is not
 /// configurable, so an operator cannot narrow it into a live feed.
 const EXPORT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The URL metrics are posted to: `endpoint` with `v1/metrics` added to its
+/// path, whether or not the path ends in `/`.
+///
+/// `endpoint` must be an `http` or `https` URL with no query or fragment.
+pub(crate) fn metrics_url(endpoint: &str) -> Result<Url, String> {
+    let mut url = Url::parse(endpoint).map_err(|e| format!("{endpoint:?}: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{endpoint:?} must start with http:// or https://"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("{endpoint:?} must not have a query or fragment"));
+    }
+    url.path_segments_mut()
+        .map_err(|()| format!("{endpoint:?} cannot have a path"))?
+        .pop_if_empty()
+        .extend(["v1", "metrics"]);
+    Ok(url)
+}
 
 /// Resource attributes attached to every exported metric.
 ///
@@ -93,7 +113,7 @@ pub fn build_otlp_meter_provider(
 
     let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
-        .with_endpoint(format!("{endpoint}/v1/metrics"))
+        .with_endpoint(metrics_url(endpoint).map_err(anyhow::Error::msg)?)
         .with_headers(headers)
         .with_http_client(http_client)
         .build()
@@ -145,6 +165,27 @@ where
 mod tests {
     use super::*;
     use crate::metrics::MetricsService;
+
+    #[test]
+    fn metrics_url_appends_to_the_endpoint_path() {
+        for (endpoint, expected) in [
+            ("https://x.io", "https://x.io/v1/metrics"),
+            ("https://x.io/", "https://x.io/v1/metrics"),
+            ("https://x.io/otlp", "https://x.io/otlp/v1/metrics"),
+            ("https://x.io/otlp/", "https://x.io/otlp/v1/metrics"),
+        ] {
+            assert_eq!(metrics_url(endpoint).expect(endpoint).as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn metrics_url_rejects_other_schemes_queries_and_fragments() {
+        for endpoint in
+            ["", "x.io", "ftp://x.io", "https://", "https://x.io/?a=b", "https://x.io/otlp#frag"]
+        {
+            assert!(metrics_url(endpoint).is_err(), "{endpoint}");
+        }
+    }
 
     fn operator_domain() -> OperatorDomain {
         OperatorDomain::try_from("test.example.com".to_string()).expect("non-blank")

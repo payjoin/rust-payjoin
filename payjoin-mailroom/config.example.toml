@@ -13,7 +13,7 @@
 # Directory for persistent storage (OHTTP keys, caches, etc.)
 # storage_dir = "./data"
 
-# Request timeout in seconds
+# Request timeout in seconds (at least 1)
 # timeout = 30
 
 # Log format on stdout: "text" (one readable line per event) or "json"
@@ -35,10 +35,12 @@
 # "Telemetry" in README.md: four settled-week counts, no attributes.
 # [telemetry]
 
-# OpenTelemetry Protocol (OTLP) endpoint to export metrics to
+# OpenTelemetry Protocol (OTLP) endpoint to export metrics to. Must be an
+# http:// or https:// URL with no query or fragment. Metrics go to
+# <endpoint>/v1/metrics.
 # endpoint = "https://otlp-gateway-prod-us-west-0.grafana.net/otlp"
 
-# Authentication token for the OTLP endpoint
+# Authentication token for the OTLP endpoint (must not be blank)
 # auth_token = "<base64 instanceID:token>"
 
 # Label attached to every exported metric. Chosen by you; your public domain
@@ -56,6 +58,7 @@
 # geo_db_path = "/path/to/GeoIP2-Country.mmdb"
 
 # ISO 3166-1 alpha-2 country codes whose requests should be blocked.
+# Case does not matter.
 # blocked_regions = ["CU", "IR", "KP", "SY"]
 
 # IP addresses or CIDR ranges whose requests should be blocked.
@@ -64,10 +67,10 @@
 # --- ACME TLS (requires `acme` feature) ---
 # [acme]
 
-# Domain names for the TLS certificate
+# Domain names for the TLS certificate (at least one)
 # domains = ["your-domain.example.com"]
 
-# Contact addresses for the ACME account
+# Contact addresses for the ACME account (may be empty)
 # contact = ["mailto:contact@example.com"]
 
 # Custom ACME directory URL (defaults to Let's Encrypt production)
@@ -84,5 +87,6 @@
 # URL to periodically fetch an updated blocked-address list from.
 # blocked_addresses_url = "https://example.com/blocked_addresses.txt"
 
-# How often (in seconds) to refresh the remote address list (default: 86400).
+# How often (in seconds, at least 1) to refresh the remote address list
+# (default: 86400).
 # blocked_addresses_refresh_secs = 86400

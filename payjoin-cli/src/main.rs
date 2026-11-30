@@ -25,6 +25,50 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::new(&cli)?;
 
+    // Each command builds only what it uses. Building an App connects to
+    // bitcoind, so commands that only read the database open it directly.
+    match &cli.command {
+        Commands::Send { bip21, fee_rate } => {
+            build_app(&cli, config).await?.send_payjoin(bip21, *fee_rate).await?;
+        }
+        Commands::Receive { amount, .. } => {
+            build_app(&cli, config).await?.receive_payjoin(*amount).await?;
+        }
+        #[cfg(feature = "v2")]
+        Commands::Resume { session_id } => {
+            let session_id = match session_id {
+                Some(s) => Some(SessionId(
+                    s.parse().map_err(|e| anyhow::anyhow!("Invalid session ID UUID: {e}"))?,
+                )),
+                None => None,
+            };
+            build_app(&cli, config).await?.resume_payjoins(session_id).await?;
+        }
+        #[cfg(feature = "v2")]
+        Commands::History => {
+            app::v2::history(&open_database(&config)?)?;
+        }
+        #[cfg(feature = "v2")]
+        Commands::Cancel { session_id, no_broadcast, role } => {
+            let session_id = SessionId(
+                session_id.parse().map_err(|e| anyhow::anyhow!("Invalid session ID UUID: {e}"))?,
+            );
+            build_app(&cli, config).await?.cancel(session_id, *no_broadcast, *role).await?;
+        }
+    };
+
+    Ok(())
+}
+
+/// Open the database without connecting to bitcoind.
+#[cfg(feature = "v2")]
+fn open_database(config: &Config) -> Result<std::sync::Arc<db::Database>> {
+    Ok(std::sync::Arc::new(db::Database::create(&config.db_path)?))
+}
+
+/// Build the App for the selected protocol version, which connects to
+/// bitcoind.
+async fn build_app(cli: &Cli, config: Config) -> Result<Box<dyn AppTrait>> {
     #[allow(clippy::if_same_then_else)]
     let app: Box<dyn AppTrait> = if cli.flags.bip78 {
         #[cfg(feature = "v1")]
@@ -62,36 +106,5 @@ async fn main() -> Result<()> {
             anyhow::bail!("No valid version available - must compile with v1 or v2 feature")
         }
     };
-
-    match &cli.command {
-        Commands::Send { bip21, fee_rate } => {
-            app.send_payjoin(bip21, *fee_rate).await?;
-        }
-        Commands::Receive { amount, .. } => {
-            app.receive_payjoin(*amount).await?;
-        }
-        #[cfg(feature = "v2")]
-        Commands::Resume { session_id } => {
-            let session_id = match session_id {
-                Some(s) => Some(SessionId(
-                    s.parse().map_err(|e| anyhow::anyhow!("Invalid session ID UUID: {e}"))?,
-                )),
-                None => None,
-            };
-            app.resume_payjoins(session_id).await?;
-        }
-        #[cfg(feature = "v2")]
-        Commands::History => {
-            app.history().await?;
-        }
-        #[cfg(feature = "v2")]
-        Commands::Cancel { session_id, no_broadcast, role } => {
-            let session_id = SessionId(
-                session_id.parse().map_err(|e| anyhow::anyhow!("Invalid session ID UUID: {e}"))?,
-            );
-            app.cancel(session_id, *no_broadcast, *role).await?;
-        }
-    };
-
-    Ok(())
+    Ok(app)
 }

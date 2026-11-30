@@ -1780,4 +1780,27 @@ mod e2e {
 
         Ok(())
     }
+
+    /// `history` reads only the database, so it runs when bitcoind is
+    /// unreachable.
+    #[cfg(feature = "v2")]
+    #[tokio::test]
+    async fn history_runs_without_bitcoind() -> Result<(), BoxError> {
+        let temp_dir = tempdir()?;
+        let output = Command::new(env!("CARGO_BIN_EXE_payjoin-cli"))
+            // Nothing listens on port 1.
+            .arg("--rpchost")
+            .arg("http://127.0.0.1:1")
+            .arg("--db-path")
+            .arg(temp_dir.path().join("db"))
+            .arg("--ohttp-relays")
+            .arg("https://relay.example.com")
+            .arg("history")
+            .stderr(Stdio::inherit())
+            .output()
+            .await?;
+        assert!(output.status.success(), "history failed without bitcoind");
+        assert!(String::from_utf8(output.stdout)?.contains("Session ID"));
+        Ok(())
+    }
 }

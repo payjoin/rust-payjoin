@@ -215,6 +215,146 @@ impl<Status: StatusText> fmt::Display for SessionHistoryRow<Status> {
     }
 }
 
+/// Print every sender and receiver session. This reads only the database, so
+/// it does not need a bitcoind connection.
+pub(crate) fn history(db: &Arc<Database>) -> Result<()> {
+    print_header();
+    let mut send_rows = vec![];
+    let mut recv_rows = vec![];
+    db.get_send_session_ids()?.into_iter().for_each(|session_id| {
+        let persister = SenderPersister::from_id(db.clone(), session_id.clone());
+        match replay_sender_event_log(&persister) {
+            Ok((sender_state, _session_history)) => {
+                let fallback_available =
+                    matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: sender_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                send_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: SendSession::Closed(SenderSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                send_rows.push(row);
+            }
+        }
+    });
+
+    db.get_recv_session_ids()?.into_iter().for_each(|session_id| {
+        let persister = ReceiverPersister::from_id(db.clone(), session_id.clone());
+        match replay_receiver_event_log(&persister) {
+            Ok((receiver_state, session_history)) => {
+                let fallback_available = matches!(
+                    receiver_state,
+                    ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
+                ) && session_history.fallback_tx().is_some();
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: receiver_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                recv_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                recv_rows.push(row);
+            }
+        }
+    });
+
+    db.get_inactive_send_session_ids()?.into_iter().for_each(|(session_id, _)| {
+        let persister = SenderPersister::from_id(db.clone(), session_id.clone());
+        match replay_sender_event_log(&persister) {
+            Ok((sender_state, _)) => {
+                let fallback_available =
+                    matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: sender_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                send_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: SendSession::Closed(SenderSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                send_rows.push(row);
+            }
+        }
+    });
+
+    db.get_inactive_recv_session_ids()?.into_iter().for_each(|(session_id, _)| {
+        let persister = ReceiverPersister::from_id(db.clone(), session_id.clone());
+        match replay_receiver_event_log(&persister) {
+            Ok((receiver_state, session_history)) => {
+                let fallback_available = matches!(
+                    receiver_state,
+                    ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
+                ) && session_history.fallback_tx().is_some();
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: receiver_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                recv_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                recv_rows.push(row);
+            }
+        }
+    });
+
+    // Collect every row (active + inactive, sender + receiver), sort by
+    // session id, and print in a single stable order regardless of which
+    // table or active/inactive bucket the row came from.
+    let mut rows: Vec<(SessionId, String)> = Vec::new();
+    for row in send_rows {
+        rows.push((row.session_id.clone(), format!("{row}")));
+    }
+    for row in recv_rows {
+        rows.push((row.session_id.clone(), format!("{row}")));
+    }
+    rows.sort_by_key(|(id, _)| id.clone());
+    for (_, line) in rows {
+        println!("{line}");
+    }
+
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl AppTrait for App {
     async fn new(config: Config) -> Result<Self> {
@@ -530,145 +670,6 @@ impl AppTrait for App {
                 println!("Resumed sessions were interrupted.");
             }
         }
-        Ok(())
-    }
-
-    #[cfg(feature = "v2")]
-    async fn history(&self) -> Result<()> {
-        print_header();
-        let mut send_rows = vec![];
-        let mut recv_rows = vec![];
-        self.db.get_send_session_ids()?.into_iter().for_each(|session_id| {
-            let persister = SenderPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_sender_event_log(&persister) {
-                Ok((sender_state, _session_history)) => {
-                    let fallback_available =
-                        matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: sender_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    send_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: SendSession::Closed(SenderSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    send_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_recv_session_ids()?.into_iter().for_each(|session_id| {
-            let persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_receiver_event_log(&persister) {
-                Ok((receiver_state, session_history)) => {
-                    let fallback_available = matches!(
-                        receiver_state,
-                        ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
-                    ) && session_history.fallback_tx().is_some();
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: receiver_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    recv_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    recv_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_inactive_send_session_ids()?.into_iter().for_each(|(session_id, _)| {
-            let persister = SenderPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_sender_event_log(&persister) {
-                Ok((sender_state, _)) => {
-                    let fallback_available =
-                        matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: sender_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    send_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: SendSession::Closed(SenderSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    send_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_inactive_recv_session_ids()?.into_iter().for_each(|(session_id, _)| {
-            let persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_receiver_event_log(&persister) {
-                Ok((receiver_state, session_history)) => {
-                    let fallback_available = matches!(
-                        receiver_state,
-                        ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
-                    ) && session_history.fallback_tx().is_some();
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: receiver_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    recv_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    recv_rows.push(row);
-                }
-            }
-        });
-
-        // Collect every row (active + inactive, sender + receiver), sort by
-        // session id, and print in a single stable order regardless of which
-        // table or active/inactive bucket the row came from.
-        let mut rows: Vec<(SessionId, String)> = Vec::new();
-        for row in send_rows {
-            rows.push((row.session_id.clone(), format!("{row}")));
-        }
-        for row in recv_rows {
-            rows.push((row.session_id.clone(), format!("{row}")));
-        }
-        rows.sort_by_key(|(id, _)| id.clone());
-        for (_, line) in rows {
-            println!("{line}");
-        }
-
         Ok(())
     }
 

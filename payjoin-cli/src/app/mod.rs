@@ -31,8 +31,6 @@ pub trait App: Send + Sync {
     #[cfg(feature = "v2")]
     async fn resume_payjoins(&self, session_id: Option<SessionId>) -> Result<()>;
     #[cfg(feature = "v2")]
-    async fn history(&self) -> Result<()>;
-    #[cfg(feature = "v2")]
     async fn cancel(
         &self,
         session_id: SessionId,

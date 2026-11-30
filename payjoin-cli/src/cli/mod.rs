@@ -142,6 +142,9 @@ pub enum Commands {
     /// Show payjoin session history
     History,
     #[cfg(feature = "v2")]
+    /// Show how often each OHTTP relay has succeeded and failed (BIP77/v2 only)
+    RelayStats,
+    #[cfg(feature = "v2")]
     /// Cancel a sender or receiver session, broadcasting the fallback transaction by default (BIP77/v2 only)
     Cancel {
         /// The session ID to cancel

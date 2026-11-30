@@ -453,6 +453,30 @@ mod e2e {
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
             check_resume_has_no_sessions(cli_send_resumer).await?;
+
+            // The sender's requests went through the relays, so they are listed
+            let relay_stats = Command::new(payjoin_cli)
+                .arg("--root-certificate")
+                .arg(cert_path)
+                .arg("--rpchost")
+                .arg(&sender_rpchost)
+                .arg("--cookie-file")
+                .arg(cookie_file)
+                .arg("--db-path")
+                .arg(&sender_db_path)
+                .arg("--ohttp-relays")
+                .arg(ohttp_relays)
+                .arg("relay-stats")
+                .stderr(Stdio::inherit())
+                .output()
+                .await?;
+            assert!(relay_stats.status.success(), "relay-stats failed");
+            let relay_stats = String::from_utf8(relay_stats.stdout)?;
+            assert!(relay_stats.starts_with("Relay"), "Missing header: {relay_stats}");
+            assert!(
+                ohttp_relays.split(',').any(|relay| relay_stats.contains(relay)),
+                "No configured relay listed: {relay_stats}"
+            );
             Ok(())
         }
 
@@ -1781,26 +1805,31 @@ mod e2e {
         Ok(())
     }
 
-    /// `history` reads only the database, so it runs when bitcoind is
-    /// unreachable.
+    /// `history` and `relay-stats` read only the database, so they run when
+    /// bitcoind is unreachable.
     #[cfg(feature = "v2")]
     #[tokio::test]
-    async fn history_runs_without_bitcoind() -> Result<(), BoxError> {
+    async fn database_commands_run_without_bitcoind() -> Result<(), BoxError> {
         let temp_dir = tempdir()?;
-        let output = Command::new(env!("CARGO_BIN_EXE_payjoin-cli"))
-            // Nothing listens on port 1.
-            .arg("--rpchost")
-            .arg("http://127.0.0.1:1")
-            .arg("--db-path")
-            .arg(temp_dir.path().join("db"))
-            .arg("--ohttp-relays")
-            .arg("https://relay.example.com")
-            .arg("history")
-            .stderr(Stdio::inherit())
-            .output()
-            .await?;
-        assert!(output.status.success(), "history failed without bitcoind");
-        assert!(String::from_utf8(output.stdout)?.contains("Session ID"));
+        for (command, expected) in
+            [("history", "Session ID"), ("relay-stats", "No relay requests recorded yet.")]
+        {
+            let output = Command::new(env!("CARGO_BIN_EXE_payjoin-cli"))
+                // Nothing listens on port 1.
+                .arg("--rpchost")
+                .arg("http://127.0.0.1:1")
+                .arg("--db-path")
+                .arg(temp_dir.path().join("db"))
+                .arg("--ohttp-relays")
+                .arg("https://relay.example.com")
+                .arg(command)
+                .stderr(Stdio::inherit())
+                .output()
+                .await?;
+            assert!(output.status.success(), "{command} failed without bitcoind");
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(stdout.contains(expected), "unexpected {command} output: {stdout}");
+        }
         Ok(())
     }
 }

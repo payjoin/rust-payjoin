@@ -3,7 +3,8 @@
 //! [`MailroomManager`] hands out the configured relays in a fresh random order
 //! for every request, so a caller tries each relay at most once per request and
 //! moves on to the next one when a relay fails. A relay that fails one request
-//! is still tried on later requests.
+//! is still tried on later requests. Every attempt is recorded in the database
+//! so `payjoin-cli relay-stats` can show how often each relay has failed.
 //!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
@@ -14,22 +15,25 @@
 //! caller then drops the directory. Once a directory is chosen for a session
 //! it must not change. The directory is embedded in the BIP21 URI at session
 //! creation and recovered from the session event log on resume.
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use payjoin::Url;
 
 use super::Config;
+use crate::db::Database;
 
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
+    db: Arc<Database>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
 }
 
 impl MailroomManager {
-    pub fn new(config: Config) -> Self {
-        MailroomManager { config, failed_directories: Arc::new(Mutex::new(Vec::new())) }
+    pub fn new(config: Config, db: Arc<Database>) -> Self {
+        MailroomManager { config, db, failed_directories: Arc::new(Mutex::new(Vec::new())) }
     }
 
     pub fn add_failed_directory(&self, directory: Url) {
@@ -45,6 +49,22 @@ impl MailroomManager {
         }
         relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
         Ok(relays)
+    }
+
+    /// Record a request that `relay` forwarded. A database error is logged
+    /// and otherwise ignored so that it cannot fail the request.
+    pub fn record_relay_success(&self, relay: &Url) {
+        if let Err(e) = self.db.record_relay_success(relay.as_str()) {
+            tracing::warn!("Failed to record success for relay {relay}: {e}");
+        }
+    }
+
+    /// Record a request that failed at `relay`. A database error is logged
+    /// and otherwise ignored so that it cannot fail the request.
+    pub fn record_relay_failure(&self, relay: &Url, error: impl fmt::Display) {
+        if let Err(e) = self.db.record_relay_failure(relay.as_str(), &error.to_string()) {
+            tracing::warn!("Failed to record failure for relay {relay}: {e}");
+        }
     }
 
     pub fn choose_directory(&self) -> Result<Url> {
@@ -113,14 +133,18 @@ impl MailroomManager {
             };
 
             match ohttp_keys {
-                Ok(keys) => return Ok(ValidatedOhttpKeys { ohttp_keys: keys }),
-                // Every failure moves on to the next relay, including an
-                // unexpected status or an oversized body that look like the
-                // directory's fault. An honest, working relay fails these only
-                // when the others do too, so the directory is not blamed until
-                // every relay has failed.
+                Ok(keys) => {
+                    self.record_relay_success(&relay);
+                    return Ok(ValidatedOhttpKeys { ohttp_keys: keys });
+                }
+                // Every failure counts against the relay and moves on to the
+                // next one, including an unexpected status or an oversized
+                // body that look like the directory's fault. An honest,
+                // working relay fails these only when the others do too, so
+                // the directory is not blamed until every relay has failed.
                 Err(e) => {
                     tracing::debug!("Failed to fetch OHTTP keys via relay {relay}: {e:?}");
+                    self.record_relay_failure(&relay, &e);
                     last_error = Some(e);
                 }
             }
@@ -138,6 +162,7 @@ pub(crate) struct ValidatedOhttpKeys {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use clap::Parser;
@@ -193,7 +218,7 @@ mod tests {
         MockRelay { url, requests }
     }
 
-    fn manager(relays: &[&MockRelay]) -> MailroomManager {
+    fn manager(relays: &[&MockRelay], db_dir: &Path) -> (MailroomManager, Arc<Database>) {
         let relays = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(",");
         let cli = Cli::parse_from([
             "payjoin-cli",
@@ -203,15 +228,28 @@ mod tests {
             DIRECTORY,
             "history",
         ]);
-        MailroomManager::new(Config::new(&cli).expect("config should be valid"))
+        let config = Config::new(&cli).expect("config should be valid");
+        let db = Arc::new(
+            Database::create(db_dir.join("payjoin.sqlite")).expect("database should open"),
+        );
+        (MailroomManager::new(config, db.clone()), db)
     }
 
-    /// An error status from one relay does not stop the others being tried.
+    fn stats_for(db: &Database, relay: &MockRelay) -> Option<crate::db::v2::RelayStats> {
+        db.get_relay_stats()
+            .expect("query should succeed")
+            .into_iter()
+            .find(|s| s.relay_url == relay.url.as_str())
+    }
+
+    /// An error status from one relay does not stop the others being tried,
+    /// and every relay that fails is counted.
     #[tokio::test]
     async fn error_status_falls_through_to_every_relay() {
         let a = mock_relay("503 Service Unavailable", vec![]).await;
         let b = mock_relay("503 Service Unavailable", vec![]).await;
-        let manager = manager(&[&a, &b]);
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, db) = manager(&[&a, &b], tmp.path());
         let directory = Url::parse(DIRECTORY).expect("directory URL should be valid");
 
         let err = manager
@@ -223,6 +261,10 @@ mod tests {
 
         for relay in [&a, &b] {
             assert_eq!(relay.requests(), 1, "{}", relay.url);
+            let stats = stats_for(&db, relay).expect("relay should be recorded");
+            assert_eq!((stats.successes, stats.failures), (0, 1), "{}", relay.url);
+            let last_error = stats.last_error.expect("failure should store its error");
+            assert!(last_error.contains("503"), "unexpected error: {last_error}");
         }
     }
 
@@ -232,7 +274,8 @@ mod tests {
     async fn error_status_does_not_prevent_fetch_via_another_relay() {
         let bad = mock_relay("503 Service Unavailable", vec![]).await;
         let good = mock_relay("200 OK", payjoin_test_utils::ohttp_key_config_bytes()).await;
-        let manager = manager(&[&bad, &good]);
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, db) = manager(&[&bad, &good], tmp.path());
         let directory = Url::parse(DIRECTORY).expect("directory URL should be valid");
 
         // Try the bad relay first, so the fall-through always runs.
@@ -241,5 +284,9 @@ mod tests {
 
         assert_eq!(bad.requests(), 1);
         assert_eq!(good.requests(), 1);
+        let bad_stats = stats_for(&db, &bad).expect("bad relay should be recorded");
+        assert_eq!((bad_stats.successes, bad_stats.failures), (0, 1));
+        let good_stats = stats_for(&db, &good).expect("good relay should be recorded");
+        assert_eq!((good_stats.successes, good_stats.failures), (1, 0));
     }
 }

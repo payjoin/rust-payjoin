@@ -146,7 +146,7 @@ Sender and receiver state is saved to a database in the directory from which `pa
 
 ### OHTTP relays
 
-Each v2 request goes to one of the configured `ohttp_relays`, picked at random. If that relay fails, `payjoin-cli` tries the others in random order and fails the request only when every relay has failed.
+Each v2 request goes to one of the configured `ohttp_relays`, picked at random. If that relay fails, `payjoin-cli` tries the others in random order and fails the request only when every relay has failed. The database counts how many requests each relay forwarded and how many failed, whatever the cause of the failure. Run `payjoin-cli relay-stats` to see the counts, and consider removing a relay that fails much more often than the rest. When every relay fails at once, the cause is more likely your network connection or the directory than the relays.
 
 ## Usage
 

@@ -91,6 +91,18 @@ impl Database {
             [],
         )?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS relay_stats (
+                relay_url TEXT PRIMARY KEY,
+                successes INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                last_success_at INTEGER,
+                last_failure_at INTEGER,
+                last_error TEXT
+            )",
+            [],
+        )?;
+
         Ok(())
     }
 

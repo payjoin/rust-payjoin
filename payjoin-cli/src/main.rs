@@ -49,6 +49,10 @@ async fn main() -> Result<()> {
             app::v2::history(&open_database(&config)?)?;
         }
         #[cfg(feature = "v2")]
+        Commands::RelayStats => {
+            app::v2::relay_stats(&open_database(&config)?)?;
+        }
+        #[cfg(feature = "v2")]
         Commands::Cancel { session_id, no_broadcast, role } => {
             let session_id = SessionId(
                 session_id.parse().map_err(|e| anyhow::anyhow!("Invalid session ID UUID: {e}"))?,

@@ -27,7 +27,7 @@ use super::App as AppTrait;
 use crate::app::v2::ohttp::MailroomManager;
 use crate::app::{handle_interrupt, http_agent};
 use crate::cli::Role as CliRole;
-use crate::db::v2::{ReceiverPersister, SenderPersister, SessionId};
+use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
 
 mod ohttp;
@@ -356,11 +356,86 @@ pub(crate) fn history(db: &Arc<Database>) -> Result<()> {
     Ok(())
 }
 
+/// Width of the relay URL column in `relay-stats` output.
+const W_RELAY: usize = 40;
+
+fn print_relay_stats_header() {
+    println!(
+        "{:<W_RELAY$} {:>9} {:>6} {:>7} {:<12} {:<12} Last error",
+        "Relay", "Succeeded", "Failed", "Failed%", "Last success", "Last failure"
+    );
+}
+
+/// Percentage of requests through the relay that failed.
+fn failure_rate(stats: &RelayStats) -> f64 {
+    let total = stats.successes + stats.failures;
+    if total == 0 {
+        0.0
+    } else {
+        stats.failures as f64 * 100.0 / total as f64
+    }
+}
+
+/// How long before `now` the unix timestamp `at` was, e.g. `5m ago`.
+fn format_age(at: Option<i64>, now: i64) -> String {
+    let Some(at) = at else { return "never".to_string() };
+    let secs = now.saturating_sub(at).max(0);
+    match secs {
+        s if s < 60 => format!("{s}s ago"),
+        s if s < 60 * 60 => format!("{}m ago", s / 60),
+        s if s < 24 * 60 * 60 => format!("{}h ago", s / (60 * 60)),
+        s => format!("{}d ago", s / (24 * 60 * 60)),
+    }
+}
+
+struct RelayStatsRow<'a> {
+    stats: &'a RelayStats,
+    now: i64,
+}
+
+impl fmt::Display for RelayStatsRow<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = self.stats;
+        let last_error = stats.last_error.as_deref().unwrap_or("").replace('\n', " ");
+        write!(
+            f,
+            "{:<W_RELAY$} {:>9} {:>6} {:>6.1}% {:<12} {:<12} {}",
+            stats.relay_url,
+            stats.successes,
+            stats.failures,
+            failure_rate(stats),
+            format_age(stats.last_success_at, self.now),
+            format_age(stats.last_failure_at, self.now),
+            last_error
+        )
+    }
+}
+
+/// Print how often each OHTTP relay has succeeded and failed. This reads only
+/// the database, so it does not need a bitcoind connection.
+pub(crate) fn relay_stats(db: &Arc<Database>) -> Result<()> {
+    let mut stats = db.get_relay_stats()?;
+    if stats.is_empty() {
+        println!("No relay requests recorded yet.");
+        return Ok(());
+    }
+    // Worst relays first.
+    stats.sort_by(|a, b| {
+        failure_rate(b).total_cmp(&failure_rate(a)).then_with(|| a.relay_url.cmp(&b.relay_url))
+    });
+    let now = crate::db::now();
+    print_relay_stats_header();
+    for stats in &stats {
+        println!("{}", RelayStatsRow { stats, now }.to_string().trim_end());
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl AppTrait for App {
     async fn new(config: Config) -> Result<Self> {
         let db = Arc::new(Database::create(&config.db_path)?);
-        let mailroom_manager = MailroomManager::new(config.clone());
+        let mailroom_manager = MailroomManager::new(config.clone(), db.clone());
         let (interrupt_tx, interrupt_rx) = watch::channel(());
         tokio::spawn(handle_interrupt(interrupt_tx));
         let wallet = BitcoindWallet::new(&config.bitcoind).await?;
@@ -1400,14 +1475,53 @@ impl App {
                 Err(e) => return Err(e.into()),
             };
             match self.post_request(req).await {
-                Ok(resp) => return Ok(RelayPost::Posted(resp, ctx)),
+                Ok(resp) => {
+                    self.mailroom_manager.record_relay_success(&relay);
+                    return Ok(RelayPost::Posted(resp, ctx));
+                }
                 Err(e) => {
                     tracing::debug!("Request to relay {relay} failed: {e:?}");
+                    self.mailroom_manager.record_relay_failure(&relay, format_args!("{e:#}"));
                     last_error = Some(e);
                 }
             }
         }
         let last_error = last_error.unwrap_or_else(|| anyhow!("No OHTTP relays configured"));
         Err(last_error.context(format!("Request failed via all {relay_count} relays")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(successes: u64, failures: u64) -> RelayStats {
+        RelayStats {
+            relay_url: "https://relay.example.com/".to_string(),
+            successes,
+            failures,
+            last_success_at: None,
+            last_failure_at: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn test_failure_rate() {
+        assert_eq!(failure_rate(&stats(0, 0)), 0.0);
+        assert_eq!(failure_rate(&stats(3, 1)), 25.0);
+        assert_eq!(failure_rate(&stats(0, 2)), 100.0);
+    }
+
+    #[test]
+    fn test_format_age() {
+        let now = 1_000_000;
+        assert_eq!(format_age(None, now), "never");
+        assert_eq!(format_age(Some(now - 59), now), "59s ago");
+        assert_eq!(format_age(Some(now - 60), now), "1m ago");
+        assert_eq!(format_age(Some(now - 2 * 60 * 60), now), "2h ago");
+        assert_eq!(format_age(Some(now - 3 * 24 * 60 * 60), now), "3d ago");
+        // A timestamp in the future, e.g. after a clock change.
+        assert_eq!(format_age(Some(now + 10), now), "0s ago");
     }
 }

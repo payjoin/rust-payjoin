@@ -127,7 +127,7 @@ pub struct AccessControlConfig {
     /// ISO 3166-1 alpha-2 country codes, stored uppercase to match GeoIP.
     #[serde(deserialize_with = "deserialize_country_codes")]
     pub blocked_regions: Vec<String>,
-    #[serde(deserialize_with = "deserialize_trimmed_list")]
+    #[serde(deserialize_with = "deserialize_blocked_ips")]
     pub blocked_ips: Vec<String>,
 }
 
@@ -272,6 +272,20 @@ where
         return Err(D::Error::custom("must list at least one domain"));
     }
     Ok(domains)
+}
+
+#[cfg(feature = "access-control")]
+fn deserialize_blocked_ips<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = deserialize_trimmed_list(deserializer)?;
+    if let Some(entry) =
+        entries.iter().find(|entry| crate::access_control::parse_blocked_ip(entry).is_none())
+    {
+        return Err(D::Error::custom(format!("{entry:?} is not an IP address or CIDR range")));
+    }
+    Ok(entries)
 }
 
 #[cfg(feature = "access-control")]
@@ -532,6 +546,23 @@ mod tests {
         let acme = config.acme.expect("acme set");
         assert_eq!(acme.domains, ["a.io", "b.io"]);
         assert!(acme.contact.is_empty());
+    }
+
+    #[cfg(feature = "access-control")]
+    #[test]
+    fn blocked_ips_must_parse() {
+        let ips = |value| {
+            load("", &[("PJ_ACCESS_CONTROL__BLOCKED_IPS", value)])
+                .map(|c| c.access_control.expect("access control set").blocked_ips)
+        };
+        assert_eq!(
+            ips("192.0.2.0/24,2001:db8::1").expect("loads"),
+            ["192.0.2.0/24", "2001:db8::1"]
+        );
+        for value in ["192.0.2.1,", "192.0.2.1,,192.0.2.2", "192.0.2.400"] {
+            let err = ips(value).expect_err(value).to_string();
+            assert!(err.contains("access_control.blocked_ips"), "{err}");
+        }
     }
 
     #[cfg(feature = "access-control")]

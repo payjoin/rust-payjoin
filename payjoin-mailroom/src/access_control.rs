@@ -6,6 +6,12 @@ use maxminddb::PathElement;
 
 use crate::config::AccessControlConfig;
 
+/// Parse a `blocked_ips` entry: a CIDR range, or a bare IP address that
+/// blocks only itself.
+pub(crate) fn parse_blocked_ip(entry: &str) -> Option<ipnet::IpNet> {
+    entry.parse().ok().or_else(|| entry.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+}
+
 pub struct IpFilter {
     geo_reader: Option<maxminddb::Reader<Vec<u8>>>,
     blocked_regions: HashSet<String>,
@@ -47,12 +53,10 @@ impl IpFilter {
             .blocked_ips
             .iter()
             .map(|s| {
-                s.parse::<ipnet::IpNet>().or_else(|_| {
-                    // Accept bare IP addresses without CIDR prefix length
-                    Ok(ipnet::IpNet::from(s.parse::<IpAddr>()?))
-                })
+                parse_blocked_ip(s)
+                    .ok_or_else(|| anyhow::anyhow!("{s:?} is not an IP address or CIDR range"))
             })
-            .collect::<Result<Vec<_>, anyhow::Error>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self { geo_reader, blocked_regions, blocked_ips })
     }

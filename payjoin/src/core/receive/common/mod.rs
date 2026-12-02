@@ -54,6 +54,15 @@ impl OriginalContext {
     }
 }
 
+/// The fee rate `fee` pays for `weight`, saturating at the maximum rate.
+///
+/// `Amount / Weight` multiplies the fee by 1000 unchecked, which overflows for
+/// the fees a receiver's input weights and fee rates can produce.
+fn proposed_fee_rate(fee: Amount, weight: Weight) -> FeeRate {
+    let sat_per_kwu = u128::from(fee.to_sat()) * 1000 / u128::from(weight.to_wu().max(1));
+    FeeRate::from_sat_per_kwu(u64::try_from(sat_per_kwu).unwrap_or(u64::MAX))
+}
+
 /// The RNG-mutated state under construction. Commit events persist each step's
 /// delta; replay rebuilds this state from them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -518,8 +527,12 @@ impl WantsFeeRange {
         // If the sender specified a fee contribution, the receiver is allowed to decrease the
         // sender's fee output to pay for additional input fees. Any fees in excess of
         // `max_additional_fee_contribution` must be covered by the receiver.
+        // The receiver supplies input weights and fee rates, so the products
+        // below can overflow.
+        let overflow = || InternalPayloadError::FeeCalculationOverflow;
         let input_contribution_weight = self.additional_input_weight();
-        let additional_fee = input_contribution_weight * min_fee_rate;
+        let additional_fee =
+            min_fee_rate.checked_mul_by_weight(input_contribution_weight).ok_or_else(overflow)?;
         tracing::trace!("additional_fee: {additional_fee}");
         let mut receiver_additional_fee = additional_fee;
         if additional_fee >= Amount::ONE_SAT {
@@ -554,16 +567,23 @@ impl WantsFeeRange {
         // The sender's fee contribution can only be used to pay for additional input weight, so
         // any additional outputs must be paid for by the receiver.
         let output_contribution_weight = self.additional_output_weight();
-        receiver_additional_fee += output_contribution_weight * min_fee_rate;
+        let output_fee =
+            min_fee_rate.checked_mul_by_weight(output_contribution_weight).ok_or_else(overflow)?;
+        receiver_additional_fee =
+            receiver_additional_fee.checked_add(output_fee).ok_or_else(overflow)?;
         tracing::trace!("receiver_additional_fee: {receiver_additional_fee}");
         // Ensure that the receiver does not pay more in fees
         // than they would by building a separate transaction at max_effective_fee_rate instead.
-        let max_fee = (input_contribution_weight + output_contribution_weight) * max_fee_rate;
+        let total_weight = input_contribution_weight
+            .checked_add(output_contribution_weight)
+            .ok_or_else(overflow)?;
+        let max_fee = max_fee_rate.checked_mul_by_weight(total_weight).ok_or_else(overflow)?;
         tracing::trace!("max_fee: {max_fee}");
         if receiver_additional_fee > max_fee {
-            let proposed_fee_rate =
-                receiver_additional_fee / (input_contribution_weight + output_contribution_weight);
-            return Err(InternalPayloadError::FeeTooHigh(proposed_fee_rate, max_fee_rate));
+            return Err(InternalPayloadError::FeeTooHigh(
+                proposed_fee_rate(receiver_additional_fee, total_weight),
+                max_fee_rate,
+            ));
         }
         if receiver_additional_fee >= Amount::ONE_SAT {
             // Remove additional miner fee from the receiver's specified output.
@@ -573,8 +593,7 @@ impl WantsFeeRange {
             change_output.value =
                 change_output.value.checked_sub(receiver_additional_fee).ok_or_else(|| {
                     InternalPayloadError::FeeTooHigh(
-                        receiver_additional_fee
-                            / (input_contribution_weight + output_contribution_weight),
+                        proposed_fee_rate(receiver_additional_fee, total_weight),
                         max_fee_rate,
                     )
                 })?;
@@ -1658,6 +1677,73 @@ mod tests {
             .calculate_psbt_with_fee_range(Some(fee_rate), Some(fee_rate))
             .expect("change covering the fee exactly must not error");
         assert_eq!(psbt.unsigned_tx.output[0].value, Amount::ZERO);
+    }
+
+    // Each input weight and fee rate fits a block on its own, but the sum of
+    // several heavy inputs times a high rate overflows u64 sats. That must
+    // error rather than panic, or wrap to a tiny fee in release builds.
+    #[test]
+    fn heavy_inputs_at_high_fee_rate_do_not_overflow() {
+        use crate::receive::InternalPayloadError;
+
+        let original = original_from_test_vector();
+        let mut wants_fee_range =
+            WantsOutputs::new(original, vec![0]).commit_outputs().commit_inputs();
+        for vout in 0..2 {
+            let mut input = p2wpkh_input(vout, Amount::from_sat(100_000));
+            input.expected_weight = Weight::MAX_BLOCK;
+            wants_fee_range.proposal.receiver_inputs.push(input);
+        }
+        // The highest rate whose fee for a single block still fits a u64.
+        let fee_rate = FeeRate::from_sat_per_kwu((u64::MAX - 999) / Weight::MAX_BLOCK.to_wu());
+        assert!(fee_rate.checked_mul_by_weight(Weight::MAX_BLOCK).is_some());
+
+        let result = wants_fee_range.calculate_psbt_with_fee_range(Some(fee_rate), Some(fee_rate));
+        assert!(
+            matches!(result, Err(InternalPayloadError::FeeCalculationOverflow)),
+            "expected FeeCalculationOverflow, got {result:?}"
+        );
+    }
+
+    // The input fee and the output fee each fit u64 sats, but `Amount / Weight`
+    // multiplies their sum by 1000 to report the proposed rate. Reporting
+    // FeeTooHigh must not overflow there.
+    #[test]
+    fn fee_too_high_rate_does_not_overflow() {
+        use crate::receive::InternalPayloadError;
+
+        let original = original_from_test_vector();
+        let wants_outputs = WantsOutputs::new(original, vec![1]);
+        let receiver_output = wants_outputs.payjoin_psbt.unsigned_tx.output[1].clone();
+        let extra_output = TxOut { value: Amount::ONE_SAT, ..receiver_output.clone() };
+        let mut wants_fee_range = wants_outputs
+            .replace_receiver_outputs(
+                [receiver_output.clone(), extra_output],
+                &receiver_output.script_pubkey,
+            )
+            .expect("substitution should succeed")
+            .commit_outputs()
+            .commit_inputs();
+        let mut input = p2wpkh_input(0, Amount::from_sat(100_000));
+        input.expected_weight = Weight::MAX_BLOCK;
+        wants_fee_range.proposal.receiver_inputs.push(input);
+        // The highest rate whose fee for a single block still fits a u64, so
+        // the input fee alone is within 1000 sats of u64::MAX / 1000.
+        let min_rate = FeeRate::from_sat_per_kwu((u64::MAX - 999) / Weight::MAX_BLOCK.to_wu());
+
+        let result = wants_fee_range
+            .calculate_psbt_with_fee_range(Some(min_rate), Some(FeeRate::BROADCAST_MIN));
+        // The sender's contribution and rounding keep the reported rate within
+        // a sat/kwu of the min rate; an overflow would wrap it far below.
+        assert!(
+            matches!(
+                result,
+                Err(InternalPayloadError::FeeTooHigh(rate, max))
+                    if rate.to_sat_per_kwu().abs_diff(min_rate.to_sat_per_kwu()) <= 1
+                        && max == FeeRate::BROADCAST_MIN
+            ),
+            "expected FeeTooHigh at the min rate, got {result:?}"
+        );
     }
 
     // Substituting a receiver output script smaller than the original shrinks

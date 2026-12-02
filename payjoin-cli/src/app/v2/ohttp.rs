@@ -10,8 +10,9 @@
 //! the response inside the relay loop. A relay counts as successful only once
 //! the session has accepted its response. A relay that returns a 2xx with a
 //! truncated body, or one the session rejects transiently, is recorded as
-//! failing, and the next relay is tried. A fatal rejection counts as a
-//! success, since the relay delivered a response the directory sent.
+//! failing, and the next relay is tried. A fatal rejection also counts as a
+//! failure, since a relay can cause one by sending a body that fails OHTTP
+//! decapsulation.
 //!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
@@ -66,7 +67,7 @@ impl MailroomManager {
     /// A relay fails when the HTTP request fails, the body cannot be read, or
     /// the session rejects the response transiently, and the next relay is
     /// tried. A fatal rejection stops, since the session has already persisted
-    /// it, and counts as a success for the relay. Returns an error only
+    /// it, and counts as a failure for the relay. Returns an error only
     /// if building the request fails for a reason other than expiry, or if
     /// every relay fails before reaching the session.
     pub(crate) async fn post_via_relay<S: RelayExchange>(
@@ -115,11 +116,15 @@ impl MailroomManager {
                     transient = true;
                     last_error = Some(anyhow!(message));
                 }
-                // Every fatal rejection comes from a response that passed
-                // OHTTP decapsulation, which a relay cannot forge, so the
-                // relay delivered what the directory sent.
+                // A relay can cause a fatal rejection by sending a body of
+                // the right size that fails OHTTP decapsulation, which the
+                // library treats as fatal. A rejection from the directory or
+                // the other party lands on whichever relay was picked at
+                // random, so it spreads across the relays and does not single
+                // one out.
                 Processed::Fatal(e) => {
-                    self.record_relay_success(&relay);
+                    tracing::debug!("Response via relay {relay} rejected fatally: {e}");
+                    self.record_relay_failure(&relay, &e);
                     return Ok(RelayOutcome::Failed(e));
                 }
                 // A local database error says nothing about the relay.
@@ -544,8 +549,7 @@ mod tests {
     }
 
     /// A fatal rejection has already been persisted, so no other relay is
-    /// tried. The relay delivered the directory's response, so it counts as a
-    /// success.
+    /// tried. A relay can cause a fatal rejection, so it counts as a failure.
     #[tokio::test]
     async fn post_stops_at_a_fatal_rejection() {
         let fatal = mock_relay("200 OK", b"fatal".to_vec()).await;
@@ -561,8 +565,48 @@ mod tests {
 
         assert!(matches!(outcome, RelayOutcome::Failed(e) if e == "fatal rejection"));
         assert_eq!(good.requests(), 0);
-        assert_eq!(counts(&db, &fatal), Some((1, 0)));
+        assert_eq!(counts(&db, &fatal), Some((0, 1)));
         assert_eq!(counts(&db, &good), None);
+    }
+
+    /// A relay that answers with a correctly sized body it made up fails
+    /// OHTTP decapsulation, which aborts a real session, and counts against
+    /// the relay.
+    #[tokio::test]
+    async fn forged_reply_counts_against_the_relay() {
+        use payjoin::receive::v2::ReceiverBuilder;
+
+        let forged =
+            mock_relay("200 OK", vec![0u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES]).await;
+        let honest = mock_relay("200 OK", vec![]).await;
+        let relays = [&forged, &honest];
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, db) = manager(&relays, tmp.path());
+
+        let keys = payjoin::OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("test keys should decode");
+        let address = payjoin::bitcoin::Address::p2wsh(
+            &payjoin::bitcoin::ScriptBuf::new(),
+            payjoin::bitcoin::Network::Regtest,
+        );
+        let persister =
+            crate::db::v2::ReceiverPersister::new(db.clone()).expect("persister should open");
+        let receiver = ReceiverBuilder::new(address, DIRECTORY, keys)
+            .expect("builder should accept the directory")
+            .build()
+            .save(&persister)
+            .expect("session should save");
+
+        let outcome = manager
+            .post_via_relays(urls(&relays), receiver, &persister)
+            .await
+            .expect("an outcome should be returned");
+
+        assert!(matches!(outcome, RelayOutcome::Failed(e) if e.is_fatal()));
+        assert_eq!(honest.requests(), 0);
+        assert_eq!(counts(&db, &forged), Some((0, 1)));
+        let last_error = stats_for(&db, &forged).and_then(|s| s.last_error).unwrap_or_default();
+        assert!(last_error.contains("Decapsulation"), "unexpected error: {last_error}");
     }
 
     /// A storage error stops without trying another relay, and is not

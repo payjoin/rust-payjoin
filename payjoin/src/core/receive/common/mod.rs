@@ -159,6 +159,19 @@ impl WantsOutputs {
         if drain_pays_sender {
             return Err(InternalOutputSubstitutionError::DrainScriptPaysSender.into());
         }
+        // The sender's fee output is found again by value and script, so a
+        // receiver output identical to it could be charged the sender's fee
+        // contribution in its place. Sanitized params guarantee the index
+        // points at a sender output.
+        let duplicates_sender_fee_output = self
+            .original
+            .params
+            .additional_fee_contribution
+            .and_then(|(_, index)| self.original.original_psbt.unsigned_tx.output.get(index))
+            .is_some_and(|fee_output| replacement_outputs.contains(fee_output));
+        if duplicates_sender_fee_output {
+            return Err(InternalOutputSubstitutionError::DuplicatesSenderFeeOutput.into());
+        }
         // Substitute the existing receiver outputs, keeping the sender/receiver output ordering
         for (i, original_output) in
             self.original.original_psbt.unsigned_tx.output.iter().enumerate()
@@ -930,6 +943,47 @@ mod tests {
             .replace_receiver_outputs([receiver_output], &unknown_script)
             .expect_err("the drain must be a replacement output");
         assert_eq!(err, InternalOutputSubstitutionError::InvalidDrainScript.into());
+    }
+
+    #[test]
+    fn replacement_must_not_duplicate_the_sender_fee_output() {
+        let original = original_from_test_vector();
+        // The test vector's fee contribution points at the sender output 0.
+        assert_eq!(original.params.additional_fee_contribution.map(|(_, i)| i), Some(0));
+        let fee_output = original.psbt.unsigned_tx.output[0].clone();
+        let wants_outputs = WantsOutputs::new(original.clone(), vec![1]);
+        let receiver_output = wants_outputs.payjoin_psbt.unsigned_tx.output[1].clone();
+
+        // The sender's fee contribution is taken from the first output equal
+        // to the fee output, which could be the receiver's copy.
+        let err = wants_outputs
+            .clone()
+            .replace_receiver_outputs(
+                [receiver_output.clone(), fee_output.clone()],
+                &receiver_output.script_pubkey,
+            )
+            .expect_err("a receiver output cannot duplicate the sender's fee output");
+        assert_eq!(err, InternalOutputSubstitutionError::DuplicatesSenderFeeOutput.into());
+
+        // The same script at another value is a distinct output.
+        let other_value = TxOut { value: fee_output.value + Amount::ONE_SAT, ..fee_output.clone() };
+        wants_outputs
+            .replace_receiver_outputs(
+                [receiver_output.clone(), other_value],
+                &receiver_output.script_pubkey,
+            )
+            .expect("an output differing from the fee output is accepted");
+
+        // Without a fee contribution no output is searched for, so a copy of
+        // a sender output is accepted.
+        let mut original = original;
+        original.params.additional_fee_contribution = None;
+        WantsOutputs::new(original, vec![1])
+            .replace_receiver_outputs(
+                [receiver_output.clone(), fee_output],
+                &receiver_output.script_pubkey,
+            )
+            .expect("a copy of a sender output is accepted without a fee contribution");
     }
 
     #[test]

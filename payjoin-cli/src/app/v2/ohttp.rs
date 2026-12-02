@@ -15,8 +15,9 @@
 //! decapsulation.
 //!
 //! A relay that does not answer a POST within [`RELAY_TIMEOUT`] fails too,
-//! so one that stalls cannot hold up the request. The library's OHTTP key
-//! fetch sets its own 10 second timeout.
+//! so one that stalls cannot hold up the request, as does one that sends a
+//! body longer than an OHTTP response can be. The library's OHTTP key fetch
+//! sets its own 10 second timeout.
 //!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
@@ -261,6 +262,10 @@ impl MailroomManager {
     }
 }
 
+/// The size of every OHTTP response from a directory. A longer body cannot
+/// be one, so reading stops there.
+const MAX_RESPONSE_BYTES: usize = payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+
 /// POST `req` and read the whole response body, giving up after `timeout`.
 async fn post(http: &reqwest::Client, req: RelayRequest, timeout: Duration) -> Result<Vec<u8>> {
     let response = http
@@ -272,8 +277,24 @@ async fn post(http: &reqwest::Client, req: RelayRequest, timeout: Duration) -> R
         .await
         .and_then(|r| r.error_for_status())
         .context("HTTP request failed")?;
-    let body = response.bytes().await.context("Failed to read response body")?;
-    Ok(body.to_vec())
+    read_limited_body(response).await.context("Failed to read response body")
+}
+
+/// Read `response`'s body, failing once it is longer than
+/// [`MAX_RESPONSE_BYTES`] instead of buffering whatever the relay sends.
+async fn read_limited_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    let too_long = || anyhow!("Body is longer than {MAX_RESPONSE_BYTES} bytes");
+    if response.content_length().is_some_and(|len| len > MAX_RESPONSE_BYTES as u64) {
+        return Err(too_long());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(too_long());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub(crate) struct ValidatedOhttpKeys {
@@ -596,6 +617,34 @@ mod tests {
             let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
             assert!(last_error.contains("timed out"), "unexpected error: {last_error}");
         }
+    }
+
+    /// A body longer than an OHTTP response counts against the relay, whether
+    /// or not the relay declared its length up front.
+    #[tokio::test]
+    async fn oversized_body_falls_through_to_the_next_relay() {
+        let oversized = vec![0u8; MAX_RESPONSE_BYTES + 1];
+        let declared = mock_relay("200 OK", oversized.clone()).await;
+        let mut undeclared_response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        undeclared_response.extend_from_slice(&oversized);
+        let undeclared = mock_relay_raw(undeclared_response).await;
+        let good = mock_relay("200 OK", vec![0u8; MAX_RESPONSE_BYTES]).await;
+        let relays = [&declared, &undeclared, &good];
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, db) = manager(&relays, tmp.path());
+
+        let outcome = manager
+            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
+            .await
+            .expect("the last relay should work");
+
+        assert!(matches!(outcome, RelayOutcome::Done(body) if body.len() == MAX_RESPONSE_BYTES));
+        for relay in [&declared, &undeclared] {
+            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
+            let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
+            assert!(last_error.contains("longer than"), "unexpected error: {last_error}");
+        }
+        assert_eq!(counts(&db, &good), Some((1, 0)));
     }
 
     /// When no relay's response is accepted and one rejection was transient,

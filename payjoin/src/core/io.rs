@@ -166,14 +166,14 @@ impl std::fmt::Display for InternalErrorInner {
         use InternalErrorInner::*;
 
         match &self {
-            Reqwest(e) => e.fmt(f),
-            ParseUrl(e) => e.fmt(f),
-            Io(e) => e.fmt(f),
+            Reqwest(_) => write!(f, "HTTP request failed"),
+            ParseUrl(_) => write!(f, "URL parse failed"),
+            Io(_) => write!(f, "I/O error"),
             InvalidOhttpKeys(e) => {
                 write!(f, "Invalid ohttp keys returned from payjoin directory: {e}")
             }
             #[cfg(feature = "_manual-tls")]
-            Rustls(e) => e.fmt(f),
+            Rustls(_) => write!(f, "TLS error"),
         }
     }
 }
@@ -220,6 +220,39 @@ mod tests {
     use reqwest::Response;
 
     use super::*;
+
+    /// Format an error the way a chain-aware printer such as anyhow's `{:#}`
+    /// does, so a repeated message in the source chain is visible.
+    fn format_chain(error: &dyn std::error::Error) -> String {
+        let mut formatted = error.to_string();
+        let mut source = error.source();
+        while let Some(error) = source {
+            formatted.push_str(": ");
+            formatted.push_str(&error.to_string());
+            source = error.source();
+        }
+        formatted
+    }
+
+    #[test]
+    fn wrapped_errors_report_the_cause_once() {
+        let error = Error::from(std::io::Error::other("disk full"));
+        assert_eq!(error.to_string(), "I/O error");
+        assert_eq!(format_chain(&error), "I/O error: disk full");
+
+        let error = Error::from(crate::into_url::Error::BadScheme);
+        assert_eq!(error.to_string(), "URL parse failed");
+        assert_eq!(format_chain(&error), "URL parse failed: URL scheme is not allowed");
+
+        #[cfg(feature = "_manual-tls")]
+        {
+            let error = Error::from(rustls::Error::General("bad certificate".into()));
+            let chain = format_chain(&error);
+            assert_eq!(error.to_string(), "TLS error");
+            assert!(chain.starts_with("TLS error: "));
+            assert_eq!(chain.matches("bad certificate").count(), 1);
+        }
+    }
 
     fn mock_response(status: StatusCode, body: Vec<u8>) -> Response {
         Response::from(http::response::Response::builder().status(status).body(body).unwrap())

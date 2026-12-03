@@ -3,6 +3,7 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 
+use crate::directory::GatewayResponseExt;
 use crate::metrics::MetricsService;
 
 #[cfg(feature = "access-control")]
@@ -39,6 +40,9 @@ pub async fn check_geoip(req: Request, next: Next) -> Response {
 /// Records one completed HTTP request with bounded `endpoint` and `method`
 /// labels.
 ///
+/// The status recorded for an encapsulated OHTTP gateway response is the
+/// status inside it, since the outer status is always `200`.
+///
 /// The labels are normalized to a small fixed set by `endpoint_label` and
 /// `method_label` before they reach the metric, so a client cannot inflate
 /// label cardinality. Completion is recorded after `next.run` resolves, which
@@ -54,7 +58,7 @@ pub async fn track_metrics(
     let endpoint = endpoint_label(req.uri().path());
 
     let response = next.run(req).await;
-    let status = response.status().as_u16();
+    let status = response.inner_status().unwrap_or(response.status()).as_u16();
 
     metrics.record_http_request(endpoint, method, status);
 

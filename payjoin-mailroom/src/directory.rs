@@ -31,6 +31,25 @@ const BHTTP_RES_FRAMING_BYTES: usize = 1 + 2 + 1 + 2 + 1;
 /// could be stored but never retrieved intact.
 const MAX_MAILBOX_PAYLOAD_BYTES: usize = BHTTP_REQ_BYTES - BHTTP_RES_FRAMING_BYTES;
 
+/// The status of the response the gateway encapsulated, kept as an
+/// extension on the outer response. Extensions are never written to the
+/// wire, so the relay does not learn it.
+#[derive(Clone, Copy, Debug)]
+struct InnerStatus(StatusCode);
+
+/// Reads the status the OHTTP gateway encapsulated in a response.
+pub(crate) trait GatewayResponseExt {
+    /// The status inside the encapsulated response, or `None` if this is
+    /// not an encapsulated gateway response.
+    fn inner_status(&self) -> Option<StatusCode>;
+}
+
+impl<B> GatewayResponseExt for Response<B> {
+    fn inner_status(&self) -> Option<StatusCode> {
+        self.extensions().get::<InnerStatus>().map(|s| s.0)
+    }
+}
+
 const V1_REJECT_RES_JSON: &str =
     r#"{{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}}"#;
 const V1_UNAVAILABLE_RES_JSON: &str = r#"{{"errorCode": "unavailable", "message": "V2 receiver offline. V1 sends require synchronous communications."}}"#;
@@ -199,6 +218,11 @@ impl<D: Db> Service<D> {
     }
 
     /// Handle an encapsulated OHTTP request and return an encapsulated response
+    ///
+    /// Errors before decapsulation are sent without protection, since there
+    /// is no key to encapsulate them with. Every error after it is sent in
+    /// the encapsulated response, as RFC 9458 section 5.2 requires, so the
+    /// client can tell it came from the directory and not the relay.
     async fn handle_ohttp_gateway<B>(&self, body: B) -> Result<Response<Body>, HandlerError>
     where
         B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
@@ -215,6 +239,34 @@ impl<D: Db> Service<D> {
             .ohttp
             .decapsulate(&ohttp_body)
             .map_err(|e| HandlerError::OhttpKeyRejection(e.into()))?;
+
+        let response =
+            self.handle_bhttp_request(bhttp_req).await.unwrap_or_else(|e| e.to_response());
+
+        // Encapsulate OHTTP response. A response too large to encode is
+        // replaced by the error, which always fits.
+        let status = response.status();
+        let (status, bhttp_bytes) = match encode_bhttp_response(response).await {
+            Ok(bytes) => (status, bytes),
+            Err(e) => {
+                let response = e.to_response();
+                (response.status(), encode_bhttp_response(response).await?)
+            }
+        };
+        let ohttp_res = res_ctx
+            .encapsulate(&bhttp_bytes)
+            .map_err(|e| HandlerError::InternalServerError(e.into()))?;
+        assert!(ohttp_res.len() == ENCAPSULATED_MESSAGE_BYTES, "Unexpected OHTTP response size");
+        let mut response = Response::new(full(ohttp_res));
+        response.extensions_mut().insert(InnerStatus(status));
+        Ok(response)
+    }
+
+    /// Parse a decapsulated bhttp request and handle it.
+    async fn handle_bhttp_request(
+        &self,
+        bhttp_req: Vec<u8>,
+    ) -> Result<Response<Body>, HandlerError> {
         let mut cursor = std::io::Cursor::new(bhttp_req);
         let req = bhttp::Message::read_bhttp(&mut cursor)
             .map_err(|e| HandlerError::BadRequest(e.into()))?;
@@ -230,17 +282,7 @@ impl<D: Db> Service<D> {
             http_req = http_req.header(header.name(), header.value())
         }
         let request = http_req.body(full(body))?;
-
-        // Handle decapsulated request
-        let response = self.handle_decapsulated_request(request).await?;
-
-        // Encapsulate OHTTP response
-        let bhttp_bytes = encode_bhttp_response(response).await?;
-        let ohttp_res = res_ctx
-            .encapsulate(&bhttp_bytes)
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-        assert!(ohttp_res.len() == ENCAPSULATED_MESSAGE_BYTES, "Unexpected OHTTP response size");
-        Ok(Response::new(full(ohttp_res)))
+        self.handle_decapsulated_request(request).await
     }
 
     async fn handle_decapsulated_request(
@@ -705,8 +747,6 @@ mod tests {
         path: &str,
         body: &[u8],
     ) -> (StatusCode, Vec<u8>) {
-        let encoded_config = svc.ohttp.config().encode().expect("encode key config");
-        let config = ohttp::KeyConfig::decode(&encoded_config).expect("decode key config");
         let mut message = bhttp::Message::request(
             method.as_bytes().to_vec(),
             b"https".to_vec(),
@@ -716,6 +756,19 @@ mod tests {
         message.write_content(body);
         let mut bhttp_req = Vec::new();
         message.write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_req).expect("encode request");
+        through_gateway_bhttp(svc, bhttp_req).await
+    }
+
+    /// Encapsulate `bhttp_req`, send it to the OHTTP gateway, and return the
+    /// status and content of the encapsulated response. Fails the test if
+    /// the gateway answers without encapsulating, since every response to a
+    /// request it decapsulated must be encapsulated.
+    async fn through_gateway_bhttp(
+        svc: &mut Service<FilesDb>,
+        mut bhttp_req: Vec<u8>,
+    ) -> (StatusCode, Vec<u8>) {
+        let encoded_config = svc.ohttp.config().encode().expect("encode key config");
+        let config = ohttp::KeyConfig::decode(&encoded_config).expect("decode key config");
         if bhttp_req.len() < BHTTP_REQ_BYTES {
             bhttp_req.resize(BHTTP_REQ_BYTES, 0);
         }
@@ -730,18 +783,21 @@ mod tests {
             .body(Body::from(encapsulated))
             .unwrap();
         let res = tower::Service::call(svc, req).await.unwrap();
-        let (parts, res_body) = res.into_parts();
-        let bytes = res_body.collect().await.unwrap().to_bytes();
-        if parts.status != StatusCode::OK {
-            // Handler errors leave the gateway unencapsulated.
-            return (parts.status, bytes.to_vec());
-        }
+        assert_eq!(res.status(), StatusCode::OK, "the gateway must encapsulate its response");
+        let inner_status = res.inner_status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
 
         let bhttp_res = client.decapsulate(&bytes).expect("decapsulate response");
         let message = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(bhttp_res))
             .expect("gateway response must parse");
         let status = message.control().status().expect("response status").code();
-        (StatusCode::from_u16(status).unwrap(), message.content().to_vec())
+        let status = StatusCode::from_u16(status).unwrap();
+        assert_eq!(
+            inner_status,
+            Some(status),
+            "the gateway must record the status it encapsulated"
+        );
+        (status, message.content().to_vec())
     }
 
     #[tokio::test]
@@ -766,6 +822,57 @@ mod tests {
 
         let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A stored payload too large to encode, which `post_mailbox` never
+    /// stores, is replaced by an encapsulated error instead of leaving the
+    /// gateway unencapsulated.
+    #[tokio::test]
+    async fn response_too_large_to_encode_is_an_encapsulated_error() {
+        let mut svc = test_service(None).await;
+        let id = ShortId([0u8; 8]);
+        svc.db
+            .post_v2_payload(&id, vec![0x42; MAX_MAILBOX_PAYLOAD_BYTES + 1])
+            .await
+            .expect("store payload");
+
+        let (status, content) = through_gateway(&mut svc, "GET", &format!("/{id}"), &[]).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_mailbox_id_is_an_encapsulated_bad_request() {
+        let mut svc = test_service(None).await;
+
+        let (status, _) = through_gateway(&mut svc, "POST", "/not-a-mailbox", b"payload").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn malformed_bhttp_request_is_an_encapsulated_bad_request() {
+        let mut svc = test_service(None).await;
+
+        let (status, _) = through_gateway_bhttp(&mut svc, vec![0xFF; BHTTP_REQ_BYTES]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Without decapsulation there is no key to encapsulate with, so the
+    /// gateway rejects the key configuration without protection.
+    #[tokio::test]
+    async fn undecapsulatable_request_is_an_unencapsulated_key_rejection() {
+        let mut svc = test_service(None).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/.well-known/ohttp-gateway")
+            .body(Body::from(vec![0u8; ENCAPSULATED_MESSAGE_BYTES]))
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        let (status, body) = collect_body(res).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("ohttp-key"), "unexpected body: {body}");
     }
 
     /// Pins `MAX_MAILBOX_PAYLOAD_BYTES` to the bhttp framing: the largest

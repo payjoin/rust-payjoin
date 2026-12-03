@@ -27,10 +27,12 @@
 //!
 //! `unwrap_ohttp_keys_or_else_fetch_from_directory` returns user-supplied keys
 //! when present, otherwise fetches OHTTP keys from the given directory through
-//! the relays in random order. It fails only when every relay fails, and the
-//! caller then drops the directory. Once a directory is chosen for a session
-//! it must not change. The directory is embedded in the BIP21 URI at session
-//! creation and recovered from the session event log on resume.
+//! the relays in random order. It fails when an `https` directory answers with
+//! an error or unusable keys, which no other relay would change, or when every
+//! relay fails, and the caller then drops the directory. Once a directory is
+//! chosen for a session it must not change. The directory is embedded in the
+//! BIP21 URI at session creation and recovered from the session event log on
+//! resume.
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -252,11 +254,17 @@ impl MailroomManager {
                     self.record_relay_success(&relay);
                     return Ok(ValidatedOhttpKeys { ohttp_keys: keys });
                 }
-                // Every failure counts against the relay and moves on to the
-                // next one, including an unexpected status or an oversized
-                // body that look like the directory's fault. An honest,
-                // working relay fails these only when the others do too, so
-                // the directory is not blamed until every relay has failed.
+                // The relay only tunnels TLS to an https directory, so it
+                // delivered the directory's answer, and every other relay
+                // would reach the same directory.
+                Err(e) if directory.scheme() == "https" && e.is_directory_response_error() => {
+                    tracing::debug!("Directory {directory} rejected OHTTP keys request: {e:?}");
+                    self.record_relay_success(&relay);
+                    return Err(anyhow!("Failed to fetch OHTTP keys from {directory}: {e}"));
+                }
+                // Any other failure counts against the relay and moves on to
+                // the next one. That includes a directory answer over http,
+                // which the relay could have changed.
                 Err(e) => {
                     tracing::debug!("Failed to fetch OHTTP keys via relay {relay}: {e:?}");
                     self.record_relay_failure(&relay, &e);
@@ -468,18 +476,24 @@ mod tests {
     const HANG_GUARD: Duration = Duration::from_secs(20);
 
     fn manager(relays: &[&MockRelay], db_dir: &Path) -> (MailroomManager, Arc<Database>) {
+        manager_with_args(relays, db_dir, &[])
+    }
+
+    /// [`manager`], with `args` added to the command line.
+    fn manager_with_args(
+        relays: &[&MockRelay],
+        db_dir: &Path,
+        args: &[&str],
+    ) -> (MailroomManager, Arc<Database>) {
         // `main` is not run in unit tests, and reqwest has no fallback
         // provider. Another test may have installed it already.
         let _ = crate::install_crypto_provider();
         let relays = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(",");
-        let cli = Cli::parse_from([
-            "payjoin-cli",
-            "--ohttp-relays",
-            &relays,
-            "--pj-directories",
-            DIRECTORY,
-            "history",
-        ]);
+        let mut command_line =
+            vec!["payjoin-cli", "--ohttp-relays", &relays, "--pj-directories", DIRECTORY];
+        command_line.extend_from_slice(args);
+        command_line.push("history");
+        let cli = Cli::parse_from(command_line);
         let config = Config::new(&cli).expect("config should be valid");
         let db = Arc::new(
             Database::create(db_dir.join("payjoin.sqlite")).expect("database should open"),
@@ -518,6 +532,164 @@ mod tests {
             let last_error = stats.last_error.expect("failure should store its error");
             assert!(last_error.contains("503"), "unexpected error: {last_error}");
         }
+    }
+
+    /// Start a TLS server for `localhost`, like an `https` directory, that
+    /// answers every request with `response`. Returns its port and the DER
+    /// certificate to trust.
+    #[cfg(feature = "_manual-tls")]
+    async fn mock_tls_directory(response: Vec<u8>) -> (u16, Vec<u8>) {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::TlsAcceptor;
+
+        // `ServerConfig::builder` needs the process-wide provider, which this
+        // may be the first to use. Another test may have installed it already.
+        let _ = crate::install_crypto_provider();
+        let cert_key = payjoin_test_utils::local_cert_key();
+        let cert_der = cert_key.cert.der().to_vec();
+        let key = PrivateKeyDer::try_from(cert_key.signing_key.serialize_der())
+            .expect("key should parse");
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+            .expect("TLS config should build");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let port = listener.local_addr().expect("listener should have an address").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else { return };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while head_len(&buf).is_none() {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, cert_der)
+    }
+
+    /// Start an HTTP proxy that accepts every CONNECT and tunnels it to the
+    /// local `port`, the way a relay forwards a request for OHTTP keys. It
+    /// answers any other request itself with an empty 200, the way a relay
+    /// can forge a reply to a request it forwards in the clear.
+    #[cfg(feature = "_manual-tls")]
+    async fn mock_connect_relay(port: u16) -> MockRelay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let addr = listener.local_addr().expect("listener should have an address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_len = loop {
+                        if let Some(head_len) = head_len(&buf) {
+                            break head_len;
+                        }
+                        match client.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if !buf.starts_with(b"CONNECT ") {
+                        let _ = client.write_all(&http_response("200 OK", &[])).await;
+                        return;
+                    }
+                    let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+                    else {
+                        return;
+                    };
+                    if client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err()
+                        || upstream.write_all(&buf[head_len..]).await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}")).expect("relay URL should be valid");
+        MockRelay { url, requests }
+    }
+
+    /// An `https` directory answers through a TLS tunnel the relay cannot
+    /// change, so its error status is not retried through another relay, and
+    /// the relay that delivered it counts as a success.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn https_directory_error_stops_at_the_relay() {
+        let (port, cert_der) =
+            mock_tls_directory(http_response("503 Service Unavailable", &[])).await;
+        let first = mock_connect_relay(port).await;
+        let second = mock_connect_relay(port).await;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let cert_path = tmp.path().join("directory.der");
+        std::fs::write(&cert_path, cert_der).expect("certificate should be written");
+        let cert_path = cert_path.to_str().expect("path should be UTF-8");
+        let (manager, db) =
+            manager_with_args(&[&first, &second], tmp.path(), &["--root-certificate", cert_path]);
+        let directory = Url::parse(&format!("https://localhost:{port}/"))
+            .expect("directory URL should be valid");
+
+        let err = manager
+            .fetch_ohttp_keys_via(urls(&[&first, &second]), &directory)
+            .await
+            .err()
+            .expect("the directory returned an error");
+
+        assert!(err.to_string().contains("503"), "unexpected error: {err}");
+        assert_eq!((first.requests(), second.requests()), (1, 0));
+        assert_eq!(counts(&db, &first), Some((1, 0)));
+        assert_eq!(counts(&db, &second), None);
+    }
+
+    /// An `https` directory that redirects to `http` would let the relay
+    /// answer in the clear, so the fetch refuses the redirect and the relay
+    /// counts as a failure, not a source of the directory's answer.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn https_directory_downgrade_counts_against_the_relay() {
+        let response = b"HTTP/1.1 302 Found\r\n\
+            Location: http://localhost/.well-known/ohttp-gateway\r\n\
+            Content-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        let (port, cert_der) = mock_tls_directory(response).await;
+        let first = mock_connect_relay(port).await;
+        let second = mock_connect_relay(port).await;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let cert_path = tmp.path().join("directory.der");
+        std::fs::write(&cert_path, cert_der).expect("certificate should be written");
+        let cert_path = cert_path.to_str().expect("path should be UTF-8");
+        let (manager, db) =
+            manager_with_args(&[&first, &second], tmp.path(), &["--root-certificate", cert_path]);
+        let directory = Url::parse(&format!("https://localhost:{port}/"))
+            .expect("directory URL should be valid");
+
+        let err = manager
+            .fetch_ohttp_keys_via(urls(&[&first, &second]), &directory)
+            .await
+            .err()
+            .expect("every relay failed");
+
+        assert!(err.to_string().contains("via all 2 relays"), "unexpected error: {err}");
+        assert_eq!((first.requests(), second.requests()), (1, 1));
+        assert_eq!(counts(&db, &first), Some((0, 1)));
+        assert_eq!(counts(&db, &second), Some((0, 1)));
     }
 
     /// After a relay returns an error status, keys are fetched through the

@@ -95,6 +95,21 @@ impl std::error::Error for DecapsulationError {
     }
 }
 
+impl DecapsulationError {
+    /// Returns `true` if the directory's response failed OHTTP decapsulation,
+    /// or was not the size of an encapsulated response.
+    ///
+    /// Such a response did not come from the directory's OHTTP gateway, so the
+    /// OHTTP relay may have caused it, and the error is always transient. An
+    /// error in a response that passed OHTTP decapsulation returns `false`.
+    pub fn is_ohttp_decapsulation_failure(&self) -> bool {
+        matches!(
+            &self.0,
+            InternalDecapsulationError::DirectoryResponse(e) if e.is_ohttp_decapsulation_failure()
+        )
+    }
+}
+
 impl From<InternalDecapsulationError> for DecapsulationError {
     fn from(value: InternalDecapsulationError) -> Self { DecapsulationError(value) }
 }

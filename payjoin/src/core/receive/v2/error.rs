@@ -16,6 +16,15 @@ impl From<InternalSessionError> for SessionError {
     fn from(value: InternalSessionError) -> Self { SessionError(value) }
 }
 
+impl SessionError {
+    pub(crate) fn is_ohttp_decapsulation_failure(&self) -> bool {
+        matches!(
+            &self.0,
+            InternalSessionError::DirectoryResponse(e) if e.is_ohttp_decapsulation_failure()
+        )
+    }
+}
+
 impl From<crate::into_url::Error> for SessionError {
     fn from(e: crate::into_url::Error) -> Self { SessionError(InternalSessionError::ParseUrl(e)) }
 }

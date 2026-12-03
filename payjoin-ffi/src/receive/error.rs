@@ -171,6 +171,15 @@ impl From<payjoin::bitcoin::address::ParseError> for AddressParseError {
 #[error(transparent)]
 pub struct ProtocolError(#[from] receive::ProtocolError);
 
+#[uniffi::export]
+impl ProtocolError {
+    /// Returns `true` if the directory's response failed OHTTP decapsulation,
+    /// or was not the size of an encapsulated response. Such a response did not
+    /// come from the directory, so the OHTTP relay may have caused it, and the
+    /// error is always transient.
+    pub fn is_ohttp_decapsulation_failure(&self) -> bool { self.0.is_ohttp_decapsulation_failure() }
+}
+
 /// The standard format for errors that can be replied as JSON.
 ///
 /// The JSON output includes the following fields:
@@ -338,6 +347,43 @@ mod tests {
 
     #[cfg(feature = "_test-utils")]
     #[test]
+    fn protocol_error_exposes_ohttp_decapsulation_failure() {
+        use std::str::FromStr;
+
+        use payjoin::bitcoin::Address;
+        use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+        use payjoin::persist::InMemoryPersister;
+        use payjoin::receive::v2::{ReceiverBuilder, SessionEvent};
+        use payjoin::OhttpKeys;
+        use payjoin_test_utils::EXAMPLE_URL;
+
+        let address = Address::from_str("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4")
+            .expect("valid address")
+            .assume_checked();
+        let ohttp_keys = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("valid ohttp keys");
+        let persister = InMemoryPersister::<SessionEvent>::default();
+        let receiver = ReceiverBuilder::new(address, EXAMPLE_URL, ohttp_keys)
+            .expect("valid builder")
+            .build()
+            .save(&persister)
+            .expect("in-memory persister is infallible");
+
+        // A right-sized garbage body fails OHTTP decapsulation.
+        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let err = receiver
+            .process_response(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx)
+            .save(&persister)
+            .expect_err("garbage response should fail");
+        match ReceiverPersistedError::from(err) {
+            ReceiverPersistedError::Transient(ReceiverError::Protocol(e)) =>
+                assert!(e.is_ohttp_decapsulation_failure()),
+            other => panic!("expected a transient protocol error, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "_test-utils")]
+    #[test]
     fn persisted_error_classifies_transient_and_fatal() {
         use std::str::FromStr;
 
@@ -371,13 +417,26 @@ mod tests {
         assert!(err.is_transient());
         assert!(matches!(ReceiverPersistedError::from(err), ReceiverPersistedError::Transient(_)));
 
-        // A right-sized garbage body fails OHTTP decapsulation, which is
-        // fatal, so the binding error classifies it as fatal.
+        // A right-sized garbage body fails OHTTP decapsulation. The relay may
+        // have sent it, so it is retryable too.
         let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
         let err = receiver
+            .clone()
             .process_response(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx)
             .save(&persister)
             .expect_err("garbage response should fail");
+        assert!(err.is_transient());
+        assert!(matches!(ReceiverPersistedError::from(err), ReceiverPersistedError::Transient(_)));
+
+        // A response from the directory's gateway that is not valid bhttp is
+        // fatal, so the binding error classifies it as fatal.
+        let (req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        // All zeros parse as a bhttp request, which has no response status.
+        let response = payjoin_test_utils::ohttp_gateway_response(&req.body, &[]);
+        let err = receiver
+            .process_response(&response, ctx)
+            .save(&persister)
+            .expect_err("invalid bhttp response should fail");
         assert!(err.is_fatal());
         assert!(matches!(ReceiverPersistedError::from(err), ReceiverPersistedError::Fatal(_)));
     }

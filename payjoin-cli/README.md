@@ -144,6 +144,10 @@ for inspiration.
 
 Sender and receiver state is saved to a database in the directory from which `payjoin-cli` is run, called `payjoin.sqlite`. Once a send or receive session is started, it may resume using the `resume` argument if prior payjoin sessions have not yet complete.
 
+### OHTTP relays
+
+Each v2 request goes to one of the configured `ohttp_relays`, picked at random. If that relay fails, `payjoin-cli` tries the others in random order and fails the request only when every relay has failed. The database counts the successes and failures of each relay. A request succeeds when the relay returns OHTTP keys or a reply the session accepts. It fails on a connection error, an HTTP error status, an unreadable response, or a reply the session rejects. A relay can cause a rejection by sending a reply that fails OHTTP decryption. A rejection from the directory or the other party lands on whichever relay was picked at random, so it spreads across the relays and does not single one out. Run `payjoin-cli relay-stats` to see the counts, and consider removing a relay that fails much more often than the rest. When every relay fails at once, the cause is more likely your network connection or the directory than the relays.
+
 ## Usage
 
 Get a list of commands and options:

@@ -25,7 +25,12 @@ impl Database {
         // the first one used during init_schema.
         let manager = SqliteConnectionManager::file(path.as_ref())
             .with_init(|conn| conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;"));
-        let pool = Pool::new(manager)?;
+        // An exclusive-mode connection holds its lock until it closes, and the
+        // pool keeps connections open. A second connection could never take
+        // the lock from the first, so overlapping calls would fail with
+        // "database is locked". With a single connection they wait for the
+        // pool instead.
+        let pool = Pool::builder().max_size(1).build(manager)?;
 
         // Initialize database schema
         let conn = pool.get()?;
@@ -86,6 +91,18 @@ impl Database {
             [],
         )?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS relay_stats (
+                relay_url TEXT PRIMARY KEY,
+                successes INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                last_success_at INTEGER,
+                last_failure_at INTEGER,
+                last_error TEXT
+            )",
+            [],
+        )?;
+
         Ok(())
     }
 
@@ -108,3 +125,39 @@ impl Database {
 
 #[cfg(feature = "v2")]
 pub(crate) mod v2;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn outpoint(vout: u32) -> OutPoint { OutPoint { vout, ..OutPoint::null() } }
+
+    /// A call that overlaps another one waits for it, and the database stays
+    /// usable afterwards.
+    #[test]
+    fn overlapping_calls_do_not_lock_each_other_out() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let db = Arc::new(Database::create(tmp.path().join("payjoin.sqlite")).expect("db opens"));
+
+        // Write on one connection so that it holds the exclusive lock.
+        let conn = db.get_connection().expect("connection should be available");
+        conn.execute(
+            "INSERT INTO inputs_seen (outpoint, created_at) VALUES (?1, ?2)",
+            params![serialize(&outpoint(0)), now()],
+        )
+        .expect("write should succeed");
+
+        let other = std::thread::spawn({
+            let db = db.clone();
+            move || db.insert_input_seen_before(outpoint(1))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(conn);
+
+        assert!(!other.join().expect("thread should not panic").expect("overlapping write"));
+        assert!(db.insert_input_seen_before(outpoint(1)).expect("later write"));
+    }
+}

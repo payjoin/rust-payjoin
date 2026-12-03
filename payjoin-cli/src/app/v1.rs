@@ -147,11 +147,6 @@ impl AppTrait for App {
     }
 
     #[cfg(feature = "v2")]
-    async fn history(&self) -> Result<()> {
-        unimplemented!("history not implemented for v1");
-    }
-
-    #[cfg(feature = "v2")]
     async fn cancel(
         &self,
         _session_id: crate::db::v2::SessionId,

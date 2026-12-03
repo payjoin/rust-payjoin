@@ -322,6 +322,64 @@ impl Database {
     }
 }
 
+/// Counts of requests sent through one OHTTP relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayStats {
+    pub(crate) relay_url: String,
+    pub(crate) successes: u64,
+    pub(crate) failures: u64,
+    pub(crate) last_success_at: Option<i64>,
+    pub(crate) last_failure_at: Option<i64>,
+    pub(crate) last_error: Option<String>,
+}
+
+impl Database {
+    pub(crate) fn record_relay_success(&self, relay_url: &str) -> Result<()> {
+        let conn = self.get_connection()?;
+        conn.execute(
+            "INSERT INTO relay_stats (relay_url, successes, last_success_at) VALUES (?1, 1, ?2)
+             ON CONFLICT(relay_url) DO UPDATE SET
+                successes = successes + 1,
+                last_success_at = excluded.last_success_at",
+            params![relay_url, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_relay_failure(&self, relay_url: &str, error: &str) -> Result<()> {
+        let conn = self.get_connection()?;
+        conn.execute(
+            "INSERT INTO relay_stats (relay_url, failures, last_failure_at, last_error)
+             VALUES (?1, 1, ?2, ?3)
+             ON CONFLICT(relay_url) DO UPDATE SET
+                failures = failures + 1,
+                last_failure_at = excluded.last_failure_at,
+                last_error = excluded.last_error",
+            params![relay_url, now(), error],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn get_relay_stats(&self) -> Result<Vec<RelayStats>> {
+        let conn = self.get_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT relay_url, successes, failures, last_success_at, last_failure_at, last_error
+             FROM relay_stats ORDER BY relay_url ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RelayStats {
+                relay_url: row.get(0)?,
+                successes: row.get(1)?,
+                failures: row.get(2)?,
+                last_success_at: row.get(3)?,
+                last_failure_at: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
 #[cfg(all(test, feature = "v2"))]
 mod tests {
     use std::sync::Arc;
@@ -331,10 +389,12 @@ mod tests {
     use super::*;
 
     fn create_test_db() -> Arc<Database> {
-        // Use an in-memory database for tests
+        // Use an in-memory database for tests. Each in-memory connection is
+        // a separate database, so keep one connection like production does.
         let manager = r2d2_sqlite::SqliteConnectionManager::memory()
             .with_init(|conn| conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;"));
-        let pool = r2d2::Pool::new(manager).expect("pool creation should succeed");
+        let pool =
+            r2d2::Pool::builder().max_size(1).build(manager).expect("pool creation should succeed");
         let conn = pool.get().expect("connection should succeed");
         Database::init_schema(&conn).expect("schema init should succeed");
         Arc::new(Database(pool))
@@ -399,5 +459,36 @@ mod tests {
             matches!(err, Error::DuplicateSendSession(DuplicateKind::Uri)),
             "expected DuplicateSendSession(Uri), got: {err:?}"
         );
+    }
+
+    #[test]
+    fn test_relay_stats_accumulate_per_relay() {
+        let db = create_test_db();
+        let a = "https://relay-a.example.com/";
+        let b = "https://relay-b.example.com/";
+
+        assert!(db.get_relay_stats().expect("query should succeed").is_empty());
+
+        db.record_relay_success(a).expect("record should succeed");
+        db.record_relay_success(a).expect("record should succeed");
+        db.record_relay_failure(a, "first").expect("record should succeed");
+        db.record_relay_failure(a, "second").expect("record should succeed");
+        db.record_relay_failure(b, "timeout").expect("record should succeed");
+
+        let stats = db.get_relay_stats().expect("query should succeed");
+        assert_eq!(stats.len(), 2);
+
+        assert_eq!(stats[0].relay_url, a);
+        assert_eq!(stats[0].successes, 2);
+        assert_eq!(stats[0].failures, 2);
+        assert!(stats[0].last_success_at.is_some());
+        assert!(stats[0].last_failure_at.is_some());
+        assert_eq!(stats[0].last_error.as_deref(), Some("second"));
+
+        assert_eq!(stats[1].relay_url, b);
+        assert_eq!(stats[1].successes, 0);
+        assert_eq!(stats[1].failures, 1);
+        assert_eq!(stats[1].last_success_at, None);
+        assert_eq!(stats[1].last_error.as_deref(), Some("timeout"));
     }
 }

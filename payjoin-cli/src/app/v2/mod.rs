@@ -24,13 +24,15 @@ use tokio::sync::watch;
 use super::config::Config;
 use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
+use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::{handle_interrupt, http_agent};
+use crate::app::v2::relay_exchange::RelayOutcome;
 use crate::cli::Role as CliRole;
-use crate::db::v2::{ReceiverPersister, SenderPersister, SessionId};
+use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
 
 mod ohttp;
+mod relay_exchange;
 
 const W_ID: usize = 36;
 const W_ROLE: usize = 15;
@@ -61,30 +63,6 @@ enum ResolutionCheck {
     Confirming,
     /// The session was closed.
     Closed,
-}
-
-/// A request-construction error that can report whether it was caused by
-/// session expiry. Implemented by the sender/receiver request-building error
-/// types so `post_via_relay` can hand expiry back to the caller (which owns the
-/// typestate needed to react) instead of flattening it into `anyhow::Error`.
-trait RequestExpiry {
-    fn expired(&self) -> bool;
-}
-
-impl RequestExpiry for payjoin::send::v2::CreateRequestError {
-    fn expired(&self) -> bool { self.is_expired() }
-}
-
-impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
-    fn expired(&self) -> bool { self.is_expired() }
-}
-
-/// Outcome of building and posting a request via `post_via_relay`. HTTP
-/// failures are retried against other relays inside the helper; only session
-/// expiry and fatal build errors escape to the caller.
-enum RelayPost<T> {
-    Posted(reqwest::Response, T),
-    Expired,
 }
 
 #[derive(Clone)]
@@ -215,11 +193,226 @@ impl<Status: StatusText> fmt::Display for SessionHistoryRow<Status> {
     }
 }
 
+/// Print every sender and receiver session. This reads only the database, so
+/// it does not need a bitcoind connection.
+pub(crate) fn history(db: &Arc<Database>) -> Result<()> {
+    print_header();
+    let mut send_rows = vec![];
+    let mut recv_rows = vec![];
+    db.get_send_session_ids()?.into_iter().for_each(|session_id| {
+        let persister = SenderPersister::from_id(db.clone(), session_id.clone());
+        match replay_sender_event_log(&persister) {
+            Ok((sender_state, _session_history)) => {
+                let fallback_available =
+                    matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: sender_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                send_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: SendSession::Closed(SenderSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                send_rows.push(row);
+            }
+        }
+    });
+
+    db.get_recv_session_ids()?.into_iter().for_each(|session_id| {
+        let persister = ReceiverPersister::from_id(db.clone(), session_id.clone());
+        match replay_receiver_event_log(&persister) {
+            Ok((receiver_state, session_history)) => {
+                let fallback_available = matches!(
+                    receiver_state,
+                    ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
+                ) && session_history.fallback_tx().is_some();
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: receiver_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                recv_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                recv_rows.push(row);
+            }
+        }
+    });
+
+    db.get_inactive_send_session_ids()?.into_iter().for_each(|(session_id, _)| {
+        let persister = SenderPersister::from_id(db.clone(), session_id.clone());
+        match replay_sender_event_log(&persister) {
+            Ok((sender_state, _)) => {
+                let fallback_available =
+                    matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: sender_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                send_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Sender,
+                    status: SendSession::Closed(SenderSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                send_rows.push(row);
+            }
+        }
+    });
+
+    db.get_inactive_recv_session_ids()?.into_iter().for_each(|(session_id, _)| {
+        let persister = ReceiverPersister::from_id(db.clone(), session_id.clone());
+        match replay_receiver_event_log(&persister) {
+            Ok((receiver_state, session_history)) => {
+                let fallback_available = matches!(
+                    receiver_state,
+                    ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
+                ) && session_history.fallback_tx().is_some();
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: receiver_state.clone(),
+                    error_message: None,
+                    fallback_available,
+                };
+                recv_rows.push(row);
+            }
+            Err(e) => {
+                let row = SessionHistoryRow {
+                    session_id,
+                    role: Role::Receiver,
+                    status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
+                    error_message: Some(e.to_string()),
+                    fallback_available: false,
+                };
+                recv_rows.push(row);
+            }
+        }
+    });
+
+    // Collect every row (active + inactive, sender + receiver), sort by
+    // session id, and print in a single stable order regardless of which
+    // table or active/inactive bucket the row came from.
+    let mut rows: Vec<(SessionId, String)> = Vec::new();
+    for row in send_rows {
+        rows.push((row.session_id.clone(), format!("{row}")));
+    }
+    for row in recv_rows {
+        rows.push((row.session_id.clone(), format!("{row}")));
+    }
+    rows.sort_by_key(|(id, _)| id.clone());
+    for (_, line) in rows {
+        println!("{line}");
+    }
+
+    Ok(())
+}
+
+/// Width of the relay URL column in `relay-stats` output.
+const W_RELAY: usize = 40;
+
+fn print_relay_stats_header() {
+    println!(
+        "{:<W_RELAY$} {:>9} {:>6} {:>7} {:<12} {:<12} Last error",
+        "Relay", "Succeeded", "Failed", "Failed%", "Last success", "Last failure"
+    );
+}
+
+/// Percentage of requests through the relay that failed.
+fn failure_rate(stats: &RelayStats) -> f64 {
+    let total = stats.successes + stats.failures;
+    if total == 0 {
+        0.0
+    } else {
+        stats.failures as f64 * 100.0 / total as f64
+    }
+}
+
+/// How long before `now` the unix timestamp `at` was, e.g. `5m ago`.
+fn format_age(at: Option<i64>, now: i64) -> String {
+    let Some(at) = at else { return "never".to_string() };
+    let secs = now.saturating_sub(at).max(0);
+    match secs {
+        s if s < 60 => format!("{s}s ago"),
+        s if s < 60 * 60 => format!("{}m ago", s / 60),
+        s if s < 24 * 60 * 60 => format!("{}h ago", s / (60 * 60)),
+        s => format!("{}d ago", s / (24 * 60 * 60)),
+    }
+}
+
+struct RelayStatsRow<'a> {
+    stats: &'a RelayStats,
+    now: i64,
+}
+
+impl fmt::Display for RelayStatsRow<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = self.stats;
+        let last_error = stats.last_error.as_deref().unwrap_or("").replace('\n', " ");
+        write!(
+            f,
+            "{:<W_RELAY$} {:>9} {:>6} {:>6.1}% {:<12} {:<12} {}",
+            stats.relay_url,
+            stats.successes,
+            stats.failures,
+            failure_rate(stats),
+            format_age(stats.last_success_at, self.now),
+            format_age(stats.last_failure_at, self.now),
+            last_error
+        )
+    }
+}
+
+/// Print how often each OHTTP relay has succeeded and failed. This reads only
+/// the database, so it does not need a bitcoind connection.
+pub(crate) fn relay_stats(db: &Arc<Database>) -> Result<()> {
+    let mut stats = db.get_relay_stats()?;
+    if stats.is_empty() {
+        println!("No relay requests recorded yet.");
+        return Ok(());
+    }
+    // Worst relays first.
+    stats.sort_by(|a, b| {
+        failure_rate(b).total_cmp(&failure_rate(a)).then_with(|| a.relay_url.cmp(&b.relay_url))
+    });
+    let now = crate::db::now();
+    print_relay_stats_header();
+    for stats in &stats {
+        println!("{}", RelayStatsRow { stats, now }.to_string().trim_end());
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl AppTrait for App {
     async fn new(config: Config) -> Result<Self> {
         let db = Arc::new(Database::create(&config.db_path)?);
-        let mailroom_manager = MailroomManager::new(config.clone());
+        let mailroom_manager = MailroomManager::new(config.clone(), db.clone());
         let (interrupt_tx, interrupt_rx) = watch::channel(());
         tokio::spawn(handle_interrupt(interrupt_tx));
         let wallet = BitcoindWallet::new(&config.bitcoind).await?;
@@ -254,7 +447,7 @@ impl AppTrait for App {
                 .build_recommended(fee_rate)
                 .with_context(|| "Failed to build payjoin request")?
                 .create_v1_post_request();
-                let http = http_agent(&self.config)?;
+                let http = crate::app::http_agent(&self.config)?;
                 let body = String::from_utf8(req.body.clone()).unwrap();
                 println!("Sending Original PSBT to {}", req.url);
                 let response = match http
@@ -381,7 +574,6 @@ impl AppTrait for App {
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
-                    self.mailroom_manager.clear_failed_relays();
                     continue;
                 }
             }
@@ -530,145 +722,6 @@ impl AppTrait for App {
                 println!("Resumed sessions were interrupted.");
             }
         }
-        Ok(())
-    }
-
-    #[cfg(feature = "v2")]
-    async fn history(&self) -> Result<()> {
-        print_header();
-        let mut send_rows = vec![];
-        let mut recv_rows = vec![];
-        self.db.get_send_session_ids()?.into_iter().for_each(|session_id| {
-            let persister = SenderPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_sender_event_log(&persister) {
-                Ok((sender_state, _session_history)) => {
-                    let fallback_available =
-                        matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: sender_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    send_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: SendSession::Closed(SenderSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    send_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_recv_session_ids()?.into_iter().for_each(|session_id| {
-            let persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_receiver_event_log(&persister) {
-                Ok((receiver_state, session_history)) => {
-                    let fallback_available = matches!(
-                        receiver_state,
-                        ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
-                    ) && session_history.fallback_tx().is_some();
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: receiver_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    recv_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    recv_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_inactive_send_session_ids()?.into_iter().for_each(|(session_id, _)| {
-            let persister = SenderPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_sender_event_log(&persister) {
-                Ok((sender_state, _)) => {
-                    let fallback_available =
-                        matches!(sender_state, SendSession::Closed(SenderSessionOutcome::Aborted));
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: sender_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    send_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Sender,
-                        status: SendSession::Closed(SenderSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    send_rows.push(row);
-                }
-            }
-        });
-
-        self.db.get_inactive_recv_session_ids()?.into_iter().for_each(|(session_id, _)| {
-            let persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
-            match replay_receiver_event_log(&persister) {
-                Ok((receiver_state, session_history)) => {
-                    let fallback_available = matches!(
-                        receiver_state,
-                        ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)
-                    ) && session_history.fallback_tx().is_some();
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: receiver_state.clone(),
-                        error_message: None,
-                        fallback_available,
-                    };
-                    recv_rows.push(row);
-                }
-                Err(e) => {
-                    let row = SessionHistoryRow {
-                        session_id,
-                        role: Role::Receiver,
-                        status: ReceiveSession::Closed(ReceiverSessionOutcome::Aborted),
-                        error_message: Some(e.to_string()),
-                        fallback_available: false,
-                    };
-                    recv_rows.push(row);
-                }
-            }
-        });
-
-        // Collect every row (active + inactive, sender + receiver), sort by
-        // session id, and print in a single stable order regardless of which
-        // table or active/inactive bucket the row came from.
-        let mut rows: Vec<(SessionId, String)> = Vec::new();
-        for row in send_rows {
-            rows.push((row.session_id.clone(), format!("{row}")));
-        }
-        for row in recv_rows {
-            rows.push((row.session_id.clone(), format!("{row}")));
-        }
-        rows.sort_by_key(|(id, _)| id.clone());
-        for (_, line) in rows {
-            println!("{line}");
-        }
-
         Ok(())
     }
 
@@ -951,26 +1004,21 @@ impl App {
         sender: Sender<WithReplyKey>,
         persister: &SenderPersister,
     ) -> Result<SendSession> {
-        let (response, ctx) =
-            match self.post_via_relay(|relay| sender.create_v2_post_request(relay)).await? {
-                RelayPost::Posted(resp, ctx) => (resp, ctx),
-                RelayPost::Expired => {
-                    self.cancel_sender_session(persister.session_id(), true)?;
-                    return Ok(SendSession::Closed(SenderSessionOutcome::Aborted));
-                }
-            };
-        match sender.process_response(&response.bytes().await?, ctx).save(persister) {
-            Ok(sender) => {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
+            RelayOutcome::Done(sender) => {
                 persister.print("Posted Original PSBT...");
                 Ok(SendSession::PollingForProposal(sender))
             }
-            Err(e) if e.is_transient() => {
-                tracing::debug!("Transient error posting original proposal, retrying: {e:?}");
-                let sender = e.transient_state().expect("transient error carries current state");
+            RelayOutcome::Transient(sender) => {
+                tracing::debug!("Transient error posting original proposal, retrying");
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 Ok(SendSession::WithReplyKey(sender))
             }
-            Err(e) => Err(e.into()),
+            RelayOutcome::Expired => {
+                self.cancel_sender_session(persister.session_id(), true)?;
+                Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(e) => Err(e.into()),
         }
     }
 
@@ -979,31 +1027,25 @@ impl App {
         sender: Sender<PollingForProposal>,
         persister: &SenderPersister,
     ) -> Result<SendSession> {
-        let (response, ctx) =
-            match self.post_via_relay(|relay| sender.create_poll_request(relay)).await? {
-                RelayPost::Posted(resp, ctx) => (resp, ctx),
-                RelayPost::Expired => {
-                    self.cancel_sender_session(persister.session_id(), true)?;
-                    return Ok(SendSession::Closed(SenderSessionOutcome::Aborted));
-                }
-            };
-        let res = sender.clone().process_response(&response.bytes().await?, ctx).save(persister);
-        match res {
-            Ok(OptionalTransitionOutcome::Progress(psbt)) => {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
+            RelayOutcome::Done(OptionalTransitionOutcome::Progress(psbt)) => {
                 persister.print("Proposal received. Processing...");
                 Ok(SendSession::Closed(SenderSessionOutcome::Success(psbt)))
             }
-            Ok(OptionalTransitionOutcome::Stasis(current_state)) => {
+            RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) => {
                 persister.print("No response yet.");
                 Ok(SendSession::PollingForProposal(current_state))
             }
-            Err(e) if e.is_transient() => {
-                tracing::debug!("Transient error polling for proposal, retrying: {e:?}");
-                let sender = e.transient_state().expect("transient error carries current state");
+            RelayOutcome::Transient(sender) => {
+                tracing::debug!("Transient error polling for proposal, retrying");
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 Ok(SendSession::PollingForProposal(sender))
             }
-            Err(re) => {
+            RelayOutcome::Expired => {
+                self.cancel_sender_session(persister.session_id(), true)?;
+                Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(re) => {
                 persister.print(&re);
                 tracing::debug!("{re:?}");
                 Err(anyhow!("Response error").context(re))
@@ -1071,32 +1113,24 @@ impl App {
         persister: &ReceiverPersister,
     ) -> Result<ReceiveSession> {
         persister.print("Polling receive request...");
-        let (ohttp_response, context) =
-            match self.post_via_relay(|relay| session.create_poll_request(relay)).await? {
-                RelayPost::Posted(resp, ctx) => (resp, ctx),
-                RelayPost::Expired => {
-                    self.cancel_receiver_session(persister.session_id(), true)?;
-                    return Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted));
-                }
-            };
-        let state_transition = session
-            .process_response(ohttp_response.bytes().await?.to_vec().as_slice(), context)
-            .save(persister);
-        match state_transition {
-            Ok(OptionalTransitionOutcome::Progress(next_state)) => {
+        match self.mailroom_manager.post_via_relay(session, persister).await? {
+            RelayOutcome::Done(OptionalTransitionOutcome::Progress(next_state)) => {
                 persister
                     .print("Got a request from the sender. Responding with a Payjoin proposal.");
                 Ok(ReceiveSession::UncheckedOriginalPayload(next_state))
             }
-            Ok(OptionalTransitionOutcome::Stasis(current_state)) =>
+            RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) =>
                 Ok(ReceiveSession::Initialized(current_state)),
-            Err(e) if e.is_transient() => {
-                tracing::debug!("Transient error polling for request, retrying: {e:?}");
-                let session = e.transient_state().expect("transient error carries current state");
+            RelayOutcome::Transient(session) => {
+                tracing::debug!("Transient error polling for request, retrying");
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 Ok(ReceiveSession::Initialized(session))
             }
-            Err(e) => Err(e.into()),
+            RelayOutcome::Expired => {
+                self.cancel_receiver_session(persister.session_id(), true)?;
+                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(e) => Err(e.into()),
         }
     }
 
@@ -1222,26 +1256,21 @@ impl App {
         proposal: Receiver<PayjoinProposal>,
         persister: &ReceiverPersister,
     ) -> Result<ReceiveSession> {
-        let (res, ohttp_ctx) =
-            match self.post_via_relay(|relay| proposal.create_post_request(relay)).await? {
-                RelayPost::Posted(resp, ctx) => (resp, ctx),
-                RelayPost::Expired => {
-                    self.cancel_receiver_session(persister.session_id(), true)?;
-                    return Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted));
-                }
-            };
-        match proposal.process_response(&res.bytes().await?, ohttp_ctx).save(persister) {
-            Ok(session) => {
+        match self.mailroom_manager.post_via_relay(proposal, persister).await? {
+            RelayOutcome::Done(session) => {
                 persister.print("Response successful.");
                 Ok(ReceiveSession::Monitor(session))
             }
-            Err(e) if e.is_transient() => {
-                tracing::debug!("Transient error sending payjoin proposal, retrying: {e:?}");
-                let proposal = e.transient_state().expect("transient error carries current state");
+            RelayOutcome::Transient(proposal) => {
+                tracing::debug!("Transient error sending payjoin proposal, retrying");
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 Ok(ReceiveSession::PayjoinProposal(proposal))
             }
-            Err(e) => Err(e.into()),
+            RelayOutcome::Expired => {
+                self.cancel_receiver_session(persister.session_id(), true)?;
+                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(e) => Err(e.into()),
         }
     }
 
@@ -1327,35 +1356,25 @@ impl App {
         session: Receiver<HasReplyableError>,
         persister: &ReceiverPersister,
     ) -> Result<ReceiveSession> {
-        let (err_response, err_ctx) =
-            match self.post_via_relay(|relay| session.create_error_request(relay)).await? {
-                RelayPost::Posted(resp, ctx) => (resp, ctx),
-                RelayPost::Expired => {
-                    self.cancel_receiver_session(persister.session_id(), true)?;
-                    return Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted));
-                }
-            };
-        let err_bytes = match err_response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => return Err(anyhow!("Failed to get error response bytes: {}", e)),
-        };
-
-        match session.process_error_response(&err_bytes, err_ctx).save(persister) {
-            Ok(Some(pending)) => {
+        match self.mailroom_manager.post_via_relay(session, persister).await? {
+            RelayOutcome::Done(Some(pending)) => {
                 persister.print(
                     "Session delivered error reply. Broadcast the fallback transaction manually:",
                 );
                 println!("{}", serialize_hex(pending.fallback_tx()));
                 Ok(ReceiveSession::PendingFallback(pending))
             }
-            Ok(None) => Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)),
-            Err(e) if e.is_transient() => {
-                tracing::debug!("Transient error posting error response, retrying: {e:?}");
-                let session = e.transient_state().expect("transient error carries current state");
+            RelayOutcome::Done(None) => Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)),
+            RelayOutcome::Transient(session) => {
+                tracing::debug!("Transient error posting error response, retrying");
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 Ok(ReceiveSession::HasReplyableError(session))
             }
-            Err(e) => {
+            RelayOutcome::Expired => {
+                self.cancel_receiver_session(persister.session_id(), true)?;
+                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(e) => {
                 if let Some(api_err) = e.api_error_ref() {
                     tracing::warn!("Failed to confirm error response delivery: {api_err}");
                 }
@@ -1372,37 +1391,39 @@ impl App {
             }
         }
     }
+}
 
-    async fn post_request(&self, req: payjoin::Request) -> Result<reqwest::Response> {
-        let http = http_agent(&self.config)?;
-        http.post(req.url)
-            .header("Content-Type", req.content_type)
-            .body(req.body)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .context("HTTP request failed")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(successes: u64, failures: u64) -> RelayStats {
+        RelayStats {
+            relay_url: "https://relay.example.com/".to_string(),
+            successes,
+            failures,
+            last_success_at: None,
+            last_failure_at: None,
+            last_error: None,
+        }
     }
 
-    async fn post_via_relay<F, T, E>(&self, mut build: F) -> Result<RelayPost<T>>
-    where
-        F: FnMut(&str) -> std::result::Result<(payjoin::Request, T), E>,
-        E: RequestExpiry + Into<anyhow::Error>,
-    {
-        loop {
-            let relay = self.mailroom_manager.choose_relay()?;
-            let (req, ctx) = match build(relay.as_str()) {
-                Ok(r) => r,
-                Err(e) if e.expired() => return Ok(RelayPost::Expired),
-                Err(e) => return Err(e.into()),
-            };
-            match self.post_request(req).await {
-                Ok(resp) => return Ok(RelayPost::Posted(resp, ctx)),
-                Err(e) => {
-                    tracing::debug!("Request to relay {relay} failed: {e:?}");
-                    self.mailroom_manager.add_failed_relay(relay);
-                }
-            }
-        }
+    #[test]
+    fn test_failure_rate() {
+        assert_eq!(failure_rate(&stats(0, 0)), 0.0);
+        assert_eq!(failure_rate(&stats(3, 1)), 25.0);
+        assert_eq!(failure_rate(&stats(0, 2)), 100.0);
+    }
+
+    #[test]
+    fn test_format_age() {
+        let now = 1_000_000;
+        assert_eq!(format_age(None, now), "never");
+        assert_eq!(format_age(Some(now - 59), now), "59s ago");
+        assert_eq!(format_age(Some(now - 60), now), "1m ago");
+        assert_eq!(format_age(Some(now - 2 * 60 * 60), now), "2h ago");
+        assert_eq!(format_age(Some(now - 3 * 24 * 60 * 60), now), "3d ago");
+        // A timestamp in the future, e.g. after a clock change.
+        assert_eq!(format_age(Some(now + 10), now), "0s ago");
     }
 }

@@ -13,21 +13,6 @@ payjoin-mailroom reads configuration from `config.toml` (or the path given with 
 
 Logs go to stdout. `log_format = "text"`, the default, writes one readable line per event; `log_format = "json"` writes one JSON object per line for log collectors. `RUST_LOG` filters either.
 
-### OpenTelemetry environment variables
-
-With the `telemetry` feature and a `[telemetry]` section, payjoin-mailroom exports metrics over OTLP/HTTP. The OpenTelemetry exporter also reads some standard `OTEL_*` environment variables on its own. The table lists the mailroom setting that covers the same thing, if any, and which one wins. A mailroom setting can come from the config file or its `PJ_*` variable, and the `PJ_*` variable wins. Where both a general `OTEL_EXPORTER_OTLP_*` variable and its `METRICS` form are set, the `METRICS` one wins.
-
-| `OTEL_*` variable                                                          | Mailroom setting                                                                    | Which applies                                                                                                                                                                                      |
-| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OTEL_EXPORTER_OTLP_COMPRESSION`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` | None                                                                                | Not supported. payjoin-mailroom refuses to start if either is set.                                                                                                                                 |
-| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`         | `telemetry.auth_token` (`PJ_TELEMETRY__AUTH_TOKEN`) sets the `Authorization` header | Mailroom setting for `Authorization`. `telemetry.auth_token` is required, so an `Authorization` entry in the `OTEL_*` variable is never used. Its other headers are added to every export request. |
-| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`                        | None                                                                                | Ignored. Exports use cumulative temporality.                                                                                                                                                       |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`       | `telemetry.endpoint` (`PJ_TELEMETRY__ENDPOINT`)                                     | Mailroom setting. The `OTEL_*` variables are ignored.                                                                                                                                              |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`       | None                                                                                | Ignored. The export always uses HTTP with protobuf.                                                                                                                                                |
-| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`         | None                                                                                | Ignored. Each export request times out after 10 seconds.                                                                                                                                           |
-| `OTEL_METRIC_EXPORT_INTERVAL`                                              | None                                                                                | Ignored. Exports run hourly.                                                                                                                                                                       |
-| `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME`                            | `telemetry.operator_domain` (`PJ_TELEMETRY__OPERATOR_DOMAIN`)                       | Mailroom setting. The `OTEL_*` variables are ignored. Exports carry only `service.name = payjoin-mailroom` and `operator.domain`.                                                                  |
-
 ## Usage
 
 ### Cargo
@@ -137,6 +122,18 @@ back, whatever it recorded of that week before it went down, including 0
 for a week it was fully down. A node that stays down until the Monday after
 that never exports the week its outage began in: by the time it is back,
 that week is no longer the settled one.
+
+### OpenTelemetry environment variables
+
+The OpenTelemetry exporter also reads the standard `OTEL_*` environment
+variables, but they never override the mailroom. Settings in `[telemetry]`
+always apply, and the rest of the export is fixed: OTLP over HTTP with
+protobuf, cumulative temporality, an hourly interval, a 10 second timeout,
+and only the `service.name` and `operator.domain` resource attributes.
+Headers in `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`
+are added to each export, except `Authorization`, which always comes from
+`auth_token`. Setting `OTEL_EXPORTER_OTLP_COMPRESSION` or
+`OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` stops the mailroom at startup.
 
 ## OHTTP Relay Purposes
 

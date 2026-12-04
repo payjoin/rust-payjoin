@@ -12,7 +12,8 @@
 //! truncated body, or one the session rejects transiently, is recorded as
 //! failing, and the next relay is tried. A fatal rejection also counts as a
 //! failure, since a relay can cause one by sending a body that fails OHTTP
-//! decapsulation.
+//! decapsulation. A request that every relay failed is handed back so the
+//! user can resume the session later.
 //!
 //! A relay that does not answer a POST within [`RELAY_TIMEOUT`] fails too,
 //! so one that stalls cannot hold up the request, as does one that sends a
@@ -86,9 +87,10 @@ impl MailroomManager {
     /// A relay fails when the HTTP request fails, the body cannot be read, or
     /// the session rejects the response transiently, and the next relay is
     /// tried. A fatal rejection stops, since the session has already persisted
-    /// it, and counts as a failure for the relay. Returns an error only
-    /// if building the request fails for a reason other than expiry, or if
-    /// every relay fails before reaching the session.
+    /// it, and counts as a failure for the relay. When every relay fails,
+    /// returns [`RelayOutcome::Transient`] with the reason, to be retried
+    /// later. Returns an error only if building the request fails for a
+    /// reason other than expiry, or if there are no relays.
     pub(crate) async fn post_via_relay<S: RelayExchange>(
         &self,
         state: S,
@@ -107,7 +109,6 @@ impl MailroomManager {
         let http = http_agent(&self.config)?;
         let relay_count = relays.len();
         let mut last_error = None;
-        let mut transient = false;
         for relay in relays {
             let (req, ctx) = match state.build(relay.as_str()) {
                 Ok(r) => r,
@@ -132,7 +133,6 @@ impl MailroomManager {
                     tracing::debug!("Response via relay {relay} rejected: {message}");
                     self.record_relay_failure(&relay, &message);
                     state = current;
-                    transient = true;
                     last_error = Some(anyhow!(message));
                 }
                 // A relay can cause a fatal rejection by sending a body of
@@ -150,11 +150,11 @@ impl MailroomManager {
                 Processed::Storage(e) => return Ok(RelayOutcome::Failed(e)),
             }
         }
-        if transient {
-            return Ok(RelayOutcome::Transient(state));
-        }
-        let last_error = last_error.unwrap_or_else(|| anyhow!("No OHTTP relays configured"));
-        Err(last_error.context(format!("Request failed via all {relay_count} relays")))
+        let Some(last_error) = last_error else {
+            return Err(anyhow!("No OHTTP relays configured"));
+        };
+        let reason = last_error.context(format!("Request failed via all {relay_count} relays"));
+        Ok(RelayOutcome::Transient(state, format!("{reason:#}")))
     }
 
     /// Record a request that `relay` forwarded. A database error is logged
@@ -650,42 +650,50 @@ mod tests {
         assert_eq!(counts(&db, &good), Some((1, 0)));
     }
 
-    /// When no relay's response is accepted and one rejection was transient,
-    /// the session is handed back to retry later.
+    /// When every relay fails, the session is handed back to retry later
+    /// with the last relay's error, however the relays failed.
     #[tokio::test]
-    async fn post_returns_the_session_after_transient_rejections() {
-        let transient = mock_relay("200 OK", b"transient".to_vec()).await;
+    async fn post_returns_the_session_when_every_relay_fails() {
         let error_status = mock_relay("503 Service Unavailable", vec![]).await;
-        let relays = [&transient, &error_status];
+        let bad_gateway = mock_relay("502 Bad Gateway", vec![]).await;
+        let transient = mock_relay("200 OK", b"transient".to_vec()).await;
         let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, _db) = manager(&relays, tmp.path());
+        let (manager, db) = manager(&[&error_status, &bad_gateway, &transient], tmp.path());
 
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-            .await
-            .expect("a transient rejection is not an error");
+        for (relays, last_error) in [
+            (vec![&error_status, &bad_gateway], "502"),
+            (vec![&bad_gateway, &transient], "transient rejection"),
+        ] {
+            let outcome = manager
+                .post_via_relays(urls(&relays), MockSession { expired: false }, &())
+                .await
+                .expect("failing relays are not an error");
 
-        assert!(matches!(outcome, RelayOutcome::Transient(MockSession { expired: false })));
-        assert_eq!((transient.requests(), error_status.requests()), (1, 1));
+            let RelayOutcome::Transient(MockSession { expired: false }, reason) = outcome else {
+                panic!("every relay failed, so the session should be handed back");
+            };
+            assert!(reason.contains("via all 2 relays"), "unexpected reason: {reason}");
+            assert!(reason.contains(last_error), "unexpected reason: {reason}");
+        }
+        assert_eq!(counts(&db, &error_status), Some((0, 1)));
+        assert_eq!(counts(&db, &bad_gateway), Some((0, 2)));
+        assert_eq!(counts(&db, &transient), Some((0, 1)));
     }
 
-    /// When every relay fails before reaching the session, the request fails.
+    /// With no relays there is nothing to retry, so the request fails.
     #[tokio::test]
-    async fn post_fails_when_every_relay_fails() {
-        let a = mock_relay("503 Service Unavailable", vec![]).await;
-        let b = mock_relay("502 Bad Gateway", vec![]).await;
-        let relays = [&a, &b];
+    async fn post_fails_without_relays() {
+        let configured = mock_relay("200 OK", b"response".to_vec()).await;
         let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
+        let (manager, _db) = manager(&[&configured], tmp.path());
 
         let err = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
+            .post_via_relays(Vec::new(), MockSession { expired: false }, &())
             .await
             .err()
-            .expect("every relay failed");
+            .expect("there are no relays");
 
-        assert!(format!("{err:#}").contains("via all 2 relays"), "unexpected error: {err:#}");
-        assert_eq!((counts(&db, &a), counts(&db, &b)), (Some((0, 1)), Some((0, 1))));
+        assert!(err.to_string().contains("No OHTTP relays"), "unexpected error: {err}");
     }
 
     /// A fatal rejection has already been persisted, so no other relay is

@@ -1535,6 +1535,127 @@ mod e2e {
         Ok(())
     }
 
+    /// When every relay fails, the receiver stops without an error and tells
+    /// the user to resume later, and the session resumes from where it was.
+    #[cfg(feature = "v2")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receiver_pauses_on_transient_error_v2(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use payjoin_test_utils::{init_tracing, TestServices};
+        use tempfile::TempDir;
+
+        type Result<T> = std::result::Result<T, BoxError>;
+
+        init_tracing();
+        let mut services = TestServices::initialize_with_relays(2).await?;
+        let temp_dir = tempdir()?;
+
+        let result = tokio::select! {
+            res = services.take_ohttp_relay_handle() => Err(format!("Ohttp relay is long running: {res:?}").into()),
+            res = services.take_directory_handle() => Err(format!("Directory server is long running: {res:?}").into()),
+            res = pause_receiver_async(&services, &temp_dir) => res,
+        };
+
+        assert!(
+            result.is_ok(),
+            "receiver_pauses_on_transient_error_v2 failed: {:#?}",
+            result.unwrap_err()
+        );
+
+        async fn pause_receiver_async(services: &TestServices, temp_dir: &TempDir) -> Result<()> {
+            let receiver_db_path = temp_dir.path().join("receiver_db");
+            let (bitcoind, _sender, _receiver) = init_bitcoind_sender_receiver(None, None)?;
+            let cert_path = &temp_dir.path().join("localhost.der");
+            tokio::fs::write(cert_path, services.cert()).await?;
+            services.wait_for_services_ready().await?;
+            let ohttp_keys = services.fetch_ohttp_keys().await?;
+            let ohttp_keys_path = temp_dir.path().join("ohttp_keys");
+            tokio::fs::write(&ohttp_keys_path, ohttp_keys.encode()?).await?;
+
+            let receiver_rpchost = format!("http://{}/wallet/receiver", bitcoind.params.rpc_socket);
+            let cookie_file = &bitcoind.params.cookie_file;
+            let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
+            let directory = &services.directory_url();
+            // A relay that closes every connection unanswered, so every
+            // request to it fails. Holding the listener keeps another process
+            // from taking the port.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let dead_relay = format!("http://{}", listener.local_addr()?);
+            let dead_relay_server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            });
+
+            let mut cli_receiver = Command::new(payjoin_cli)
+                .arg("--root-certificate")
+                .arg(cert_path)
+                .arg("--rpchost")
+                .arg(&receiver_rpchost)
+                .arg("--cookie-file")
+                .arg(cookie_file)
+                .arg("--db-path")
+                .arg(&receiver_db_path)
+                .arg("--ohttp-relays")
+                .arg(&dead_relay)
+                .arg("receive")
+                .arg(RECEIVE_SATS)
+                .arg("--pj-directories")
+                .arg(directory)
+                .arg("--ohttp-keys")
+                .arg(&ohttp_keys_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("Failed to execute payjoin-cli receiver");
+            let mut receiver_stdout =
+                cli_receiver.stdout.take().expect("failed to take stdout of receiver");
+            let timeout = tokio::time::Duration::from_secs(60);
+            let output =
+                tokio::time::timeout(timeout, read_all_stdout(&mut receiver_stdout)).await?;
+            let status = cli_receiver.wait().await?;
+            dead_relay_server.abort();
+
+            assert!(status.success(), "a transient error should not fail the run: {status}");
+            assert!(
+                output.contains("Session paused") && output.contains("payjoin-cli resume"),
+                "receiver should tell the user to resume later, got:\n{output}"
+            );
+
+            let mut cli_resumer = Command::new(payjoin_cli)
+                .arg("--root-certificate")
+                .arg(cert_path)
+                .arg("--rpchost")
+                .arg(&receiver_rpchost)
+                .arg("--cookie-file")
+                .arg(cookie_file)
+                .arg("--db-path")
+                .arg(&receiver_db_path)
+                .arg("--ohttp-relays")
+                .arg(services.ohttp_relay_urls())
+                .arg("resume")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("Failed to execute payjoin-cli resume");
+            let mut resumer_stdout =
+                cli_resumer.stdout.take().expect("failed to take stdout of resumer");
+            let polling = tokio::time::timeout(
+                timeout,
+                wait_for_stdout_match(&mut resumer_stdout, |l| {
+                    l.contains("Polling receive request")
+                }),
+            )
+            .await?;
+            terminate(cli_resumer).await?;
+
+            assert!(polling.is_some(), "the paused session should resume polling");
+            Ok(())
+        }
+
+        Ok(())
+    }
+
     #[cfg(feature = "v2")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn receiver_expire_v2() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

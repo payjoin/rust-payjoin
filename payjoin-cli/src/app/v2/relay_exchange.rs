@@ -106,9 +106,9 @@ pub(crate) trait RelayExchange: Sized {
 pub(crate) enum RelayOutcome<S: RelayExchange> {
     /// The session accepted a response.
     Done(S::Output),
-    /// No relay produced a response the session accepted, and at least one
-    /// rejection was transient. Retry later from this state.
-    Transient(S),
+    /// Every relay failed, so no response was accepted. Retry later from
+    /// this state. The message says why.
+    Transient(S, String),
     /// The session expired before a request could be built.
     Expired,
     /// The session failed fatally, or persisting its outcome failed.

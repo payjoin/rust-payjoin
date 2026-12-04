@@ -13,6 +13,7 @@ use payjoin::receive::v2::{
     ReceiverBuilder, Resolution, ResolvedBy, SessionOutcome as ReceiverSessionOutcome,
     UncheckedOriginalPayload, WantsFeeRange, WantsInputs, WantsOutputs,
 };
+use payjoin::request_handler::RelayOutcome;
 use payjoin::send::v2::{
     replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
     PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
@@ -26,13 +27,11 @@ use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::v2::relay_exchange::RelayOutcome;
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
 
 mod ohttp;
-mod relay_exchange;
 
 const W_ID: usize = 36;
 const W_ROLE: usize = 15;
@@ -412,7 +411,7 @@ pub(crate) fn relay_stats(db: &Arc<Database>) -> Result<()> {
 impl AppTrait for App {
     async fn new(config: Config) -> Result<Self> {
         let db = Arc::new(Database::create(&config.db_path)?);
-        let mailroom_manager = MailroomManager::new(config.clone(), db.clone());
+        let mailroom_manager = MailroomManager::new(&config, db.clone())?;
         let (interrupt_tx, interrupt_rx) = watch::channel(());
         tokio::spawn(handle_interrupt(interrupt_tx));
         let wallet = BitcoindWallet::new(&config.bitcoind).await?;
@@ -563,21 +562,7 @@ impl AppTrait for App {
     async fn receive_payjoin(&self, amount: Amount) -> Result<()> {
         let address = self.wallet().get_new_address()?;
         let persister = ReceiverPersister::new(self.db.clone())?;
-        let (directory, ohttp_keys) = loop {
-            let directory = self.mailroom_manager.choose_directory()?;
-            match self
-                .mailroom_manager
-                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory)
-                .await
-            {
-                Ok(keys) => break (directory, keys.ohttp_keys),
-                Err(e) => {
-                    tracing::debug!("Directory {directory} failed: {e:#}");
-                    self.mailroom_manager.add_failed_directory(directory);
-                    continue;
-                }
-            }
-        };
+        let (directory, ohttp_keys) = self.mailroom_manager.choose_directory_and_keys().await?;
         let mut receiver_builder =
             ReceiverBuilder::new(address, directory.as_str(), ohttp_keys)?.with_amount(amount);
         if let Some(max_fee_rate) = self.config.max_fee_rate {

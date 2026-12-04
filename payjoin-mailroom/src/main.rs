@@ -14,7 +14,7 @@ async fn main() -> anyhow::Result<()> {
     init_tracing(config.log_format);
 
     #[cfg(feature = "telemetry")]
-    let meter_provider = config.telemetry.as_ref().map(init_telemetry);
+    let meter_provider = config.telemetry.as_ref().map(init_telemetry).transpose()?;
     #[cfg(not(feature = "telemetry"))]
     let meter_provider: Option<SdkMeterProvider> = None;
 
@@ -38,7 +38,7 @@ fn init_tracing(format: LogFormat) {
 }
 
 #[cfg(feature = "telemetry")]
-fn init_telemetry(telemetry: &config::TelemetryConfig) -> SdkMeterProvider {
+fn init_telemetry(telemetry: &config::TelemetryConfig) -> anyhow::Result<SdkMeterProvider> {
     // The export provider is deliberately not installed as the global meter
     // provider. Only the coarse settled-week gauges belong on it, and an
     // instrument created through the global API would bypass the

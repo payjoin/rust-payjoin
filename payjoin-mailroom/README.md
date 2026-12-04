@@ -9,7 +9,7 @@ Note that this binary is under active development and thus the CLI and configura
 
 ## Configuration
 
-payjoin-mailroom reads configuration from `config.toml` (or the path given with `--config`). Every setting can also be supplied via environment variables prefixed with `PJ_`, using double underscores for nesting (e.g., `PJ_TELEMETRY__ENDPOINT`).
+payjoin-mailroom reads configuration from `config.toml` (or the path given with `--config`). Every setting can also be supplied via environment variables prefixed with `PJ_`, using double underscores for nesting (e.g., `PJ_TELEMETRY__ENDPOINT`). An environment variable overrides the same setting in the config file, and any setting left unset in both takes its built-in default.
 
 Logs go to stdout. `log_format = "text"`, the default, writes one readable line per event; `log_format = "json"` writes one JSON object per line for log collectors. `RUST_LOG` filters either.
 
@@ -122,6 +122,18 @@ back, whatever it recorded of that week before it went down, including 0
 for a week it was fully down. A node that stays down until the Monday after
 that never exports the week its outage began in: by the time it is back,
 that week is no longer the settled one.
+
+### OpenTelemetry environment variables
+
+The OpenTelemetry exporter also reads the standard `OTEL_*` environment
+variables, but they never override the mailroom. Settings in `[telemetry]`
+always apply, and the rest of the export is fixed: OTLP over HTTP with
+protobuf, cumulative temporality, an hourly interval, a 10 second timeout,
+and only the `service.name` and `operator.domain` resource attributes.
+Headers in `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`
+are added to each export, except `Authorization`, which always comes from
+`auth_token`. Setting `OTEL_EXPORTER_OTLP_COMPRESSION` or
+`OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` stops the mailroom at startup.
 
 ## OHTTP Relay Purposes
 

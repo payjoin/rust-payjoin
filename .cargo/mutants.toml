@@ -23,4 +23,6 @@ exclude_re = [
   "replace < with <= in PsbtContextBuilder::build_recommended", # clamping the fee contribution when the fee equals to the recommended fee does not do anything
   # payjoin/src/core/receive/v2/mod.rs	 
   "payjoin/src/core/receive/v2.mod.*replace \\* with [+/]$", # This targets mutations on the static TWENTY_FOUR_HOURS_DEFAULT_EXPIRATION that is not particularly useful to test for
+  # payjoin/src/core/request_handler/mod.rs
+  "replace RelayObserver::relay_(succeeded|failed) with \\(\\)", # The default methods already do nothing, so replacing them with () changes nothing
 ]

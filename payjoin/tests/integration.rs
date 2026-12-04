@@ -205,11 +205,14 @@ mod integration {
         use http::StatusCode;
         use payjoin::persist::OptionalTransitionOutcome;
         use payjoin::receive::v2::{
-            replay_event_log as replay_receiver_event_log, Monitor, PayjoinProposal,
-            ReceiveSession, Receiver, ReceiverBuilder, ResolvedBy, SessionStatus,
+            replay_event_log as replay_receiver_event_log, InitialReceiver, Initialized, Monitor,
+            PayjoinProposal, ReceiveSession, Receiver, ReceiverBuilder, ResolvedBy, SessionStatus,
             UncheckedOriginalPayload,
         };
-        use payjoin::send::v2::{replay_event_log as replay_sender_event_log, SenderBuilder};
+        use payjoin::send::v2::{
+            replay_event_log as replay_sender_event_log, InitialSender, Sender, SenderBuilder,
+            WithReplyKey,
+        };
         use payjoin::send::ResponseError;
         use payjoin::{OhttpKeys, PjParam, PjUri};
         use payjoin_test_utils::{
@@ -220,6 +223,23 @@ mod integration {
         use reqwest::Response;
 
         use super::*;
+
+        /// The receiver of a session without the post-quantum layer, whose URI can be shared at
+        /// once.
+        fn initialized(receiver: InitialReceiver) -> Receiver<Initialized> {
+            match receiver {
+                InitialReceiver::Initialized(receiver) => receiver,
+                other => panic!("expected a classic receiver, got {other:?}"),
+            }
+        }
+
+        /// The sender of a URI without the post-quantum layer, ready to post its Original PSBT.
+        fn with_reply_key(sender: InitialSender) -> Sender<WithReplyKey> {
+            match sender {
+                InitialSender::WithReplyKey(sender) => sender,
+                other => panic!("expected a classic sender, got {other:?}"),
+            }
+        }
 
         /// Build a v2 sender the way a wallet does: match the URI's `pj` parameter and
         /// hand the v2 parts to `from_parts`.
@@ -277,6 +297,7 @@ mod integration {
                 )?
                 .build()
                 .save(&persister)?;
+                let bad_initializer = initialized(bad_initializer);
                 let (req, _ctx) =
                     bad_initializer.create_poll_request(services.ohttp_relay_url().as_str())?;
                 agent
@@ -318,6 +339,7 @@ mod integration {
                         .with_expiration(Duration::from_secs(0))
                         .build()
                         .save(&recv_persister)?;
+                let expired_receiver = initialized(expired_receiver);
                 match expired_receiver.create_poll_request(services.ohttp_relay_url().as_str()) {
                     // Internal error types are private, so check against a string
                     Err(err) => assert!(err.to_string().contains("expired")),
@@ -331,6 +353,7 @@ mod integration {
                 let expired_req_ctx = sender_builder(psbt, &expired_receiver.pj_uri())
                     .build_non_incentivizing(FeeRate::BROADCAST_MIN)?
                     .save(&send_persister)?;
+                let expired_req_ctx = with_reply_key(expired_req_ctx);
 
                 match expired_req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str()) {
                     // Internal error types are private, so check against a string
@@ -370,6 +393,7 @@ mod integration {
                     ReceiverBuilder::new(address, services.directory_url().as_str(), ohttp_keys)?
                         .build()
                         .save(&persister)?;
+                let session = initialized(session);
                 println!("session: {:#?}", session);
                 // Poll receive request
                 let (req, ctx) =
@@ -404,6 +428,7 @@ mod integration {
                 let req_ctx = sender_builder(psbt, &pj_uri)
                     .build_recommended(FeeRate::BROADCAST_MIN)?
                     .save(&sender_persister)?;
+                let req_ctx = with_reply_key(req_ctx);
                 let (Request { url, body, content_type, .. }, send_ctx) =
                     req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str())?;
                 let response =
@@ -810,6 +835,7 @@ mod integration {
                 ReceiverBuilder::new(address, services.directory_url().as_str(), ohttp_keys)?
                     .build()
                     .save(recv_persister)?;
+            let session = initialized(session);
             println!("session: {:#?}", session);
             // Poll receive request
             let (req, ctx) = session.create_poll_request(services.ohttp_relay_url().as_str())?;
@@ -842,6 +868,7 @@ mod integration {
             let req_ctx = sender_builder(psbt, &pj_uri)
                 .build_recommended(FeeRate::BROADCAST_MIN)?
                 .save(send_persister)?;
+            let req_ctx = with_reply_key(req_ctx);
             let (Request { url, body, content_type, .. }, send_ctx) =
                 req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str())?;
             let response =
@@ -1007,6 +1034,7 @@ mod integration {
                 )?
                 .build()
                 .save(&recv_persister)?;
+                let session = initialized(session);
 
                 // **********************
                 // Inside the V1 Sender:

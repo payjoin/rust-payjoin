@@ -73,7 +73,7 @@ public class PersistenceTests
 
         var builder = new ReceiverBuilder(address, "https://example.com", ohttpKeys);
         var transition = builder.Build();
-        var initialized = transition.Save(persister);
+        var initialized = Assert.IsType<InitialReceiver.Initialized>(transition.Save(persister)).Inner;
 
         var result = PayjoinMethods.ReplayReceiverEventLog(persister);
         var state = result.State();
@@ -111,9 +111,10 @@ public class PersistenceTests
         var address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var receiver = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialReceiver = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .Save(receiverPersister);
+        var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
         var uri = receiver.PjUri();
 
         var senderPersister = new InMemorySenderPersister();
@@ -138,7 +139,7 @@ public class PersistenceTests
 
         var builder = new ReceiverBuilder(address, "https://example.com", ohttpKeys);
         var transition = builder.Build();
-        var initialized = await transition.SaveAsync(persister);
+        var initialized = Assert.IsType<InitialReceiver.Initialized>(await transition.SaveAsync(persister)).Inner;
 
         var result = await PayjoinMethods.ReplayReceiverEventLogAsync(persister);
         var state = result.State();
@@ -153,9 +154,10 @@ public class PersistenceTests
         var address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var receiver = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialReceiver = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .SaveAsync(receiverPersister);
+        var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
         var uri = receiver.PjUri();
 
         var senderPersister = new InMemorySenderPersisterAsync();
@@ -193,9 +195,10 @@ public class CancelTests
         var address = "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var initialized = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialInitialized = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .Save(persister);
+        var initialized = Assert.IsType<InitialReceiver.Initialized>(initialInitialized).Inner;
         var cancelTransition = initialized.Cancel();
         var fallbackTx = cancelTransition.Save(persister);
         Assert.Null(fallbackTx);
@@ -212,9 +215,10 @@ public class CancelTests
         var address = "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var initialized = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialInitialized = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .SaveAsync(persister);
+        var initialized = Assert.IsType<InitialReceiver.Initialized>(initialInitialized).Inner;
         var cancelTransition = initialized.Cancel();
         var fallbackTx = await cancelTransition.SaveAsync(persister);
         Assert.Null(fallbackTx);
@@ -231,16 +235,18 @@ public class CancelTests
         var address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var receiver = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialReceiver = new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .Save(receiverPersister);
+        var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
         var uri = receiver.PjUri();
 
         var senderPersister = new InMemorySenderPersister();
         var psbt = PayjoinMethods.OriginalPsbt();
-        var withReplyKey = new SenderBuilder(psbt, uri)
+        var initialSender = new SenderBuilder(psbt, uri)
             .BuildRecommended(1000)
             .Save(senderPersister);
+        var withReplyKey = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = cancelTransition.Save(senderPersister);
         Assert.NotNull(pendingFallback);
@@ -261,16 +267,18 @@ public class CancelTests
         var address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
         var ohttpKeys = OhttpKeys.Decode(OhttpKeysData);
 
-        var receiver = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
+        var initialReceiver = await new ReceiverBuilder(address, "https://example.com", ohttpKeys)
             .Build()
             .SaveAsync(receiverPersister);
+        var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
         var uri = receiver.PjUri();
 
         var senderPersister = new InMemorySenderPersisterAsync();
         var psbt = PayjoinMethods.OriginalPsbt();
-        var withReplyKey = await new SenderBuilder(psbt, uri)
+        var initialSender = await new SenderBuilder(psbt, uri)
             .BuildRecommended(1000)
             .SaveAsync(senderPersister);
+        var withReplyKey = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = await cancelTransition.SaveAsync(senderPersister);
         Assert.NotNull(pendingFallback);
@@ -305,7 +313,8 @@ public class ValidationTests
         var persister = new InMemoryReceiverPersister();
         using var builder = new ReceiverBuilder("2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK", "https://example.com", ohttpKeys);
         using var transition = builder.Build();
-        using var receiver = transition.Save(persister);
+        using var initialReceiver = transition.Save(persister);
+        var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
         return receiver.PjUri();
     }
 

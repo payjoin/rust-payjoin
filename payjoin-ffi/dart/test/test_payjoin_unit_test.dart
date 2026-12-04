@@ -6,6 +6,11 @@ import "package:payjoin/payjoin.dart" as payjoin;
 
 import "utils.dart";
 
+extension on payjoin.InitialReceiver {
+  payjoin.Initialized get initialized =>
+      (this as payjoin.InitializedInitialReceiver).inner;
+}
+
 // A consensus-encoded transaction with one input and one output. It spends
 // nothing a fresh session holds.
 final unrelatedTx = Uint8List.fromList(
@@ -145,7 +150,7 @@ void main() {
             ),
           ),
         ),
-      ).build().save(persister: receiver_persister);
+      ).build().save(persister: receiver_persister).initialized;
       var uri = receiver.pjUri();
 
       var sender_persister = InMemorySenderPersister();
@@ -177,7 +182,7 @@ void main() {
             ),
           ),
         ),
-      ).build().save(persister: persister);
+      ).build().save(persister: persister).initialized;
       var cancelTransition = initialized.cancel();
       var fallbackTx = cancelTransition.save(persister: persister);
       expect(fallbackTx, isNull);
@@ -191,7 +196,7 @@ void main() {
 
     test("Test receiver cancel async from initialized", () async {
       var persister = InMemoryReceiverPersisterAsync();
-      var initialized = await payjoin.ReceiverBuilder(
+      var initialized = (await payjoin.ReceiverBuilder(
         address: "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
         directory: "https://example.com",
         ohttpKeys: payjoin.OhttpKeys.decode(
@@ -201,7 +206,7 @@ void main() {
             ),
           ),
         ),
-      ).build().saveAsync(persister: persister);
+      ).build().saveAsync(persister: persister)).initialized;
       var cancelTransition = initialized.cancel();
       var fallbackTx = await cancelTransition.saveAsync(persister: persister);
       expect(fallbackTx, isNull);
@@ -229,14 +234,16 @@ void main() {
             ),
           ),
         ),
-      ).build().save(persister: receiver_persister);
+      ).build().save(persister: receiver_persister).initialized;
       var uri = receiver.pjUri();
 
       var sender_persister = InMemorySenderPersister();
       var psbt = payjoin.originalPsbt();
-      var withReplyKey = payjoin.SenderBuilder(psbt: psbt, uri: uri)
+      var initialSender = payjoin.SenderBuilder(psbt: psbt, uri: uri)
           .buildRecommended(minFeeRateSatPerKwu: 1000)
           .save(persister: sender_persister);
+      var withReplyKey =
+          (initialSender as payjoin.WithReplyKeyInitialSender).inner;
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = cancelTransition.save(persister: sender_persister);
       expect(pendingFallback, isNotNull);
@@ -262,7 +269,7 @@ void main() {
 
     test("Test sender cancel async from with reply key", () async {
       var receiver_persister = InMemoryReceiverPersisterAsync();
-      var receiver = await payjoin.ReceiverBuilder(
+      var receiver = (await payjoin.ReceiverBuilder(
         address: "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
         directory: "https://example.com",
         ohttpKeys: payjoin.OhttpKeys.decode(
@@ -272,14 +279,16 @@ void main() {
             ),
           ),
         ),
-      ).build().saveAsync(persister: receiver_persister);
+      ).build().saveAsync(persister: receiver_persister)).initialized;
       var uri = receiver.pjUri();
 
       var sender_persister = InMemorySenderPersisterAsync();
       var psbt = payjoin.originalPsbt();
-      var withReplyKey = await payjoin.SenderBuilder(psbt: psbt, uri: uri)
+      var initialSender = await payjoin.SenderBuilder(psbt: psbt, uri: uri)
           .buildRecommended(minFeeRateSatPerKwu: 1000)
           .saveAsync(persister: sender_persister);
+      var withReplyKey =
+          (initialSender as payjoin.WithReplyKeyInitialSender).inner;
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = await cancelTransition.saveAsync(
         persister: sender_persister,
@@ -332,7 +341,7 @@ void main() {
 
     test("Test sender async persistence", () async {
       var receiver_persister = InMemoryReceiverPersisterAsync();
-      var receiver = await payjoin.ReceiverBuilder(
+      var receiver = (await payjoin.ReceiverBuilder(
         address: "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
         directory: "https://example.com",
         ohttpKeys: payjoin.OhttpKeys.decode(
@@ -342,7 +351,7 @@ void main() {
             ),
           ),
         ),
-      ).build().saveAsync(persister: receiver_persister);
+      ).build().saveAsync(persister: receiver_persister)).initialized;
       var uri = receiver.pjUri();
 
       var sender_persister = InMemorySenderPersisterAsync();

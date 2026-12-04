@@ -167,13 +167,17 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const receiver = new payjoin.ReceiverBuilder(
+            const initialReceiver = new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .save(persister);
+            assert.ok(
+                initialReceiver instanceof payjoin.InitialReceiver.Initialized,
+            );
+            const receiver = initialReceiver.inner.inner;
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersister();
@@ -191,13 +195,18 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const initialized = new payjoin.ReceiverBuilder(
+            const initialInitialized = new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .save(persister);
+            assert.ok(
+                initialInitialized instanceof
+                    payjoin.InitialReceiver.Initialized,
+            );
+            const initialized = initialInitialized.inner.inner;
             const cancelTransition = initialized.cancel();
             const fallbackTx = cancelTransition.save(persister);
             assert.strictEqual(fallbackTx, undefined);
@@ -216,13 +225,18 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const initialized = await new payjoin.ReceiverBuilder(
+            const initialInitialized = await new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .saveAsync(persister);
+            assert.ok(
+                initialInitialized instanceof
+                    payjoin.InitialReceiver.Initialized,
+            );
+            const initialized = initialInitialized.inner.inner;
             const cancelTransition = initialized.cancel();
             const fallbackTx = await cancelTransition.saveAsync(persister);
             assert.strictEqual(fallbackTx, undefined);
@@ -243,19 +257,27 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const receiver = new payjoin.ReceiverBuilder(
+            const initialReceiver = new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .save(persister);
+            assert.ok(
+                initialReceiver instanceof payjoin.InitialReceiver.Initialized,
+            );
+            const receiver = initialReceiver.inner.inner;
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersister();
-            const withReplyKey = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
+            const initialSender = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
                 .buildRecommended(BigInt(1000))
                 .save(senderPersister);
+            assert.ok(
+                initialSender instanceof payjoin.InitialSender.WithReplyKey,
+            );
+            const withReplyKey = initialSender.inner.inner;
 
             const cancelTransition = withReplyKey.cancel();
             const pendingFallback = cancelTransition.save(senderPersister);
@@ -287,22 +309,30 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const receiver = await new payjoin.ReceiverBuilder(
+            const initialReceiver = await new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .saveAsync(persister);
+            assert.ok(
+                initialReceiver instanceof payjoin.InitialReceiver.Initialized,
+            );
+            const receiver = initialReceiver.inner.inner;
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersisterAsync();
-            const withReplyKey = await new payjoin.SenderBuilder(
+            const initialSender = await new payjoin.SenderBuilder(
                 ORIGINAL_PSBT,
                 uri,
             )
                 .buildRecommended(BigInt(1000))
                 .saveAsync(senderPersister);
+            assert.ok(
+                initialSender instanceof payjoin.InitialSender.WithReplyKey,
+            );
+            const withReplyKey = initialSender.inner.inner;
 
             const cancelTransition = withReplyKey.cancel();
             const pendingFallback =
@@ -360,13 +390,17 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const address = "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK";
             const ohttpKeys = payjoin.OhttpKeys.decode(OHTTP_KEYS);
 
-            const receiver = await new payjoin.ReceiverBuilder(
+            const initialReceiver = await new payjoin.ReceiverBuilder(
                 address,
                 "https://example.com",
                 ohttpKeys,
             )
                 .build()
                 .saveAsync(persister);
+            assert.ok(
+                initialReceiver instanceof payjoin.InitialReceiver.Initialized,
+            );
+            const receiver = initialReceiver.inner.inner;
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersisterAsync();

@@ -136,7 +136,7 @@ class IntegrationTests {
         // **********************
         // Inside the Receiver:
         val session = ReceiverBuilder(receiverAddress, directory, ohttpKeys).use { builder ->
-            builder.build().use { it.save(recvPersister) }
+            builder.build().use { it.save(recvPersister).initialized() }
         }
         session.use {
             val firstPoll = pollReceiver(session, recvPersister, http, relay)
@@ -148,7 +148,7 @@ class IntegrationTests {
             pjUri.use {
                 val originalPsbt = buildSweepPsbt(senderRpc, pjUri)
                 val withReplyKey = SenderBuilder(originalPsbt, pjUri).use { senderBuilder ->
-                    senderBuilder.buildRecommended(1000u).use { it.save(sendPersister) }
+                    senderBuilder.buildRecommended(1000u).use { it.save(sendPersister).withReplyKey() }
                 }
                 withReplyKey.use {
                     val pollingForProposal = withReplyKey.createV2PostRequest(relay).useDisposable { posted ->

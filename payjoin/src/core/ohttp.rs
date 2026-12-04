@@ -239,6 +239,65 @@ impl OhttpKeys {
     }
 }
 
+/// A directory's post-quantum OHTTP key configuration.
+///
+/// One RFC 9458 key configuration whose KEM is ML-KEM-768 (0x0041) and which offers
+/// HKDF-SHA256 with ChaCha20Poly1305. A receiver that passes it to
+/// [`ReceiverBuilder::with_post_quantum`](crate::receive::v2::ReceiverBuilder::with_post_quantum)
+/// commits its Payjoin URI to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqOhttpKeys(Vec<u8>);
+
+impl PqOhttpKeys {
+    /// Decode one RFC 9458 key configuration, which must be ML-KEM-768 with HKDF-SHA256 and
+    /// ChaCha20Poly1305.
+    pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
+        crate::pq::validate_pq_config(bytes)
+            .map(|()| Self(bytes.to_vec()))
+            .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
+    }
+
+    /// Select the first usable post-quantum configuration from an RFC 9458 §3.2 key
+    /// configuration list (`application/ohttp-keys`), as a directory serves it for
+    /// `/.well-known/ohttp-gateway?config_list`.
+    ///
+    /// Returns `None` when the bytes are not such a list or the list has no usable
+    /// post-quantum configuration, which means the directory does not offer post-quantum OHTTP.
+    pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
+        config_list_entries(bytes)?.into_iter().find_map(|config| Self::decode(config).ok())
+    }
+
+    /// The RFC 9458 encoding of this key configuration.
+    pub fn encode(&self) -> Vec<u8> { self.0.clone() }
+}
+
+/// The entries of an RFC 9458 §3.2 key configuration list, or `None` if `bytes` is not one.
+fn config_list_entries(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut configs = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_at_checked(2)?;
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        let (config, tail) = tail.split_at_checked(len)?;
+        configs.push(config);
+        rest = tail;
+    }
+    Some(configs)
+}
+
+impl serde::Serialize for PqOhttpKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PqOhttpKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        PqOhttpKeys::decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// An opaque OHTTP client context.
 ///
 /// Returned alongside the [`Request`](crate::Request) by a `create_*_request`

@@ -72,7 +72,7 @@ class PersistenceCallbackTests {
     fun receiverCloseFailurePropagates() {
         val p = ControlledPersister()
         receiverBuilder().use { builder ->
-            builder.build().use { it.save(p) }.use { receiver ->
+            builder.build().use { it.save(p).initialized() }.use { receiver ->
                 p.failure = "close"
                 receiver.cancel().use { transition ->
                     assertFailsWith<ReceiverPersistedException.Storage> {
@@ -91,7 +91,7 @@ class PersistenceCallbackTests {
     fun senderCloseFailurePropagates() {
         val p = ControlledPersister()
         senderBuilder().use { builder ->
-            builder.buildRecommended(1000u).use { it.save(p) }.use { sender ->
+            builder.buildRecommended(1000u).use { it.save(p).withReplyKey() }.use { sender ->
                 sender.cancel().use { it.save(p) }.use { pending ->
                     p.failure = "close"
                     pending.closeSession().use { transition ->
@@ -183,7 +183,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
-                builder.build().use { it.saveAsync(p) }.use { receiver ->
+                builder.build().use { it.saveAsync(p).initialized() }.use { receiver ->
                     p.failure = "close"
                     receiver.cancel().use { transition ->
                         p.gated("close") {
@@ -205,7 +205,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             senderBuilder().use { builder ->
-                builder.buildRecommended(1000u).use { it.saveAsync(p) }.use { sender ->
+                builder.buildRecommended(1000u).use { it.saveAsync(p).withReplyKey() }.use { sender ->
                     sender.cancel().use { it.saveAsync(p) }.use { pending ->
                         p.failure = "close"
                         pending.closeSession().use { transition ->
@@ -230,7 +230,7 @@ class PersistenceCallbackTests {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
                 builder.build().use { transition ->
-                    p.gated("save") { transition.saveAsync(p) }
+                    p.gated("save") { transition.saveAsync(p) }.initialized()
                 }.use { receiver ->
                     val replay = p.gated("load") { replayReceiverEventLogAsync(p) }
                     replay.use { assertIs<ReceiveSession.Initialized>(it.state()) }
@@ -251,7 +251,7 @@ class PersistenceCallbackTests {
             val p = ControlledAsyncPersister()
             senderBuilder().use { builder ->
                 builder.buildRecommended(1000u).use { transition ->
-                    p.gated("save") { transition.saveAsync(p) }
+                    p.gated("save") { transition.saveAsync(p) }.withReplyKey()
                 }.use { sender ->
                     val replay = p.gated("load") { replaySenderEventLogAsync(p) }
                     replay.use { assertIs<SendSession.WithReplyKey>(it.state()) }
@@ -272,7 +272,7 @@ class PersistenceCallbackTests {
     fun receiverTransitionSaveFailurePropagates() {
         val p = ControlledPersister()
         receiverBuilder().use { builder ->
-            builder.build().use { it.save(p) }.use { receiver ->
+            builder.build().use { it.save(p).initialized() }.use { receiver ->
                 p.failure = "save"
                 val before = p.events.size
                 receiver.cancel().use { transition ->
@@ -289,7 +289,7 @@ class PersistenceCallbackTests {
     fun senderTransitionSaveFailurePropagates() {
         val p = ControlledPersister()
         senderBuilder().use { builder ->
-            builder.buildRecommended(1000u).use { it.save(p) }.use { sender ->
+            builder.buildRecommended(1000u).use { it.save(p).withReplyKey() }.use { sender ->
                 p.failure = "save"
                 val before = p.events.size
                 sender.cancel().use { transition ->
@@ -307,7 +307,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
-                builder.build().use { it.saveAsync(p) }.use { receiver ->
+                builder.build().use { it.saveAsync(p).initialized() }.use { receiver ->
                     p.failure = "save"
                     val before = p.events.size
                     receiver.cancel().use { transition ->
@@ -328,7 +328,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             senderBuilder().use { builder ->
-                builder.buildRecommended(1000u).use { it.saveAsync(p) }.use { sender ->
+                builder.buildRecommended(1000u).use { it.saveAsync(p).withReplyKey() }.use { sender ->
                     p.failure = "save"
                     val before = p.events.size
                     sender.cancel().use { transition ->
@@ -350,7 +350,7 @@ private fun receiverBuilder(): ReceiverBuilder = OhttpKeys.decode(ohttpKeysData)
 }
 
 private fun senderBuilder(): SenderBuilder = receiverBuilder().use { builder ->
-    builder.build().use { it.save(ControlledPersister()) }.use { receiver ->
+    builder.build().use { it.save(ControlledPersister()).initialized() }.use { receiver ->
         receiver.pjUri().use { SenderBuilder(originalPsbt(), it) }
     }
 }

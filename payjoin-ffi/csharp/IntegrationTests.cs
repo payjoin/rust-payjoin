@@ -663,7 +663,8 @@ namespace Payjoin.Tests
             var recvPersister = new InMemoryReceiverPersister();
             using var receiverBuilder = new ReceiverBuilder("2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK", directory, ohttpKeys);
             using var receiveTransition = receiverBuilder.Build();
-            using var receiver = receiveTransition.Save(recvPersister);
+            using var initialReceiver = receiveTransition.Save(recvPersister);
+            var receiver = Assert.IsType<InitialReceiver.Initialized>(initialReceiver).Inner;
             using var pjUri = receiver.PjUri();
 
             var psbt = PayjoinMethods.OriginalPsbt();
@@ -727,7 +728,8 @@ namespace Payjoin.Tests
             // address.
             using var receiverBuilder = new ReceiverBuilder(receiverAddress, directory, ohttpKeys);
             using var receiveTransition = receiverBuilder.Build();
-            using var session = receiveTransition.Save(recvPersister);
+            using var initialSession = receiveTransition.Save(recvPersister);
+            var session = Assert.IsType<InitialReceiver.Initialized>(initialSession).Inner;
 
             // First poll: the sender has not posted anything yet, so the outcome
             // is Stasis and the helper returns null. A production receiver polls
@@ -755,7 +757,8 @@ namespace Payjoin.Tests
             // receiver side persists its own.
             using var senderBuilder = new SenderBuilder(psbt, pjUri);
             using var senderTransition = senderBuilder.BuildRecommended(1000);
-            using var reqCtx = senderTransition.Save(senderPersister);
+            using var initialSender = senderTransition.Save(senderPersister);
+            var reqCtx = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
 
             // Post the original PSBT to the receiver's directory mailbox, OHTTP
             // encapsulated like every other hop.

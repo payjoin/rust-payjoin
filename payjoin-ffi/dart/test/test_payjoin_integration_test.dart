@@ -11,6 +11,11 @@ import "package:payjoin/test_utils.dart" as test_utils;
 
 import "utils.dart";
 
+extension on payjoin.InitialReceiver {
+  payjoin.Initialized get initialized =>
+      (this as payjoin.InitializedInitialReceiver).inner;
+}
+
 late test_utils.BitcoindEnv env;
 late test_utils.BitcoindInstance bitcoind;
 late test_utils.RpcClient receiver;
@@ -165,7 +170,7 @@ payjoin.Initialized create_receiver_context(
     address: address,
     directory: directory,
     ohttpKeys: ohttp_keys,
-  ).build().save(persister: persister);
+  ).build().save(persister: persister).initialized;
   return receiver;
 }
 
@@ -533,9 +538,11 @@ Future<void> run_integration_v2_to_v2(
   // Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
   var pj_uri = session.pjUri();
   var psbt = build_sweep_psbt(sender, pj_uri);
-  payjoin.WithReplyKey req_ctx = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
+  var initial_sender = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
       .buildRecommended(minFeeRateSatPerKwu: 1000)
       .save(persister: sender_persister);
+  payjoin.WithReplyKey req_ctx =
+      (initial_sender as payjoin.WithReplyKeyInitialSender).inner;
   payjoin.RequestOhttpContext request = req_ctx.createV2PostRequest(
     ohttpRelay: ohttp_relay,
   );
@@ -775,7 +782,7 @@ void main() {
         address: receiverAddress,
         directory: directory,
         ohttpKeys: ohttpKeys,
-      ).build().save(persister: recvPersister).pjUri();
+      ).build().save(persister: recvPersister).initialized.pjUri();
 
       final psbt = test_utils.originalPsbt();
       // Large enough to overflow fee * weight but still parsable as Dart int.

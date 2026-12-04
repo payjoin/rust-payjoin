@@ -11,10 +11,10 @@ use std::fmt;
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
-    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, Receiver,
-    UncheckedOriginalPayload,
+    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PublishingPqKey,
+    Receiver, UncheckedOriginalPayload,
 };
-use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
+use payjoin::send::v2::{FetchingPqKeys, PollingForProposal, Sender, WithReplyKey};
 use payjoin::OhttpResponse;
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
@@ -157,6 +157,16 @@ macro_rules! impl_relay_exchange {
 }
 
 impl_relay_exchange!(
+    Sender<FetchingPqKeys>,
+    SenderPersister,
+    OptionalTransitionOutcome<Sender<WithReplyKey>, Sender<FetchingPqKeys>>,
+    payjoin::send::v2::DecapsulationError,
+    (),
+    payjoin::send::v2::CreateRequestError,
+    create_pq_key_request,
+    process_pq_key_response
+);
+impl_relay_exchange!(
     Sender<WithReplyKey>,
     SenderPersister,
     Sender<PollingForProposal>,
@@ -175,6 +185,16 @@ impl_relay_exchange!(
     payjoin::send::v2::CreateRequestError,
     create_poll_request,
     process_response
+);
+impl_relay_exchange!(
+    Receiver<PublishingPqKey>,
+    ReceiverPersister,
+    Receiver<Initialized>,
+    payjoin::receive::ProtocolError,
+    (),
+    payjoin::receive::v2::CreateRequestError,
+    create_pq_key_request,
+    process_pq_key_response
 );
 impl_relay_exchange!(
     Receiver<Initialized>,

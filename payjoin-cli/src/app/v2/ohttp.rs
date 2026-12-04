@@ -711,7 +711,7 @@ mod tests {
     /// the relay.
     #[tokio::test]
     async fn forged_reply_counts_against_the_relay() {
-        use payjoin::receive::v2::ReceiverBuilder;
+        use payjoin::receive::v2::{InitialReceiver, ReceiverBuilder};
 
         let forged =
             mock_relay("200 OK", vec![0u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES]).await;
@@ -733,6 +733,9 @@ mod tests {
             .build()
             .save(&persister)
             .expect("session should save");
+        let InitialReceiver::Initialized(receiver) = receiver else {
+            panic!("a session without the post-quantum layer starts initialized")
+        };
 
         let outcome = manager
             .post_via_relays(urls(&relays), receiver, &persister)

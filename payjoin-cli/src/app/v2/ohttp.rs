@@ -14,6 +14,11 @@
 //! failure, since a relay can cause one by sending a body that fails OHTTP
 //! decapsulation.
 //!
+//! A relay that does not answer a POST within [`RELAY_TIMEOUT`] fails too,
+//! so one that stalls cannot hold up the request, as does one that sends a
+//! body longer than an OHTTP response can be. The library's OHTTP key fetch
+//! sets its own 10 second timeout.
+//!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
 //!
@@ -25,6 +30,7 @@
 //! creation and recovered from the session event log on resume.
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use payjoin::Url;
@@ -34,16 +40,29 @@ use super::Config;
 use crate::app::http_agent;
 use crate::db::Database;
 
+/// How long one request through a relay may take, from connecting until
+/// the whole response has arrived, before the relay counts as failed.
+///
+/// BIP 77 says a directory should hold a poll on an empty mailbox open for
+/// 30 seconds, so this leaves room for that and for the relay's own latency.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
     db: Arc<Database>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
+    relay_timeout: Duration,
 }
 
 impl MailroomManager {
     pub fn new(config: Config, db: Arc<Database>) -> Self {
-        MailroomManager { config, db, failed_directories: Arc::new(Mutex::new(Vec::new())) }
+        MailroomManager {
+            config,
+            db,
+            failed_directories: Arc::new(Mutex::new(Vec::new())),
+            relay_timeout: RELAY_TIMEOUT,
+        }
     }
 
     pub fn add_failed_directory(&self, directory: Url) {
@@ -95,7 +114,7 @@ impl MailroomManager {
                 Err(e) if e.expired() => return Ok(RelayOutcome::Expired),
                 Err(e) => return Err(e.into()),
             };
-            let body = match post(&http, req).await {
+            let body = match post(&http, req, self.relay_timeout).await {
                 Ok(body) => body,
                 Err(e) => {
                     tracing::debug!("Request to relay {relay} failed: {e:?}");
@@ -243,18 +262,39 @@ impl MailroomManager {
     }
 }
 
-/// POST `req` and read the whole response body.
-async fn post(http: &reqwest::Client, req: RelayRequest) -> Result<Vec<u8>> {
+/// The size of every OHTTP response from a directory. A longer body cannot
+/// be one, so reading stops there.
+const MAX_RESPONSE_BYTES: usize = payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+
+/// POST `req` and read the whole response body, giving up after `timeout`.
+async fn post(http: &reqwest::Client, req: RelayRequest, timeout: Duration) -> Result<Vec<u8>> {
     let response = http
         .post(req.url)
         .header("Content-Type", req.content_type)
         .body(req.body)
+        .timeout(timeout)
         .send()
         .await
         .and_then(|r| r.error_for_status())
         .context("HTTP request failed")?;
-    let body = response.bytes().await.context("Failed to read response body")?;
-    Ok(body.to_vec())
+    read_limited_body(response).await.context("Failed to read response body")
+}
+
+/// Read `response`'s body, failing once it is longer than
+/// [`MAX_RESPONSE_BYTES`] instead of buffering whatever the relay sends.
+async fn read_limited_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    let too_long = || anyhow!("Body is longer than {MAX_RESPONSE_BYTES} bytes");
+    if response.content_length().is_some_and(|len| len > MAX_RESPONSE_BYTES as u64) {
+        return Err(too_long());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(too_long());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub(crate) struct ValidatedOhttpKeys {
@@ -298,7 +338,15 @@ mod tests {
 
     /// Start an HTTP proxy that reads each request and then writes `response`
     /// as is and closes the connection.
-    async fn mock_relay_raw(response: Vec<u8>) -> MockRelay {
+    async fn mock_relay_raw(response: Vec<u8>) -> MockRelay { serve_raw(response, false).await }
+
+    /// Start an HTTP proxy that reads each request, writes `response` as is
+    /// and then holds the connection open without sending anything more.
+    async fn mid_response_stalling_relay(response: Vec<u8>) -> MockRelay {
+        serve_raw(response, true).await
+    }
+
+    async fn serve_raw(response: Vec<u8>, hold_open: bool) -> MockRelay {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
         let addr = listener.local_addr().expect("listener should have an address");
         let requests = Arc::new(AtomicUsize::new(0));
@@ -327,6 +375,9 @@ mod tests {
                     }
                     counter.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.write_all(&response).await;
+                    if hold_open {
+                        std::future::pending::<()>().await;
+                    }
                 });
             }
         });
@@ -349,6 +400,30 @@ mod tests {
             .and_then(|(_, value)| value.trim().parse().ok())
             .unwrap_or(0)
     }
+
+    /// Start an HTTP proxy that accepts connections and never answers.
+    async fn stalling_relay() -> MockRelay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let addr = listener.local_addr().expect("listener should have an address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}")).expect("relay URL should be valid");
+        MockRelay { url, requests }
+    }
+
+    /// Short enough to keep the tests fast, and long enough for a working
+    /// relay to answer while other tests run in parallel.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Fails a test that would otherwise hang on a stalling relay.
+    const HANG_GUARD: Duration = Duration::from_secs(20);
 
     fn manager(relays: &[&MockRelay], db_dir: &Path) -> (MailroomManager, Arc<Database>) {
         let relays = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(",");
@@ -508,6 +583,68 @@ mod tests {
         assert!(error(&error_status).contains("503"), "{}", error(&error_status));
         assert!(error(&truncated).contains("response body"), "{}", error(&truncated));
         assert!(error(&transient).contains("transient rejection"), "{}", error(&transient));
+    }
+
+    /// A relay that stalls times out, counts as failing, and the request goes
+    /// through the next relay, whether it stalls before answering or partway
+    /// through the body.
+    #[tokio::test]
+    async fn stalling_relay_falls_through_to_the_next() {
+        let stalling = stalling_relay().await;
+        let mid_body = mid_response_stalling_relay(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_vec(),
+        )
+        .await;
+        let good = mock_relay("200 OK", b"response".to_vec()).await;
+        let relays = [&stalling, &mid_body, &good];
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (mut manager, db) = manager(&relays, tmp.path());
+        manager.relay_timeout = TEST_TIMEOUT;
+
+        let outcome = tokio::time::timeout(
+            HANG_GUARD,
+            manager.post_via_relays(urls(&relays), MockSession { expired: false }, &()),
+        )
+        .await
+        .expect("the stalling relays should time out")
+        .expect("the third relay should work");
+
+        assert!(matches!(outcome, RelayOutcome::Done(body) if body == b"response"));
+        assert_eq!((stalling.requests(), mid_body.requests(), good.requests()), (1, 1, 1));
+        assert_eq!(counts(&db, &good), Some((1, 0)));
+        for relay in [&stalling, &mid_body] {
+            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
+            let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
+            assert!(last_error.contains("timed out"), "unexpected error: {last_error}");
+        }
+    }
+
+    /// A body longer than an OHTTP response counts against the relay, whether
+    /// or not the relay declared its length up front.
+    #[tokio::test]
+    async fn oversized_body_falls_through_to_the_next_relay() {
+        let oversized = vec![0u8; MAX_RESPONSE_BYTES + 1];
+        let declared = mock_relay("200 OK", oversized.clone()).await;
+        let mut undeclared_response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        undeclared_response.extend_from_slice(&oversized);
+        let undeclared = mock_relay_raw(undeclared_response).await;
+        let good = mock_relay("200 OK", vec![0u8; MAX_RESPONSE_BYTES]).await;
+        let relays = [&declared, &undeclared, &good];
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, db) = manager(&relays, tmp.path());
+
+        let outcome = manager
+            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
+            .await
+            .expect("the last relay should work");
+
+        assert!(matches!(outcome, RelayOutcome::Done(body) if body.len() == MAX_RESPONSE_BYTES));
+        for relay in [&declared, &undeclared] {
+            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
+            let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
+            assert!(last_error.contains("longer than"), "unexpected error: {last_error}");
+        }
+        assert_eq!(counts(&db, &good), Some((1, 0)));
     }
 
     /// When no relay's response is accepted and one rejection was transient,

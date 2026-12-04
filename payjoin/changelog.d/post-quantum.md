@@ -38,3 +38,6 @@
   sends the classic form. When the receiver committed to a suite this
   crate doesn't implement, the session continues classic. Receivers keep
   accepting classic messages. Adds `PqOhttpKeys` and `send::v2::PqKeys`.
+- Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
+  `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
+  nested post-quantum OHTTP request and response.

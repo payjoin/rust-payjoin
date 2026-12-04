@@ -2481,8 +2481,10 @@ version = "0.0.1"
 dependencies = [
  "axum-server",
  "bitcoin",
+ "bitcoin-hpke",
  "bitcoin-ohttp",
  "bitcoind",
+ "chacha20-poly1305",
  "futures",
  "http",
  "once_cell",

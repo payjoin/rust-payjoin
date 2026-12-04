@@ -845,6 +845,16 @@ where
         }
     }
 
+    /// [`Self::transient_state`], handing the error back unchanged when it
+    /// is not transient.
+    #[cfg(feature = "v2")]
+    pub(crate) fn into_transient_state(self) -> Result<CurrentState, Self> {
+        match self.0 {
+            InternalPersistedError::Api(ApiError::Transient(_, state)) => Ok(state),
+            other => Err(PersistedError(other)),
+        }
+    }
+
     /// True if the transition was rejected transiently: nothing was
     /// persisted, and the session can be retried in place from the state
     /// returned by [`Self::transient_state`].
@@ -1846,5 +1856,31 @@ mod tests {
         assert!(transient_error.is_transient());
         assert!(!transient_error.is_fatal());
         assert_eq!(transient_error.transient_state(), Some("Current state".to_string()));
+    }
+
+    #[cfg(feature = "v2")]
+    #[test]
+    fn test_into_transient_state() {
+        let transient_error = PersistedError::<InMemoryTestError, InMemoryTestError, (), String>(
+            InternalPersistedError::Api(ApiError::Transient(
+                InMemoryTestError {},
+                "Current state".to_string(),
+            )),
+        );
+        assert_eq!(transient_error.into_transient_state(), Ok("Current state".to_string()));
+
+        let fatal_error = PersistedError::<InMemoryTestError, InMemoryTestError, (), String>(
+            InternalPersistedError::Api(ApiError::Fatal(InMemoryTestError {})),
+        );
+        let fatal_error =
+            fatal_error.into_transient_state().expect_err("fatal error is not transient");
+        assert!(fatal_error.is_fatal());
+
+        let storage_error = PersistedError::<InMemoryTestError, InMemoryTestError, (), String>(
+            InternalPersistedError::Storage(InMemoryTestError {}),
+        );
+        let storage_error =
+            storage_error.into_transient_state().expect_err("storage error is not transient");
+        assert!(storage_error.storage_error_ref().is_some());
     }
 }

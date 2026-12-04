@@ -7,7 +7,7 @@ use bitcoin::secp256k1::ellswift::ElligatorSwift;
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::SecpK256HkdfSha256;
-use hpke::rand_core::OsRng;
+use hpke::rand_core::{CryptoRng, OsRng, RngCore};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
 
@@ -162,14 +162,26 @@ pub fn encrypt_message_a(
     reply_pk: &HpkePublicKey,
     receiver_pk: &HpkePublicKey,
 ) -> Result<Vec<u8>, HpkeError> {
+    pad_plaintext(&mut body, PADDED_PLAINTEXT_A_LENGTH)?;
+    seal_message_a(&body, reply_pk, receiver_pk, INFO_A, &mut OsRng)
+}
+
+/// Seal `reply_pk || body` to `receiver_pk` in HPKE Base mode, with the encapsulated key
+/// ElligatorSwift-encoded in front of the ciphertext.
+pub(crate) fn seal_message_a<R: CryptoRng + RngCore>(
+    body: &[u8],
+    reply_pk: &HpkePublicKey,
+    receiver_pk: &HpkePublicKey,
+    info: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, HpkeError> {
     let (encapsulated_key, mut encryption_context) =
         hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, SecpK256HkdfSha256, _>(
             &OpModeS::Base,
             &receiver_pk.0,
-            INFO_A,
-            &mut OsRng,
+            info,
+            rng,
         )?;
-    pad_plaintext(&mut body, PADDED_PLAINTEXT_A_LENGTH)?;
     let mut plaintext = compressed_bytes_from_pubkey(reply_pk).to_vec();
     plaintext.extend(body);
     let ciphertext = encryption_context.seal(&plaintext, &[])?;
@@ -181,6 +193,15 @@ pub fn encrypt_message_a(
 pub fn decrypt_message_a(
     message_a: &[u8],
     receiver_sk: &HpkeSecretKey,
+) -> Result<(Vec<u8>, HpkePublicKey), HpkeError> {
+    open_message_a(message_a, receiver_sk, INFO_A)
+}
+
+/// Open a message sealed by [`seal_message_a`], returning the body and the reply key.
+pub(crate) fn open_message_a(
+    message_a: &[u8],
+    receiver_sk: &HpkeSecretKey,
+    info: &[u8],
 ) -> Result<(Vec<u8>, HpkePublicKey), HpkeError> {
     use std::io::{Cursor, Read};
 
@@ -194,7 +215,7 @@ pub fn decrypt_message_a(
         ChaCha20Poly1305,
         HkdfSha256,
         SecpK256HkdfSha256,
-    >(&OpModeR::Base, &receiver_sk.0, &enc, INFO_A)?;
+    >(&OpModeR::Base, &receiver_sk.0, &enc, info)?;
 
     let mut ciphertext = Vec::new();
     cursor.read_to_end(&mut ciphertext).map_err(|_| HpkeError::PayloadTooShort)?;
@@ -213,6 +234,19 @@ pub fn encrypt_message_b(
     receiver_keypair: &HpkeKeyPair,
     sender_pk: &HpkePublicKey,
 ) -> Result<Vec<u8>, HpkeError> {
+    let plaintext: &[u8] = pad_plaintext(&mut plaintext, PADDED_PLAINTEXT_B_LENGTH)?;
+    seal_message_b(plaintext, receiver_keypair, sender_pk, INFO_B, &mut OsRng)
+}
+
+/// Seal `plaintext` to `sender_pk` in HPKE Auth mode from `receiver_keypair`, with the
+/// encapsulated key ElligatorSwift-encoded in front of the ciphertext.
+pub(crate) fn seal_message_b<R: CryptoRng + RngCore>(
+    plaintext: &[u8],
+    receiver_keypair: &HpkeKeyPair,
+    sender_pk: &HpkePublicKey,
+    info: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, HpkeError> {
     let (encapsulated_key, mut encryption_context) =
         hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, SecpK256HkdfSha256, _>(
             &OpModeS::Auth((
@@ -220,10 +254,9 @@ pub fn encrypt_message_b(
                 receiver_keypair.public_key().0.clone(),
             )),
             &sender_pk.0,
-            INFO_B,
-            &mut OsRng,
+            info,
+            rng,
         )?;
-    let plaintext: &[u8] = pad_plaintext(&mut plaintext, PADDED_PLAINTEXT_B_LENGTH)?;
     let ciphertext = encryption_context.seal(plaintext, &[])?;
     let mut message_b = ellswift_bytes_from_encapped_key(&encapsulated_key)?.to_vec();
     message_b.extend(&ciphertext);
@@ -235,19 +268,29 @@ pub fn decrypt_message_b(
     receiver_pk: HpkePublicKey,
     sender_sk: &HpkeSecretKey,
 ) -> Result<Vec<u8>, HpkeError> {
+    open_message_b(message_b, receiver_pk, sender_sk, INFO_B)
+}
+
+/// Open a message sealed by [`seal_message_b`].
+pub(crate) fn open_message_b(
+    message_b: &[u8],
+    receiver_pk: HpkePublicKey,
+    sender_sk: &HpkeSecretKey,
+    info: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
     let enc = message_b.get(..ELLSWIFT_ENCODING_SIZE).ok_or(HpkeError::PayloadTooShort)?;
     let enc = encapped_key_from_ellswift_bytes(enc)?;
     let mut decryption_ctx = hpke::setup_receiver::<
         ChaCha20Poly1305,
         HkdfSha256,
         SecpK256HkdfSha256,
-    >(&OpModeR::Auth(receiver_pk.0), &sender_sk.0, &enc, INFO_B)?;
+    >(&OpModeR::Auth(receiver_pk.0), &sender_sk.0, &enc, info)?;
     let plaintext = decryption_ctx
         .open(message_b.get(ELLSWIFT_ENCODING_SIZE..).ok_or(HpkeError::PayloadTooShort)?, &[])?;
     Ok(plaintext)
 }
 
-fn pad_plaintext(msg: &mut Vec<u8>, padded_length: usize) -> Result<&[u8], HpkeError> {
+pub(crate) fn pad_plaintext(msg: &mut Vec<u8>, padded_length: usize) -> Result<&[u8], HpkeError> {
     if msg.len() > padded_length {
         return Err(HpkeError::PayloadTooLarge { actual: msg.len(), max: padded_length });
     }

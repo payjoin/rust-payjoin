@@ -10,8 +10,8 @@ members = [
 resolver = "3"
 
 [patch.crates-io]
-payjoin-fuzz = { path = "fuzz" }
 payjoin = { path = "payjoin" }
+payjoin-fuzz = { path = "fuzz" }
 payjoin-mailroom = { path = "payjoin-mailroom" }
 payjoin-test-utils = { path = "payjoin-test-utils" }
 
@@ -19,5 +19,8 @@ payjoin-test-utils = { path = "payjoin-test-utils" }
 payjoin = { path = "payjoin" }
 
 [profile.nix-ci]
-inherits = "test"
 debug = false
+inherits = "test"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -43,3 +43,6 @@ ignored = ["getrandom", "socks", "yoke-derive"]
 [dev-dependencies]
 bdk_wallet = { version = "3.1.0", features = ["all-keys"] }
 socks = "0.3.4"
+
+[lints]
+workspace = true

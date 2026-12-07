@@ -162,14 +162,18 @@ pub(crate) struct OpenedKeyMessage {
     pub(crate) config: PqOhttpKeys,
 }
 
-/// Open a key message and check it against the URI's receiver key.
+/// Open a key message, check it against the URI's receiver key, and check that its OHTTP key
+/// configuration is one the directory lists.
 ///
-/// Returns `None` when the keys match `RK` but name an E2EE KEM or an OHTTP KEM this
-/// implementation doesn't implement. Only the receiver could have committed to them, so the
-/// sender proceeds with classic BIP 77, which receivers accept while they migrate.
+/// `listed` holds the post-quantum key configurations from the directory's key configuration
+/// list, fetched for this session. Returns `None` when the keys match `RK` but name an E2EE
+/// KEM or an OHTTP KEM this implementation doesn't implement. Only the receiver could have
+/// committed to them, so the sender proceeds with classic BIP 77, which receivers accept while
+/// they migrate.
 pub(crate) fn open_key_message(
     message: &[u8],
     receiver_key: &HpkePublicKey,
+    listed: &[PqOhttpKeys],
 ) -> Result<Option<OpenedKeyMessage>, KeyMessageError> {
     if message.len() != PADDED_MESSAGE_BYTES {
         return Err(KeyMessageError::Length(message.len()));
@@ -206,6 +210,9 @@ pub(crate) fn open_key_message(
         return Ok(None);
     }
     let config = PqOhttpKeys::decode(config).map_err(|_| KeyMessageError::Config)?;
+    if !listed.contains(&config) {
+        return Err(KeyMessageError::ConfigNotListed);
+    }
     Ok(Some(OpenedKeyMessage { ek, config }))
 }
 
@@ -544,6 +551,8 @@ pub(crate) enum KeyMessageError {
     InvalidEncapsulationKey,
     /// The ML-KEM-768 configuration is malformed or lacks HKDF-SHA256 with ChaCha20Poly1305.
     Config,
+    /// The OHTTP key configuration is not in the directory's key configuration list.
+    ConfigNotListed,
 }
 
 impl fmt::Display for KeyMessageError {
@@ -559,6 +568,8 @@ impl fmt::Display for KeyMessageError {
                 f,
                 "key configuration is not ML-KEM-768 with HKDF-SHA256 and ChaCha20Poly1305"
             ),
+            ConfigNotListed =>
+                write!(f, "key configuration is not in the directory's key configuration list"),
         }
     }
 }

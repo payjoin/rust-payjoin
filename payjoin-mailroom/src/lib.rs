@@ -1,3 +1,24 @@
+//! Combined Payjoin Directory and OHTTP Relay.
+//!
+//! # TLS crypto provider
+//!
+//! Every TLS client and server the mailroom builds uses the process-wide
+//! default rustls [`CryptoProvider`](rustls::crypto::CryptoProvider) if one
+//! is installed, and otherwise aws-lc-rs, which prefers the hybrid
+//! post-quantum X25519MLKEM768 key exchange.
+//!
+//! You can choose your own provider. Depend on `rustls` with the feature for
+//! that provider, and install it with
+//! [`CryptoProvider::install_default`](rustls::crypto::CryptoProvider::install_default)
+//! before calling a `serve` function. With manual TLS, the `tls_config`
+//! passed to `serve_manual_tls` decides the provider for incoming
+//! connections. A provider without ML-KEM gives up the hybrid post-quantum
+//! key exchange.
+//!
+//! The `payjoin-mailroom` binary installs no provider, so it always uses
+//! aws-lc-rs. To run the mailroom with a different provider, build your own
+//! binary on this library that installs the provider before serving.
+
 #[cfg(feature = "access-control")]
 use axum::extract::connect_info::Connected;
 use axum::extract::State;
@@ -33,18 +54,37 @@ pub mod telemetry;
 use crate::metrics::MetricsService;
 use crate::middleware::{track_connections, track_metrics};
 
-/// The rustls [`CryptoProvider`](rustls::crypto::CryptoProvider) for every
+/// The rustls `CryptoProvider` for every
 /// TLS client and server the mailroom builds.
 ///
-/// aws-lc-rs offers the hybrid post-quantum X25519MLKEM768 key exchange.
-/// Configs take the provider explicitly rather than through rustls's
-/// process-wide default, which rustls cannot pick on its own when another
+/// This is the process-wide default provider if the application installed
+/// one, and otherwise aws-lc-rs, which offers the hybrid post-quantum
+/// X25519MLKEM768 key exchange. Configs take the provider explicitly rather
+/// than letting rustls pick one, which it cannot do on its own when another
 /// crate in the same build also enables ring.
+///
+/// An installed provider that supports none of rustls's safe default
+/// protocol versions cannot build any TLS config, so it is skipped with a
+/// warning in favor of aws-lc-rs.
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    let fallback = || std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let Some(installed) = rustls::crypto::CryptoProvider::get_default().cloned() else {
+        return fallback();
+    };
+    match rustls::ClientConfig::builder_with_provider(installed.clone())
+        .with_safe_default_protocol_versions()
+    {
+        Ok(_) => installed,
+        Err(e) => {
+            tracing::warn!(
+                "Installed rustls CryptoProvider is unusable ({e}); falling back to aws-lc-rs"
+            );
+            fallback()
+        }
+    }
 }
 
-/// A TLS client config trusting the webpki roots, using [`crypto_provider`].
+/// A TLS client config trusting the webpki roots, using `crypto_provider`.
 pub(crate) fn webpki_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
     use hyper_rustls::ConfigBuilderExt;
 
@@ -55,7 +95,9 @@ pub(crate) fn webpki_client_config() -> Result<rustls::ClientConfig, rustls::Err
 }
 
 /// A TLS server config for a DER-encoded certificate chain and private key,
-/// advertising HTTP/2 and HTTP/1.1 via ALPN.
+/// advertising HTTP/2 and HTTP/1.1 via ALPN. It uses the process-wide default
+/// rustls `CryptoProvider` if one is
+/// installed, and otherwise aws-lc-rs.
 #[cfg(feature = "_manual-tls")]
 pub fn tls_server_config(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -70,7 +112,7 @@ pub fn tls_server_config(
 }
 
 /// An HTTPS client for fetching access-control lists, using
-/// [`crypto_provider`].
+/// `crypto_provider`.
 #[cfg(feature = "access-control")]
 pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder().use_preconfigured_tls(webpki_client_config()?).build()?)
@@ -173,7 +215,7 @@ pub async fn serve_manual_tls(
             metrics.clone(),
             relay_purposes,
         )
-        .await,
+        .await?,
         metrics,
         #[cfg(feature = "access-control")]
         geoip,
@@ -675,6 +717,52 @@ mod tests {
                 "a blocked source address must be refused (tls: {tls})"
             );
         }
+    }
+
+    /// With no process-wide default installed, every TLS client and server
+    /// the mailroom builds takes aws-lc-rs, so it must rank the hybrid
+    /// post-quantum group first. A rustls client sends a full key share only
+    /// for its first group. When that group is the hybrid X25519MLKEM768, it
+    /// also sends the X25519 component as a separate share, so a peer that
+    /// supports ML-KEM can choose the hybrid group, and one that does not
+    /// can fall back to X25519 without a HelloRetryRequest.
+    #[test]
+    fn crypto_provider_prefers_hybrid_post_quantum_key_exchange() {
+        let preferred = crypto_provider().kx_groups.first().map(|group| group.name());
+        assert_eq!(preferred, Some(rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_negotiates_hybrid_post_quantum_key_exchange() {
+        let cert = local_cert_key();
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+
+        let (port, _handle, _tempdir) = start_service(cert_der.clone(), key_der).await;
+        let base_url = format!("https://localhost:{port}");
+        wait_for_service_ready(&base_url, Arc::new(http_agent(cert_der.clone()).unwrap()))
+            .await
+            .unwrap();
+
+        let mut root_store = RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der)).unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+        let tcp = tokio::net::TcpStream::connect(("localhost", port)).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.expect("TLS handshake");
+
+        let (_, connection) = tls.get_ref();
+        assert_eq!(connection.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            connection.negotiated_key_exchange_group().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+        );
     }
 
     #[tokio::test]

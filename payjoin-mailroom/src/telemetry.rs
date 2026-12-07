@@ -46,9 +46,10 @@ pub(crate) fn export_resource(operator_domain: &OperatorDomain) -> Resource {
 /// in a second `reqwest` (0.13) that falls back to rustls's process-wide
 /// default provider, we enable only the `hyper-client` feature and supply
 /// our own `hyper_rustls` `HttpsConnector` built from
-/// `crate::webpki_client_config`. The exporter therefore offers the same
-/// hybrid post-quantum key exchange as every other TLS client in the
-/// mailroom.
+/// `crate::webpki_client_config`. The exporter therefore uses the same
+/// crypto provider as every other TLS client in the mailroom: an installed
+/// process-wide default, or else aws-lc-rs with its hybrid post-quantum key
+/// exchange.
 ///
 /// The caller is responsible for invoking
 /// `opentelemetry::global::set_meter_provider` and installing any tracing
@@ -59,9 +60,7 @@ pub(crate) fn export_resource(operator_domain: &OperatorDomain) -> Resource {
 /// Panics if no Tokio runtime is active on the current thread. The OTLP
 /// exporter's `HyperClient` requires a Tokio context, which we capture here
 /// (the SDK's `PeriodicReader` otherwise polls exporters from a bare thread
-/// with no runtime, panicking on the first export). Also panics if the
-/// crypto provider supports none of rustls's safe default protocol versions,
-/// which aws-lc-rs always does.
+/// with no runtime, panicking on the first export).
 pub fn build_otlp_meter_provider(
     endpoint: &str,
     auth_token: &str,
@@ -73,7 +72,7 @@ pub fn build_otlp_meter_provider(
         [("Authorization".to_string(), format!("Basic {auth_token}"))].into();
 
     let tls_config = crate::webpki_client_config()
-        .expect("aws-lc-rs supports rustls's safe default protocol versions");
+        .expect("crypto_provider returns a provider supporting the safe default versions");
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()

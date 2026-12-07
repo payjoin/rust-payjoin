@@ -76,6 +76,7 @@ reqwest = { version = "0.12.23", default-features = false, features = [
 ], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = [
   "aws-lc-rs",
+  "prefer-post-quantum",
 ] }
 serde = { version = "1.0.228", features = ["derive"] }
 tokio = { version = "1.52.3", features = ["full"] }
@@ -107,6 +108,6 @@ reqwest = { version = "0.12.23", default-features = false, features = [
 tempfile = "3.20.0"
 tokio = { version = "1.52.3", features = ["test-util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
-  "ring",
+  "aws_lc_rs",
 ] }
 uuid = { version = "1.18.0", features = ["v4"] }

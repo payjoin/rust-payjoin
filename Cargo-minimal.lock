@@ -2345,8 +2345,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "web-time",
+ "webpki-roots",
 ]
 
 [[package]]

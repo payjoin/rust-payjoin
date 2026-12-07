@@ -188,11 +188,23 @@ pub fn http_agent(cert_der: Vec<u8>) -> Result<Client, BoxSendSyncError> {
     Ok(http_agent_builder(cert_der).build()?)
 }
 
+/// A client trusting only `cert_der`. It uses the process-wide default rustls
+/// `CryptoProvider` if one is installed, and otherwise aws-lc-rs, which
+/// prefers the hybrid post-quantum X25519MLKEM768 key exchange.
 fn http_agent_builder(cert_der: Vec<u8>) -> ClientBuilder {
-    ClientBuilder::new().http1_only().use_rustls_tls().add_root_certificate(
-        reqwest::tls::Certificate::from_der(cert_der.as_slice())
-            .expect("cert_der should be a valid DER-encoded certificate"),
-    )
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert_der))
+        .expect("cert_der should be a valid DER-encoded certificate");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("crypto provider supports rustls's safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    ClientBuilder::new().http1_only().use_preconfigured_tls(tls_config)
 }
 
 const TESTS_TIMEOUT: Duration = Duration::from_secs(20);

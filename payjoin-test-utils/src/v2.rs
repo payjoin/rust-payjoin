@@ -4,7 +4,6 @@ use std::time::Duration;
 
 type RelayEntry = (u16, Option<JoinHandle<Result<(), BoxSendSyncError>>>);
 
-use axum_server::tls_rustls::RustlsConfig;
 use http::StatusCode;
 use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{KeyId, SymmetricSuite};
@@ -13,7 +12,7 @@ pub use payjoin::persist::{InMemoryPersister, SessionPersister};
 use payjoin::OhttpKeys;
 use rcgen::Certificate;
 use reqwest::{Client, ClientBuilder};
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::RootCertStore;
 use tempfile::tempdir;
 use tokio::task::JoinHandle;
@@ -134,7 +133,9 @@ pub async fn init_directory(
         Some(payjoin_mailroom::config::V1Config::default()),
     );
 
-    let tls_config = RustlsConfig::from_der(vec![local_cert_key.0], local_cert_key.1).await?;
+    let key = PrivateKeyDer::try_from(local_cert_key.1)?;
+    let tls_config =
+        payjoin_mailroom::tls_server_config(vec![CertificateDer::from(local_cert_key.0)], key)?;
 
     let (port, handle) =
         payjoin_mailroom::serve_manual_tls(config, Some(tls_config), root_store, None)

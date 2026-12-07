@@ -13,7 +13,6 @@ default = ["v2"]
 v2 = [
   "payjoin/io",
   "payjoin/_manual-tls",
-  "dep:axum-server",
   "dep:ohttp",
   "dep:rcgen",
   "dep:rustls",
@@ -23,9 +22,6 @@ v2 = [
 ]
 
 [dependencies]
-axum-server = { version = "0.8", features = [
-  "tls-rustls-no-provider",
-], optional = true }
 bitcoin = { version = "0.32.102", features = ["base64"] }
 bitcoind = { version = "0.43.2", features = ["29_0", "download"] }
 futures = { version = "0.3.21", default-features = false, features = ["std"] }

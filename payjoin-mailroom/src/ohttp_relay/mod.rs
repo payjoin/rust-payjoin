@@ -169,18 +169,21 @@ impl From<HttpsConnectorBuilder<WantsSchemes>> for HttpClient {
 }
 
 impl Default for HttpClient {
-    fn default() -> Self { HttpsConnectorBuilder::new().with_webpki_roots().into() }
+    fn default() -> Self {
+        let tls_config = crate::webpki_client_config()
+            .expect("aws-lc-rs supports rustls's safe default protocol versions");
+        HttpsConnectorBuilder::new().with_tls_config(tls_config).into()
+    }
 }
 
 impl From<rustls::RootCertStore> for HttpClient {
     fn from(root_store: rustls::RootCertStore) -> Self {
-        HttpsConnectorBuilder::new()
-            .with_tls_config(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth(),
-            )
-            .into()
+        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports rustls's safe default protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        HttpsConnectorBuilder::new().with_tls_config(tls_config).into()
     }
 }
 

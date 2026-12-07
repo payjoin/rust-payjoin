@@ -17,9 +17,9 @@ rust-version = "1.85.0"
 default = ["bootstrap"]
 bootstrap = ["connect-bootstrap", "ws-bootstrap"]
 connect-bootstrap = []
-ws-bootstrap = ["dep:tokio-tungstenite", "dep:rustls"]
-_manual-tls = ["dep:axum-server", "dep:rustls"]
-acme = ["dep:tokio-rustls-acme", "dep:axum-server", "dep:rustls"]
+ws-bootstrap = ["dep:tokio-tungstenite"]
+_manual-tls = ["dep:axum-server"]
+acme = ["dep:tokio-rustls-acme", "dep:axum-server"]
 access-control = ["dep:flate2", "dep:ipnet", "dep:maxminddb", "dep:reqwest"]
 telemetry = [
   "dep:opentelemetry-otlp",
@@ -50,7 +50,7 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = [
   "webpki-roots",
   "http1",
   "http2",
-  "ring",
+  "aws-lc-rs",
 ] }
 hyper-util = { version = "0.1.18", features = [
   "client-legacy",
@@ -72,15 +72,19 @@ payjoin = { version = "1.3.0", features = [
 psm = "=0.1.24"
 rand = "0.8"
 reqwest = { version = "0.12.23", default-features = false, features = [
-  "rustls-tls",
+  "rustls-tls-no-provider",
 ], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = [
-  "ring",
-], optional = true }
+  "aws-lc-rs",
+] }
 serde = { version = "1.0.228", features = ["derive"] }
 tokio = { version = "1.52.3", features = ["full"] }
 tokio-listener = { version = "0.5", features = ["axum08", "serde"] }
-tokio-rustls-acme = { version = "0.9.0", features = ["axum"], optional = true }
+tokio-rustls-acme = { version = "0.10.0", default-features = false, features = [
+  "axum",
+  "tls-aws-lc-rs",
+  "tls-webpki-roots",
+], optional = true }
 tokio-stream = { version = "0.1.17", features = ["net"] }
 tokio-tungstenite = { version = "0.27.0", optional = true }
 tower = "0.5.2"
@@ -98,7 +102,7 @@ opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 payjoin-test-utils = { path = "../payjoin-test-utils" }
 rcgen = "0.12"
 reqwest = { version = "0.12.23", default-features = false, features = [
-  "rustls-tls",
+  "rustls-tls-no-provider",
 ] }
 tempfile = "3.20.0"
 tokio = { version = "1.52.3", features = ["test-util"] }

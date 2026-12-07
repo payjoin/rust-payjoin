@@ -95,7 +95,8 @@ pub fn load_blocked_address_text(path: &Path) -> anyhow::Result<String> {
     Ok(std::fs::read_to_string(path)?)
 }
 
-pub fn spawn_address_list_updater(
+pub(crate) fn spawn_address_list_updater(
+    client: reqwest::Client,
     url: String,
     refresh: std::time::Duration,
     cache_path: std::path::PathBuf,
@@ -103,7 +104,7 @@ pub fn spawn_address_list_updater(
 ) {
     tokio::spawn(async move {
         loop {
-            match reqwest::get(&url).await.and_then(|r| r.error_for_status()) {
+            match client.get(&url).send().await.and_then(|r| r.error_for_status()) {
                 Ok(resp) => match resp.text().await {
                     Ok(body) => {
                         if let Err(e) = std::fs::write(&cache_path, &body) {
@@ -127,7 +128,7 @@ async fn fetch_geoip_db(dest: &Path) -> anyhow::Result<()> {
     let url = "https://cdn.jsdelivr.net/npm/geolite2-country/GeoLite2-Country.mmdb.gz";
     tracing::info!("Fetching GeoIP database from {}", url);
 
-    let response = reqwest::get(url).await?;
+    let response = crate::http_client()?.get(url).send().await?;
     if !response.status().is_success() {
         anyhow::bail!("Failed to fetch GeoIP database: HTTP {}", response.status());
     }

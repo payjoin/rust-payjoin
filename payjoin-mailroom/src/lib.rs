@@ -33,6 +33,49 @@ pub mod telemetry;
 use crate::metrics::MetricsService;
 use crate::middleware::{track_connections, track_metrics};
 
+/// The rustls [`CryptoProvider`](rustls::crypto::CryptoProvider) for every
+/// TLS client and server the mailroom builds.
+///
+/// aws-lc-rs offers the hybrid post-quantum X25519MLKEM768 key exchange.
+/// Configs take the provider explicitly rather than through rustls's
+/// process-wide default, which rustls cannot pick on its own when another
+/// crate in the same build also enables ring.
+pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// A TLS client config trusting the webpki roots, using [`crypto_provider`].
+pub(crate) fn webpki_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    use hyper_rustls::ConfigBuilderExt;
+
+    Ok(rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_webpki_roots()
+        .with_no_client_auth())
+}
+
+/// A TLS server config for a DER-encoded certificate chain and private key,
+/// advertising HTTP/2 and HTTP/1.1 via ALPN.
+#[cfg(feature = "_manual-tls")]
+pub fn tls_server_config(
+    cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<axum_server::tls_rustls::RustlsConfig, rustls::Error> {
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(config)))
+}
+
+/// An HTTPS client for fetching access-control lists, using
+/// [`crypto_provider`].
+#[cfg(feature = "access-control")]
+pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().use_preconfigured_tls(webpki_client_config()?).build()?)
+}
+
 type DirectoryService =
     crate::directory::Service<crate::db::MetricsDb<crate::db::DbServiceAdapter>>;
 
@@ -224,8 +267,10 @@ pub async fn serve_acme(
     // long-poll. tokio-rustls-acme only injects the `acme-tls/1` challenge
     // protocol, so application ALPN must be set here. Without this the server
     // config negotiates no protocol and clients fall back to HTTP/1.1.
-    let mut server_config =
-        rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(state.resolver());
+    let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(state.resolver());
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let rustls_config = Arc::new(server_config);
     let acceptor = state.axum_acceptor(rustls_config);
@@ -392,8 +437,19 @@ async fn init_blocked_addresses(
             v1_config.blocked_addresses_refresh_secs.unwrap_or(86400),
         );
 
-        // Try initial fetch; fall back to cache on failure
-        match reqwest::get(url).await.and_then(|r| r.error_for_status()) {
+        // Try initial fetch; fall back to cache on any failure, including
+        // failing to build the client, so startup does not depend on it.
+        let client = match http_client() {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::error!(
+                    "Failed to build address list client, blocked addresses will not refresh: {e}"
+                );
+                load_address_cache(&cache_path, &blocked).await;
+                return Ok(Some(blocked));
+            }
+        };
+        match client.get(url).send().await.and_then(|r| r.error_for_status()) {
             Ok(resp) => match resp.text().await {
                 Ok(body) => {
                     if let Err(e) = std::fs::write(&cache_path, &body) {
@@ -414,6 +470,7 @@ async fn init_blocked_addresses(
         }
 
         access_control::spawn_address_list_updater(
+            client,
             url.clone(),
             refresh,
             cache_path,
@@ -529,12 +586,17 @@ mod tests {
     use axum_server::tls_rustls::RustlsConfig;
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
     use payjoin_test_utils::{http_agent, local_cert_key, wait_for_service_ready};
-    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::RootCertStore;
     use tempfile::tempdir;
 
     use super::*;
     use crate::metrics::{HTTP_REQUESTS_IN_FLIGHT, HTTP_REQUESTS_STARTED, HTTP_REQUESTS_TOTAL};
+
+    fn test_tls_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> RustlsConfig {
+        let key = PrivateKeyDer::try_from(key_der).expect("valid private key DER");
+        tls_server_config(vec![CertificateDer::from(cert_der)], key).expect("valid TLS config")
+    }
 
     fn test_config(storage_dir: &std::path::Path) -> Config {
         Config::new(
@@ -552,7 +614,7 @@ mod tests {
         let tempdir = tempdir().unwrap();
         let mut root_store = RootCertStore::empty();
         root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-        let tls_config = RustlsConfig::from_der(vec![cert_der], key_der).await.unwrap();
+        let tls_config = test_tls_config(cert_der, key_der);
 
         let (port, handle) =
             serve_manual_tls(test_config(tempdir.path()), Some(tls_config), root_store, None)
@@ -577,7 +639,7 @@ mod tests {
         let cert_der = cert.cert.der().to_vec();
         let key_der = cert.signing_key.serialize_der();
         let tls_config = match tls {
-            true => Some(RustlsConfig::from_der(vec![cert_der.clone()], key_der).await.unwrap()),
+            true => Some(test_tls_config(cert_der.clone(), key_der)),
             false => None,
         };
         let mut root_store = RootCertStore::empty();
@@ -717,7 +779,7 @@ mod tests {
         let tempdir = tempdir().unwrap();
         let mut config = test_config(tempdir.path());
         config.ohttp_relay.extra_allowed_purposes = extra_allowed_purposes;
-        let tls_config = RustlsConfig::from_der(vec![cert_der.clone()], key_der).await.unwrap();
+        let tls_config = test_tls_config(cert_der.clone(), key_der);
         let mut root_store = RootCertStore::empty();
         root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
         let (port, _handle) =

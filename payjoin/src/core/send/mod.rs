@@ -278,6 +278,27 @@ fn commits_to_all_inputs_and_outputs(sighash_type: PsbtSighashType) -> bool {
     matches!(sighash_type.taproot_hash_ty(), Ok(TapSighashType::Default | TapSighashType::All))
 }
 
+/// The absolute fee of a PSBT.
+///
+/// Spent values come from [`InternalInputPair::previous_txout`], the same
+/// source the weight and fee rate checks read, rather than from
+/// [`Psbt::fee`], which prefers the `witness_utxo` over the
+/// `non_witness_utxo`.
+///
+/// [`InternalInputPair::previous_txout`]: crate::psbt::InternalInputPair::previous_txout
+fn absolute_fee(psbt: &Psbt) -> InternalResult<Amount> {
+    let input_value = psbt.input_pairs().try_fold(Amount::ZERO, |acc, input_pair| {
+        let value = input_pair.previous_txout().map_err(InternalProposalError::PrevTxOut)?.value;
+        acc.checked_add(value).ok_or(InternalProposalError::FeeCalculationOverflow)
+    })?;
+    let output_value = psbt.unsigned_tx.output.iter().try_fold(Amount::ZERO, |acc, txout| {
+        acc.checked_add(txout.value).ok_or(InternalProposalError::FeeCalculationOverflow)
+    })?;
+    input_value
+        .checked_sub(output_value)
+        .ok_or(InternalProposalError::Psbt(bitcoin::psbt::Error::NegativeFee))
+}
+
 /// Whether `originals` appear among `proposed` in the same relative order.
 ///
 /// BIP 78 forbids the receiver from shuffling: its additional inputs "must be inserted at a
@@ -305,8 +326,8 @@ impl PsbtContext {
     }
 
     fn check_fees(&self, proposal: &Psbt, contributed_fee: Amount) -> InternalResult<()> {
-        let proposed_fee = proposal.fee().map_err(InternalProposalError::Psbt)?;
-        let original_fee = self.original_psbt.fee().map_err(InternalProposalError::Psbt)?;
+        let proposed_fee = absolute_fee(proposal)?;
+        let original_fee = absolute_fee(&self.original_psbt)?;
         ensure(original_fee <= proposed_fee, InternalProposalError::AbsoluteFeeDecreased)?;
         ensure(
             contributed_fee <= proposed_fee - original_fee,
@@ -1276,6 +1297,41 @@ mod test {
             .expect_err("Fee rate should not be computable from an overflowing fee");
         assert!(matches!(err, InternalProposalError::FeeCalculationOverflow));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_fees_are_computed_from_previous_txout() -> Result<(), BoxError> {
+        let mut ctx = create_psbt_context()?;
+        let original_fee = ctx.original_psbt.fee()?;
+        let original_weight = ctx.original_psbt.clone().extract_tx_unchecked_fee_rate().weight();
+        let original_fee_rate =
+            original_fee.div_by_weight_floor(original_weight).expect("fee rate is computable");
+        // Require a fee rate just above that of the Original PSBT.
+        ctx.min_fee_rate = FeeRate::from_sat_per_kwu(original_fee_rate.to_sat_per_kwu() + 1);
+
+        // Give the first input a `non_witness_utxo` that matches its
+        // outpoint, and a `witness_utxo` that claims a higher value. Read
+        // from the `non_witness_utxo`, the fee is that of the Original PSBT.
+        let mut proposal = ctx.original_psbt.clone();
+        let input = &mut proposal.inputs[0];
+        let mut witness_utxo = input.witness_utxo.clone().expect("input has a witness utxo");
+        let prev_tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![witness_utxo.clone()],
+        };
+        proposal.unsigned_tx.input[0].previous_output = OutPoint::new(prev_tx.compute_txid(), 0);
+        input.non_witness_utxo = Some(prev_tx);
+        witness_utxo.value += Amount::from_sat(100_000);
+        input.witness_utxo = Some(witness_utxo);
+
+        assert_eq!(absolute_fee(&proposal)?, original_fee);
+        assert!(matches!(
+            ctx.check_fees(&proposal, Amount::ZERO),
+            Err(InternalProposalError::FeeRateBelowMinimum)
+        ));
         Ok(())
     }
 

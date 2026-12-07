@@ -6,13 +6,14 @@
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
 //! a transient rejection so the next relay can be tried.
+use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PublishingPqKey,
-    Receiver, UncheckedOriginalPayload,
+    Receiver, ReceiverBuilder, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{FetchingPqKeys, PollingForProposal, Sender, WithReplyKey};
 use payjoin::OhttpResponse;
@@ -154,6 +155,35 @@ macro_rules! impl_relay_exchange {
             }
         }
     };
+}
+
+/// A receiver asking its directory whether it serves a post-quantum OHTTP
+/// configuration. Nothing is persisted: the builder comes back offering the
+/// post-quantum layer if it does, and unchanged if it doesn't.
+pub(crate) struct PqConfigQuery(pub(crate) ReceiverBuilder);
+
+impl RelayExchange for PqConfigQuery {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = ReceiverBuilder;
+    type Error = Infallible;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_pq_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, ReceiverBuilder, Infallible> {
+        match self.0.clone().process_pq_config_response(body, ctx) {
+            Ok(builder) => Processed::Done(builder),
+            Err(e) => Processed::Transient(self, e.to_string()),
+        }
+    }
 }
 
 impl_relay_exchange!(

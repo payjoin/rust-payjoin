@@ -19,7 +19,7 @@ use payjoin::send::v2::{
     PendingFallback as SenderPendingFallback, PollingForProposal, SendSession, Sender,
     SenderBuilder, SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
-use payjoin::{ImplementationError, PjParam, Uri};
+use payjoin::{ImplementationError, PjParam, Uri, Url};
 use tokio::sync::watch;
 
 use super::config::Config;
@@ -27,7 +27,7 @@ use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::v2::relay_exchange::RelayOutcome;
+use crate::app::v2::relay_exchange::{PqConfigQuery, RelayOutcome};
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
@@ -571,14 +571,10 @@ impl AppTrait for App {
     async fn receive_payjoin(&self, amount: Amount) -> Result<()> {
         let address = self.wallet().get_new_address()?;
         let persister = ReceiverPersister::new(self.db.clone())?;
-        let (directory, ohttp_keys) = loop {
+        let receiver_builder = loop {
             let directory = self.mailroom_manager.choose_directory()?;
-            match self
-                .mailroom_manager
-                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory)
-                .await
-            {
-                Ok(keys) => break (directory, keys.ohttp_keys),
+            match self.receiver_builder(&directory, &address).await {
+                Ok(builder) => break builder,
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
@@ -586,8 +582,7 @@ impl AppTrait for App {
                 }
             }
         };
-        let mut receiver_builder =
-            ReceiverBuilder::new(address, directory.as_str(), ohttp_keys)?.with_amount(amount);
+        let mut receiver_builder = receiver_builder.with_amount(amount);
         if let Some(max_fee_rate) = self.config.max_fee_rate {
             receiver_builder = receiver_builder.with_max_fee_rate(max_fee_rate);
         }
@@ -1037,6 +1032,32 @@ impl App {
                 Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
             }
             RelayOutcome::Failed(e) => Err(e.into()),
+        }
+    }
+
+    /// A receiver builder for `directory`, offering BIP 77's post-quantum
+    /// layer if the directory serves a post-quantum OHTTP configuration.
+    ///
+    /// Fails if the directory's key configuration list can't be read through
+    /// any relay. Making the session classic then would let a relay that
+    /// drops the request decide that it is.
+    async fn receiver_builder(
+        &self,
+        directory: &Url,
+        address: &Address,
+    ) -> Result<ReceiverBuilder> {
+        let ohttp_keys = self
+            .mailroom_manager
+            .unwrap_ohttp_keys_or_else_fetch_from_directory(directory)
+            .await?
+            .ohttp_keys;
+        let builder = ReceiverBuilder::new(address.clone(), directory.as_str(), ohttp_keys)?;
+        match self.mailroom_manager.post_via_relay(PqConfigQuery(builder), &()).await? {
+            RelayOutcome::Done(builder) => Ok(builder),
+            RelayOutcome::Transient(_) =>
+                Err(anyhow!("No relay returned a usable key configuration list")),
+            RelayOutcome::Expired => Err(anyhow!("Key configuration list request expired")),
+            RelayOutcome::Failed(never) => match never {},
         }
     }
 

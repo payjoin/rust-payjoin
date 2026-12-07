@@ -48,3 +48,5 @@
   `ReceiverBuilder::process_pq_config_response`. A sender fetches the
   directory's key configuration list for each session and ends the
   session if the configuration the receiver committed to is not on it.
+- Add `OhttpKeys::from_config_list`, which reads the
+  secp256k1 configuration from a directory's key configuration list.

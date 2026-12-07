@@ -789,14 +789,18 @@ impl ReceiverBuilder {
         let parsed_address = payjoin::bitcoin::Address::from_str(address.as_str())
             .map_err(BuildReceiverError::from)?
             .assume_checked();
-        Ok(Self(
-            payjoin::receive::v2::ReceiverBuilder::new(
-                parsed_address,
-                directory,
-                Arc::unwrap_or_clone(ohttp_keys).into(),
-            )
-            .map_err(BuildReceiverError::from)?,
-        ))
+        let ohttp_keys = Arc::unwrap_or_clone(ohttp_keys);
+        let pq_ohttp_keys = ohttp_keys.1.clone();
+        let builder = payjoin::receive::v2::ReceiverBuilder::new(
+            parsed_address,
+            directory,
+            ohttp_keys.into(),
+        )
+        .map_err(BuildReceiverError::from)?;
+        Ok(Self(match pq_ohttp_keys {
+            Some(pq_ohttp_keys) => builder.with_post_quantum(pq_ohttp_keys),
+            None => builder,
+        }))
     }
 
     pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {

@@ -347,6 +347,21 @@ impl OhttpKeys {
             .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
     }
 
+    /// Select the secp256k1 configuration from an RFC 9458 §3.2 key configuration list
+    /// (`application/ohttp-keys`), as a directory serves it for
+    /// `/.well-known/ohttp-gateway?config_list`.
+    ///
+    /// Returns `None` when the bytes are not such a list or the list has no secp256k1
+    /// configuration. A directory that predates the list serves its one bare configuration
+    /// there instead, which [`OhttpKeys::decode`] reads.
+    pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
+        config_list_entries(bytes)?
+            .into_iter()
+            // KEM ID 0x0016, DHKEM(secp256k1, HKDF-SHA256)
+            .filter(|config| config.get(1..3) == Some(&[0x00, 0x16][..]))
+            .find_map(|config| Self::decode(config).ok())
+    }
+
     /// Encode the OHTTP KeyConfig, decodable via [`OhttpKeys::decode`].
     pub fn encode(&self) -> Result<Vec<u8>, OhttpKeysError> {
         self.0.encode().map_err(|e| OhttpKeysError::Encode(Box::new(e)))

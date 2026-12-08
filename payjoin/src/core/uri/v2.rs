@@ -111,7 +111,6 @@ impl PjParam {
     }
 
     /// Offer the post-quantum layer, whose keys the receiver key is tweaked to commit to.
-    #[allow(dead_code)]
     pub(crate) fn with_pq(self) -> Self { Self { pq: Some(PQ_FLAG.to_owned()), ..self } }
 
     pub(super) fn parse(url: Url) -> Result<Self, PjParseError> {

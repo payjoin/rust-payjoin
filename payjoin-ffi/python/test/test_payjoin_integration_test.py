@@ -172,6 +172,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             ReceiverBuilder(address=address, directory=directory, ohttp_keys=ohttp_keys)
             .build()
             .save(recv_persister)
+            .inner
         )
         return receiver
 

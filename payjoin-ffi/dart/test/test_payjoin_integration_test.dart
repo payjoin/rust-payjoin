@@ -11,6 +11,11 @@ import "package:payjoin/test_utils.dart" as test_utils;
 
 import "utils.dart";
 
+extension on payjoin.InitialReceiver {
+  payjoin.Initialized get initialized =>
+      (this as payjoin.InitializedInitialReceiver).inner;
+}
+
 late test_utils.BitcoindEnv env;
 late test_utils.BitcoindInstance bitcoind;
 late test_utils.RpcClient receiver;
@@ -165,7 +170,7 @@ payjoin.Initialized create_receiver_context(
     address: address,
     directory: directory,
     ohttpKeys: ohttp_keys,
-  ).build().save(persister: persister);
+  ).build().save(persister: persister).initialized;
   return receiver;
 }
 
@@ -775,7 +780,7 @@ void main() {
         address: receiverAddress,
         directory: directory,
         ohttpKeys: ohttpKeys,
-      ).build().save(persister: recvPersister).pjUri();
+      ).build().save(persister: recvPersister).initialized.pjUri();
 
       final psbt = test_utils.originalPsbt();
       // Large enough to overflow fee * weight but still parsable as Dart int.

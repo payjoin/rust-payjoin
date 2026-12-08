@@ -205,13 +205,25 @@ pub enum SessionStatus {
 #[allow(clippy::large_enum_variant)]
 pub enum SessionEvent {
     Created(SessionContext),
-    RetrievedOriginalPayload { original: OriginalPayload, reply_key: Option<crate::HpkePublicKey> },
+    /// The session stored its post-quantum key message at the directory, so its Payjoin URI can
+    /// be shared.
+    PublishedPqKey(),
+    RetrievedOriginalPayload {
+        original: OriginalPayload,
+        reply_key: Option<crate::HpkePublicKey>,
+    },
     CheckedBroadcastSuitability(),
     CheckedInputsNotOwned(),
     CheckedNoInputsSeenBefore(),
     IdentifiedReceiverOutputs(Vec<usize>),
-    CommittedOutputs { outputs: Vec<bitcoin::TxOut>, change_vout: usize },
-    CommittedInputs { receiver_inputs: Vec<InputPair>, payjoin_psbt: bitcoin::Psbt },
+    CommittedOutputs {
+        outputs: Vec<bitcoin::TxOut>,
+        change_vout: usize,
+    },
+    CommittedInputs {
+        receiver_inputs: Vec<InputPair>,
+        payjoin_psbt: bitcoin::Psbt,
+    },
     AppliedFeeRange(PsbtContext),
     FinalizedProposal(bitcoin::Psbt),
     GotReplyableError(JsonReply),

@@ -412,9 +412,15 @@ class ReceiverProcessor {
         directory: string,
         ohttpKeys: ReturnType<PayjoinModule["OhttpKeys"]["decode"]>,
     ): PJ<"Initialized"> {
-        return new this.payjoin.ReceiverBuilder(address, directory, ohttpKeys)
+        const initial = new this.payjoin.ReceiverBuilder(
+            address,
+            directory,
+            ohttpKeys,
+        )
             .build()
-            .save(this.recvPersister) as PJ<"Initialized">;
+            .save(this.recvPersister);
+        assert.ok(initial instanceof this.payjoin.InitialReceiver.Initialized);
+        return initial.inner.inner as PJ<"Initialized">;
     }
 
     private async retrieveReceiverProposal(

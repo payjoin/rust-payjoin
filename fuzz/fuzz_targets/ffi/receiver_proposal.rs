@@ -1080,6 +1080,7 @@ macro_rules! replayed {
 
 fn session_name(session: &ReceiveSession) -> &'static str {
     match session {
+        ReceiveSession::PublishingPqKey { .. } => "PublishingPqKey",
         ReceiveSession::Initialized { .. } => "Initialized",
         ReceiveSession::UncheckedOriginalPayload { .. } => "UncheckedOriginalPayload",
         ReceiveSession::MaybeInputsOwned { .. } => "MaybeInputsOwned",

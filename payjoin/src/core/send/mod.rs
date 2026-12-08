@@ -278,6 +278,27 @@ fn commits_to_all_inputs_and_outputs(sighash_type: PsbtSighashType) -> bool {
     matches!(sighash_type.taproot_hash_ty(), Ok(TapSighashType::Default | TapSighashType::All))
 }
 
+/// The absolute fee of a PSBT.
+///
+/// Spent values come from [`InternalInputPair::previous_txout`], the same
+/// source the weight and fee rate checks read, rather than from
+/// [`Psbt::fee`], which prefers the `witness_utxo` over the
+/// `non_witness_utxo`.
+///
+/// [`InternalInputPair::previous_txout`]: crate::psbt::InternalInputPair::previous_txout
+fn absolute_fee(psbt: &Psbt) -> InternalResult<Amount> {
+    let input_value = psbt.input_pairs().try_fold(Amount::ZERO, |acc, input_pair| {
+        let value = input_pair.previous_txout().map_err(InternalProposalError::PrevTxOut)?.value;
+        acc.checked_add(value).ok_or(InternalProposalError::FeeCalculationOverflow)
+    })?;
+    let output_value = psbt.unsigned_tx.output.iter().try_fold(Amount::ZERO, |acc, txout| {
+        acc.checked_add(txout.value).ok_or(InternalProposalError::FeeCalculationOverflow)
+    })?;
+    input_value
+        .checked_sub(output_value)
+        .ok_or(InternalProposalError::Psbt(bitcoin::psbt::Error::NegativeFee))
+}
+
 /// Whether `originals` appear among `proposed` in the same relative order.
 ///
 /// BIP 78 forbids the receiver from shuffling: its additional inputs "must be inserted at a
@@ -305,8 +326,8 @@ impl PsbtContext {
     }
 
     fn check_fees(&self, proposal: &Psbt, contributed_fee: Amount) -> InternalResult<()> {
-        let proposed_fee = proposal.fee().map_err(InternalProposalError::Psbt)?;
-        let original_fee = self.original_psbt.fee().map_err(InternalProposalError::Psbt)?;
+        let proposed_fee = absolute_fee(proposal)?;
+        let original_fee = absolute_fee(&self.original_psbt)?;
         ensure(original_fee <= proposed_fee, InternalProposalError::AbsoluteFeeDecreased)?;
         ensure(
             contributed_fee <= proposed_fee - original_fee,
@@ -455,6 +476,12 @@ impl PsbtContext {
                             || proposed.psbtin.non_witness_utxo.is_some(),
                         InternalProposalError::ReceiverTxinMissingUtxoInfo,
                     )?;
+                    // Verify that the UTXO fields agree with the outpoint and
+                    // with each other, so that every later read of the spent
+                    // output sees the same value.
+                    proposed
+                        .validate_utxo()
+                        .map_err(InternalProposalError::ReceiverTxinInvalidUtxo)?;
                     ensure(
                         proposed.txin.sequence == original.txin.sequence,
                         InternalProposalError::MixedSequence,
@@ -757,7 +784,7 @@ mod test {
     use super::*;
     use crate::core::Url;
     use crate::output_substitution::OutputSubstitution;
-    use crate::psbt::PsbtExt;
+    use crate::psbt::{InternalPsbtInputError, PsbtExt};
     use crate::send::{AdditionalFeeContribution, InternalBuildSenderError, InternalProposalError};
 
     /// Creates a PSBT context from the original PSBT test vector from BIP-78
@@ -1270,6 +1297,143 @@ mod test {
             .expect_err("Fee rate should not be computable from an overflowing fee");
         assert!(matches!(err, InternalProposalError::FeeCalculationOverflow));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_fees_are_computed_from_previous_txout() -> Result<(), BoxError> {
+        let mut ctx = create_psbt_context()?;
+        let original_fee = ctx.original_psbt.fee()?;
+        let original_weight = ctx.original_psbt.clone().extract_tx_unchecked_fee_rate().weight();
+        let original_fee_rate =
+            original_fee.div_by_weight_floor(original_weight).expect("fee rate is computable");
+        // Require a fee rate just above that of the Original PSBT.
+        ctx.min_fee_rate = FeeRate::from_sat_per_kwu(original_fee_rate.to_sat_per_kwu() + 1);
+
+        // Give the first input a `non_witness_utxo` that matches its
+        // outpoint, and a `witness_utxo` that claims a higher value. Read
+        // from the `non_witness_utxo`, the fee is that of the Original PSBT.
+        let mut proposal = ctx.original_psbt.clone();
+        let input = &mut proposal.inputs[0];
+        let mut witness_utxo = input.witness_utxo.clone().expect("input has a witness utxo");
+        let prev_tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![witness_utxo.clone()],
+        };
+        proposal.unsigned_tx.input[0].previous_output = OutPoint::new(prev_tx.compute_txid(), 0);
+        input.non_witness_utxo = Some(prev_tx);
+        witness_utxo.value += Amount::from_sat(100_000);
+        input.witness_utxo = Some(witness_utxo);
+
+        assert_eq!(absolute_fee(&proposal)?, original_fee);
+        assert!(matches!(
+            ctx.check_fees(&proposal, Amount::ZERO),
+            Err(InternalProposalError::FeeRateBelowMinimum)
+        ));
+        Ok(())
+    }
+
+    /// Points the receiver input of the BIP 78 proposal vector at a previous
+    /// transaction the test controls, so its `non_witness_utxo` can match the
+    /// outpoint. Returns the index of the receiver input.
+    fn with_receiver_non_witness_utxo(proposal: &mut bitcoin::Psbt) -> usize {
+        let receiver_index = 1;
+        let input = &mut proposal.inputs[receiver_index];
+        let prev_txout = input.witness_utxo.clone().expect("receiver input has a witness utxo");
+        let prev_tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![prev_txout],
+        };
+        proposal.unsigned_tx.input[receiver_index].previous_output =
+            OutPoint::new(prev_tx.compute_txid(), 0);
+        input.non_witness_utxo = Some(prev_tx);
+        receiver_index
+    }
+
+    #[test]
+    fn test_receiver_input_with_only_witness_utxo_is_accepted() -> Result<(), BoxError> {
+        let ctx = create_psbt_context()?;
+        let proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let receiver_input = &proposal.inputs[1];
+        assert!(receiver_input.witness_utxo.is_some());
+        assert!(receiver_input.non_witness_utxo.is_none());
+        let result = ctx.process_proposal(proposal);
+        assert!(result.is_ok(), "Expected an Ok result got: {:#?}", result.err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_receiver_input_with_agreeing_utxo_fields_is_accepted() -> Result<(), BoxError> {
+        let ctx = create_psbt_context()?;
+        let mut proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let receiver_index = with_receiver_non_witness_utxo(&mut proposal);
+        assert!(proposal.inputs[receiver_index].witness_utxo.is_some());
+        let result = ctx.process_proposal(proposal);
+        assert!(result.is_ok(), "Expected an Ok result got: {:#?}", result.err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_receiver_input_with_only_matching_non_witness_utxo_is_accepted() -> Result<(), BoxError>
+    {
+        let ctx = create_psbt_context()?;
+        let mut proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let receiver_index = with_receiver_non_witness_utxo(&mut proposal);
+        proposal.inputs[receiver_index].witness_utxo = None;
+        let result = ctx.process_proposal(proposal);
+        assert!(result.is_ok(), "Expected an Ok result got: {:#?}", result.err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_receiver_input_non_witness_utxo_must_match_outpoint() -> Result<(), BoxError> {
+        let ctx = create_psbt_context()?;
+        let mut proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let receiver_index = with_receiver_non_witness_utxo(&mut proposal);
+        // Changing the previous transaction changes its txid, so it no longer
+        // matches the outpoint. The output absorbs the change so that the fee
+        // is unaffected.
+        let delta = Amount::from_sat(10_000);
+        let input = &mut proposal.inputs[receiver_index];
+        input.witness_utxo = None;
+        input.non_witness_utxo.as_mut().expect("non_witness_utxo was just set").output[0].value +=
+            delta;
+        proposal.unsigned_tx.output[1].value += delta;
+
+        assert!(matches!(
+            ctx.process_proposal(proposal),
+            Err(InternalProposalError::ReceiverTxinInvalidUtxo(
+                InternalPsbtInputError::UnequalTxid
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_receiver_input_witness_utxo_must_agree_with_non_witness_utxo() -> Result<(), BoxError> {
+        let ctx = create_psbt_context()?;
+        let mut proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let receiver_index = with_receiver_non_witness_utxo(&mut proposal);
+        // The output absorbs the change so that the fee read from the
+        // `witness_utxo` is unaffected.
+        let delta = Amount::from_sat(10_000);
+        proposal.inputs[receiver_index]
+            .witness_utxo
+            .as_mut()
+            .expect("receiver input has a witness utxo")
+            .value += delta;
+        proposal.unsigned_tx.output[1].value += delta;
+
+        assert!(matches!(
+            ctx.process_proposal(proposal),
+            Err(InternalProposalError::ReceiverTxinInvalidUtxo(
+                InternalPsbtInputError::SegWitTxOutMismatch
+            ))
+        ));
         Ok(())
     }
 

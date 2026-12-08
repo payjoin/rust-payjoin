@@ -24,11 +24,11 @@ fn parse_error_is_a_payjoin_type() {
 
 #[test]
 fn payjoin_param_error_is_recoverable_from_the_source_chain() {
-    // A well-formed BIP 21 URI with a bad `pjos` value fails in payjoin's own extras parser.
-    // Downstream recovers the concrete payjoin error by downcasting the source, without
-    // naming or matching on any foreign type.
+    // A well-formed BIP 21 URI that requires payjoin with a bad `pjos` value fails in payjoin's
+    // own extras parser. Downstream recovers the concrete payjoin error by downcasting the
+    // source, without naming or matching on any foreign type.
     let err: UriParseError =
-        Uri::try_from("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pjos=2").unwrap_err();
+        Uri::try_from("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?req-pjos=2").unwrap_err();
     let source = err.source().expect("payjoin parameter errors have a source");
     assert!(
         source.downcast_ref::<PjParseError>().is_some(),

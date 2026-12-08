@@ -246,11 +246,11 @@ impl<D: Db> Service<D> {
         // Encapsulate OHTTP response. A response too large to encode is
         // replaced by the error, which always fits.
         let status = response.status();
-        let (status, bhttp_bytes) = match encode_bhttp_response(response).await {
+        let (status, bhttp_bytes) = match encode_bhttp_response(response, BHTTP_REQ_BYTES).await {
             Ok(bytes) => (status, bytes),
             Err(e) => {
                 let response = e.to_response();
-                (response.status(), encode_bhttp_response(response).await?)
+                (response.status(), encode_bhttp_response(response, BHTTP_REQ_BYTES).await?)
             }
         };
         let ohttp_res = res_ctx
@@ -267,21 +267,7 @@ impl<D: Db> Service<D> {
         &self,
         bhttp_req: Vec<u8>,
     ) -> Result<Response<Body>, HandlerError> {
-        let mut cursor = std::io::Cursor::new(bhttp_req);
-        let req = bhttp::Message::read_bhttp(&mut cursor)
-            .map_err(|e| HandlerError::BadRequest(e.into()))?;
-        let uri = Uri::builder()
-            .scheme(req.control().scheme().unwrap_or_default())
-            .authority(req.control().authority().unwrap_or_default())
-            .path_and_query(req.control().path().unwrap_or_default())
-            .build()?;
-        let body = req.content().to_vec();
-        let mut http_req =
-            Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
-        for header in req.header().fields() {
-            http_req = http_req.header(header.name(), header.value())
-        }
-        let request = http_req.body(full(body))?;
+        let request = decode_bhttp_request(bhttp_req)?;
         self.handle_decapsulated_request(request).await
     }
 
@@ -483,7 +469,10 @@ fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
 ///
 /// A response that does not fit is an error rather than being cut off:
 /// truncated bhttp decrypts fine but cannot be parsed by the client.
-async fn encode_bhttp_response(response: Response<Body>) -> Result<Vec<u8>, HandlerError> {
+async fn encode_bhttp_response(
+    response: Response<Body>,
+    padded_len: usize,
+) -> Result<Vec<u8>, HandlerError> {
     let (parts, body) = response.into_parts();
     let mut bhttp_res = bhttp::Message::response(
         bhttp::StatusCode::try_from(parts.status.as_u16())
@@ -499,14 +488,32 @@ async fn encode_bhttp_response(response: Response<Body>) -> Result<Vec<u8>, Hand
     bhttp_res
         .write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_bytes)
         .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-    if bhttp_bytes.len() > BHTTP_REQ_BYTES {
+    if bhttp_bytes.len() > padded_len {
         return Err(HandlerError::InternalServerError(anyhow::anyhow!(
-            "bhttp response of {} bytes does not fit in {BHTTP_REQ_BYTES}",
+            "bhttp response of {} bytes does not fit in {padded_len}",
             bhttp_bytes.len()
         )));
     }
-    bhttp_bytes.resize(BHTTP_REQ_BYTES, 0);
+    bhttp_bytes.resize(padded_len, 0);
     Ok(bhttp_bytes)
+}
+
+fn decode_bhttp_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerError> {
+    let mut cursor = std::io::Cursor::new(bhttp_req);
+    let req =
+        bhttp::Message::read_bhttp(&mut cursor).map_err(|e| HandlerError::BadRequest(e.into()))?;
+    let uri = Uri::builder()
+        .scheme(req.control().scheme().unwrap_or_default())
+        .authority(req.control().authority().unwrap_or_default())
+        .path_and_query(req.control().path().unwrap_or_default())
+        .build()?;
+    let body = req.content().to_vec();
+    let mut http_req =
+        Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
+    for header in req.header().fields() {
+        http_req = http_req.header(header.name(), header.value())
+    }
+    Ok(http_req.body(full(body))?)
 }
 
 fn landing_page_html() -> String {
@@ -886,12 +893,13 @@ mod tests {
     #[tokio::test]
     async fn oversized_bhttp_response_is_an_error() {
         let fits = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES]));
-        let encoded = encode_bhttp_response(fits).await.expect("largest payload fits");
+        let encoded =
+            encode_bhttp_response(fits, BHTTP_REQ_BYTES).await.expect("largest payload fits");
         assert_eq!(encoded.len(), BHTTP_REQ_BYTES);
 
         let too_large = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES + 1]));
         assert!(matches!(
-            encode_bhttp_response(too_large).await,
+            encode_bhttp_response(too_large, BHTTP_REQ_BYTES).await,
             Err(HandlerError::InternalServerError(_))
         ));
     }

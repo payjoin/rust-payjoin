@@ -24,7 +24,6 @@
 use bitcoin::Address;
 pub use error::{CreateRequestError, DecapsulationError};
 use error::{InternalCreateRequestError, InternalDecapsulationError};
-use ohttp::ClientResponse;
 use serde::{Deserialize, Serialize};
 pub use session::{
     replay_event_log, replay_event_log_async, SessionEvent, SessionHistory, SessionOutcome,
@@ -36,7 +35,9 @@ use super::*;
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
-use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse};
+use crate::ohttp::{
+    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpResponse,
+};
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
@@ -419,7 +420,7 @@ impl Sender<WithReplyKey> {
             self.session_context.psbt_ctx.min_fee_rate,
         )?;
         let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
-        Ok((request, OhttpResponse::new(ohttp_ctx)))
+        Ok((request, ohttp_ctx))
     }
 
     /// Process the Payjoin directory response to the posted Original PSBT.
@@ -436,7 +437,7 @@ impl Sender<WithReplyKey> {
         post_ctx: OhttpResponse,
     ) -> MaybeFatalTransition<SessionEvent, Sender<PollingForProposal>, DecapsulationError, (), Self>
     {
-        match process_post_res(response, post_ctx.into_inner()) {
+        match process_post_res(response, post_ctx) {
             Ok(()) => {}
             Err(e) =>
                 if e.is_fatal() {
@@ -468,7 +469,7 @@ pub(crate) fn extract_request(
     session_context: &SessionContext,
     ohttp_relay: impl IntoUrl,
     body: Vec<u8>,
-) -> Result<(Request, ClientResponse), CreateRequestError> {
+) -> Result<(Request, OhttpResponse), CreateRequestError> {
     let body = encrypt_message_a(
         body,
         HpkeKeyPair::from_secret_key(&session_context.reply_key).public_key(),
@@ -477,7 +478,7 @@ pub(crate) fn extract_request(
     .map_err(InternalCreateRequestError::Hpke)?;
 
     let (body, ohttp_ctx) = ohttp_encapsulate(
-        session_context.pj_param.ohttp_keys(),
+        Encapsulation::Classic(session_context.pj_param.ohttp_keys()),
         "POST",
         session_context.pj_param.endpoint().as_str(),
         Some(&body),
@@ -554,13 +555,11 @@ impl Sender<PollingForProposal> {
         )
         .map_err(InternalCreateRequestError::Hpke)?;
         let ohttp_keys = self.session_context.pj_param.ohttp_keys();
-        let (body, ohttp_ctx) = ohttp_encapsulate(ohttp_keys, "GET", url.as_str(), Some(&body))
-            .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        let (body, ohttp_ctx) =
+            ohttp_encapsulate(Encapsulation::Classic(ohttp_keys), "GET", url.as_str(), Some(&body))
+                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
-        Ok((
-            Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body),
-            OhttpResponse::new(ohttp_ctx),
-        ))
+        Ok((Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body), ohttp_ctx))
     }
 
     /// Process the Payjoin directory polling response.
@@ -587,7 +586,7 @@ impl Sender<PollingForProposal> {
         Sender<PollingForProposal>,
         ResponseError,
     > {
-        let body = match process_get_res(response, ohttp_ctx.into_inner()) {
+        let body = match process_get_res(response, ohttp_ctx) {
             Ok(Some(body)) => body,
             Ok(None) => return MaybeSuccessTransitionWithNoResults::no_results(self),
             Err(e) =>

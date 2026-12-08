@@ -51,8 +51,8 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpEncapsulationError,
-    OhttpKeys, OhttpResponse, PqOhttpKeys,
+    ohttp_encapsulate, process_config_list_res, process_get_res, process_post_res, Encapsulation,
+    OhttpEncapsulationError, OhttpKeys, OhttpResponse, PqOhttpKeys,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -898,11 +898,169 @@ impl ReceiverBuilder {
         Self(SessionContext { max_fee_rate, ..self.0 })
     }
 
+    /// Construct an OHTTP encapsulated request for the directory's key configuration list, to
+    /// learn whether it offers post-quantum OHTTP.
+    ///
+    /// The request goes over classic OHTTP to the keys this builder was given and names nothing
+    /// specific to the session. Pass the response to
+    /// [`ReceiverBuilder::process_pq_config_response`].
+    ///
+    /// Fails if the builder's expiration has passed.
+    pub fn create_pq_config_request(
+        &self,
+        ohttp_relay: impl IntoUrl,
+    ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        if self.0.expiration.elapsed() {
+            return Err(InternalCreateRequestError::Expired(self.0.expiration).into());
+        }
+        let target = self
+            .0
+            .directory
+            .join("/.well-known/ohttp-gateway?config_list")
+            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+        let (body, ctx) = ohttp_encapsulate(
+            Encapsulation::Classic(&self.0.ohttp_keys),
+            "GET",
+            target.as_str(),
+            None,
+        )?;
+        let req = Request::new_v2(&self.0.full_relay_url(ohttp_relay)?, &body);
+        Ok((req, ctx))
+    }
+
+    /// Process the directory's key configuration list.
+    ///
+    /// Returns the keys to pass to [`ReceiverBuilder::with_post_quantum`], or `None` if the
+    /// directory offers no post-quantum configuration, in which case the session can only be
+    /// classic.
+    pub fn process_pq_config_response(
+        &self,
+        res: &[u8],
+        ohttp_context: OhttpResponse,
+    ) -> Result<Option<PqOhttpKeys>, ProtocolError> {
+        let configs = process_config_list_res(res, ohttp_context)
+            .map_err(|e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into()))?;
+        Ok(configs.into_iter().next())
+    }
+
+    /// Offer BIP 77's post-quantum layer in this session, tweaking the receiver key in the
+    /// Payjoin URI to commit to a fresh ML-KEM-768 key and to the directory's post-quantum OHTTP
+    /// key configuration.
+    ///
+    /// A sender that finds no key message at the directory can't complete a post-quantum session,
+    /// so the returned [`PqReceiverBuilder`] stores it there before it gives back a
+    /// [`ReceiverBuilder`] whose session, and so whose Payjoin URI, can be built.
+    ///
+    /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
+    /// A key configuration list obtained another way can be read with
+    /// [`PqOhttpKeys::from_config_list`]. A session built without this call is classic.
+    pub fn with_post_quantum(self, pq_ohttp_keys: PqOhttpKeys) -> PqReceiverBuilder {
+        let internal_key = self.0.receiver_key.clone();
+        let config = pq_ohttp_keys.encode();
+        // `PqOhttpKeys` is built only by `PqOhttpKeys::decode`, which accepts only what
+        // `validate_pq_config` accepts, so the configuration check in `tweak_receiver_key` passes.
+        // What is left is a tweak that reaches the curve order or cancels the internal key, which
+        // for a fresh ML-KEM key has a probability of about 2^-128, small enough to accept a panic.
+        let mlkem_key = MlKemSecretKey::generate();
+        let receiver_key =
+            crate::pq::tweak_receiver_key(&internal_key, &mlkem_key.encapsulation_key(), &config)
+                .expect("a tweak that reaches the curve order or cancels the key is negligible");
+        let (_, key_message) = crate::pq::seal_key_message(
+            internal_key.public_key(),
+            &mlkem_key.encapsulation_key(),
+            &config,
+        )
+        .expect("keys that tweaked the receiver key seal its key message");
+        let pq = ReceiverPq { mlkem_key, ohttp_keys: pq_ohttp_keys };
+        PqReceiverBuilder {
+            session_context: SessionContext { pq: Some(pq), receiver_key, ..self.0 },
+            key_message,
+        }
+    }
+
     pub fn build(self) -> NextStateTransition<SessionEvent, Receiver<Initialized>> {
         NextStateTransition::success(
             SessionEvent::Created(self.0.clone()),
             Receiver { state: Initialized {}, session_context: self.0 },
         )
+    }
+}
+
+/// A receiver session that offers BIP 77's post-quantum layer, before its key message is stored
+/// at the directory.
+///
+/// Returned by [`ReceiverBuilder::with_post_quantum`]. Build the request with
+/// [`PqReceiverBuilder::create_key_request`] and pass the response to
+/// [`PqReceiverBuilder::process_key_response`], which gives back the [`ReceiverBuilder`]. Nothing
+/// is persisted until that builds a session, so an interrupted exchange starts over with a new
+/// [`ReceiverBuilder`].
+#[derive(Debug, Clone)]
+pub struct PqReceiverBuilder {
+    session_context: SessionContext,
+    key_message: Vec<u8>,
+}
+
+/// The outcome of [`PqReceiverBuilder::process_key_response`].
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum PqKeyPostStep {
+    /// The directory stored the key message. Sessions this builder builds offer the post-quantum
+    /// layer.
+    Stored(ReceiverBuilder),
+    /// The exchange failed in a way another request may cure, such as a server error status or a
+    /// response that failed OHTTP decapsulation, which the relay may have caused.
+    Retry(PqReceiverBuilder, ProtocolError),
+}
+
+impl PqReceiverBuilder {
+    /// Construct an OHTTP encapsulated POST request that stores the key message at the directory.
+    ///
+    /// The key message is the same every time, so posting it again is harmless.
+    pub fn create_key_request(
+        &self,
+        ohttp_relay: impl IntoUrl,
+    ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        let session_context = &self.session_context;
+        if session_context.expiration.elapsed() {
+            return Err(InternalCreateRequestError::Expired(session_context.expiration).into());
+        }
+        let target = mailbox_endpoint(
+            &session_context.directory,
+            &crate::pq::key_mailbox_id(session_context.receiver_key.public_key()),
+        );
+        let (body, ctx) = ohttp_encapsulate(
+            session_context.encapsulation(),
+            "POST",
+            target.as_str(),
+            Some(&self.key_message),
+        )?;
+        let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
+        Ok((req, ctx))
+    }
+
+    /// Process the directory's response to the key message request.
+    ///
+    /// An `Err` is fatal: the directory refused the request with a client error status or
+    /// answered with a malformed response, including an inner response that fails OHTTP
+    /// decapsulation inside an outer response that passed it, so asking again would get the same
+    /// answer. An error that another request may cure is returned in [`PqKeyPostStep::Retry`].
+    pub fn process_key_response(
+        self,
+        res: &[u8],
+        ohttp_context: OhttpResponse,
+    ) -> Result<PqKeyPostStep, ProtocolError> {
+        match process_post_res(res, ohttp_context) {
+            Ok(()) => Ok(PqKeyPostStep::Stored(ReceiverBuilder(self.session_context))),
+            Err(e) => {
+                let is_fatal = e.is_fatal();
+                let e = ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
+                if is_fatal {
+                    Err(e)
+                } else {
+                    Ok(PqKeyPostStep::Retry(self, e))
+                }
+            }
+        }
     }
 }
 
@@ -2289,13 +2447,17 @@ pub(crate) fn pj_uri(
     output_substitution: OutputSubstitution,
 ) -> crate::PjUri {
     use crate::uri::PayjoinExtras;
-    let pj_param = crate::uri::PjParam::V2(crate::uri::v2::PjParam::new(
+    let mut pj_param = crate::uri::v2::PjParam::new(
         session_context.directory.clone(),
         session_context.proposal_mailbox_id(),
         session_context.expiration,
         session_context.ohttp_keys.clone(),
         session_context.receiver_key.public_key().clone(),
-    ));
+    );
+    if session_context.pq.is_some() {
+        pj_param = pj_param.with_pq();
+    }
+    let pj_param = crate::uri::PjParam::V2(pj_param);
     let extras = PayjoinExtras { pj_param, output_substitution };
     let mut uri = crate::uri::PjUri::from_extras(session_context.address.clone(), extras);
     if let Some(amount) = session_context.amount {
@@ -3736,6 +3898,253 @@ pub mod test {
         .expect("Persister shouldn't fail");
 
         assert_eq!(receiver.session_context.amount, None);
+    }
+
+    /// A builder offering the post-quantum layer at the directory of
+    /// [`crate::ohttp::test::nested_gateway`], and that directory's gateway.
+    fn pq_builder() -> (ohttp::Server, PqOhttpKeys, PqReceiverBuilder) {
+        let (gateway, ohttp_keys, pq_ohttp_keys) = crate::ohttp::test::nested_gateway();
+        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() })
+            .with_post_quantum(pq_ohttp_keys.clone());
+        (gateway, pq_ohttp_keys, builder)
+    }
+
+    /// A session offering the post-quantum layer, and its directory's gateway.
+    pub(crate) fn pq_session() -> (ohttp::Server, PqOhttpKeys, SessionContext) {
+        let (gateway, pq_ohttp_keys, builder) = pq_builder();
+        (gateway, pq_ohttp_keys, builder.session_context)
+    }
+
+    /// A directory that refuses the key message with a client error status will refuse it again,
+    /// so the error is fatal.
+    #[test]
+    fn process_key_response_refused_is_fatal() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+        use crate::ohttp::DirectoryResponseError;
+
+        let (gateway, _, builder) = pq_builder();
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_nested(&gateway, &request.body, NestedAnswer::Refused(400));
+        let err = builder
+            .process_key_response(&response, ohttp_ctx)
+            .expect_err("a refused key message is a fatal error");
+        assert!(!err.is_ohttp_decapsulation_failure());
+        assert!(matches!(
+            err,
+            ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
+                DirectoryResponseError::NestedRequestRefused(http::StatusCode::BAD_REQUEST)
+            )))
+        ));
+        Ok(())
+    }
+
+    /// A response the relay corrupted says nothing about the key message, so the same one can be
+    /// posted again through another relay.
+    #[test]
+    fn process_key_response_retries_relay_corruption() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, relay_corruptions, NestedAnswer};
+
+        let (gateway, _, mut builder) = pq_builder();
+        let key_message = builder.key_message.clone();
+        for corrupt in relay_corruptions() {
+            let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+            let (_, response) =
+                answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
+            builder = match builder.process_key_response(&corrupt(response), ohttp_ctx)? {
+                PqKeyPostStep::Retry(builder, error) => {
+                    assert!(error.is_ohttp_decapsulation_failure(), "{error}");
+                    builder
+                }
+                PqKeyPostStep::Stored(_) => panic!("the response can't be read"),
+            };
+            assert_eq!(builder.key_message, key_message);
+        }
+        Ok(())
+    }
+
+    /// After a server error the same key message can be posted again, and once it is stored the
+    /// session starts and replays as `Initialized` with a URI that offers the post-quantum layer.
+    #[test]
+    fn process_key_response_retries_server_error() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+        use crate::ohttp::DirectoryResponseError;
+
+        let (gateway, _, builder) = pq_builder();
+        let key_message = builder.key_message.clone();
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_nested(&gateway, &request.body, NestedAnswer::Inner(503, &[]));
+        let builder = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Retry(builder, error) => {
+                assert!(!error.is_ohttp_decapsulation_failure());
+                assert!(matches!(
+                    error,
+                    ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
+                        DirectoryResponseError::UnexpectedStatusCode(
+                            http::StatusCode::SERVICE_UNAVAILABLE
+                        )
+                    )))
+                ));
+                builder
+            }
+            PqKeyPostStep::Stored(_) => panic!("a server error did not store the key message"),
+        };
+        assert_eq!(builder.key_message, key_message);
+
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (inner, response) =
+            answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
+        let builder = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Stored(builder) => builder,
+            PqKeyPostStep::Retry(_, e) => panic!("the key message was stored: {e}"),
+        };
+        assert_eq!(inner.control().method(), Some(&b"POST"[..]));
+        let key_mailbox =
+            crate::pq::key_mailbox_id(builder.0.receiver_key.public_key()).to_string();
+        let path = inner.control().path().expect("a request has a path");
+        assert!(path.ends_with(key_mailbox.as_bytes()));
+        assert_eq!(inner.content(), key_message);
+
+        let persister = InMemoryPersister::default();
+        let receiver = builder.build().save(&persister)?;
+        assert!(receiver.pj_uri().to_string().contains("-PQ1"));
+        assert_eq!(replay_event_log(&persister)?.0, ReceiveSession::Initialized(receiver));
+        Ok(())
+    }
+
+    /// An expired session has no use for its directory's configurations.
+    #[test]
+    fn create_pq_config_request_expired() {
+        let builder = ReceiverBuilder(SHARED_CONTEXT.clone()).with_expiration(Duration::ZERO);
+        let err =
+            builder.create_pq_config_request(EXAMPLE_URL).err().expect("the session has expired");
+        assert!(err.is_expired());
+    }
+
+    /// An expired session has no use for its key message.
+    #[test]
+    fn create_key_request_expired() {
+        let (_, _, mut builder) = pq_builder();
+        builder.session_context.expiration =
+            Time::from_now(Duration::ZERO).expect("now is a valid time");
+        let err = builder.create_key_request(EXAMPLE_URL).err().expect("the session has expired");
+        assert_eq!(err.to_string(), "session expired");
+    }
+
+    /// The directory's first post-quantum configuration is offered, a list without one or a
+    /// directory without the list reads as none, and a server error or a response the relay
+    /// corrupted is an error.
+    #[test]
+    fn process_pq_config_response() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_classic, config_list, nested_gateway, relay_corruptions};
+        use crate::ohttp::DirectoryResponseError;
+
+        let (gateway, ohttp_keys, pq_ohttp_keys) = nested_gateway();
+        let listed = config_list(&[&ohttp_keys.encode()?, &pq_ohttp_keys.encode()]);
+        let classic_only = config_list(&[&ohttp_keys.encode()?]);
+        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() });
+        let process = |status, body: &[u8]| {
+            let (request, ohttp_ctx) =
+                builder.create_pq_config_request(EXAMPLE_URL).expect("the request is valid");
+            let (inner, response) = answer_classic(&gateway, &request.body, status, body);
+            assert_eq!(inner.control().method(), Some(&b"GET"[..]));
+            assert_eq!(
+                inner.control().path(),
+                Some(&b"/.well-known/ohttp-gateway?config_list"[..])
+            );
+            builder.process_pq_config_response(&response, ohttp_ctx)
+        };
+        assert_eq!(process(200, &listed)?, Some(pq_ohttp_keys));
+        assert_eq!(process(200, &classic_only)?, None);
+        assert_eq!(process(404, &[])?, None);
+        let error = process(500, &[]).expect_err("a server error is an error");
+        assert!(!error.is_ohttp_decapsulation_failure());
+        assert!(matches!(
+            error,
+            ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
+                DirectoryResponseError::UnexpectedStatusCode(
+                    http::StatusCode::INTERNAL_SERVER_ERROR
+                )
+            )))
+        ));
+        for corrupt in relay_corruptions() {
+            let (request, ohttp_ctx) = builder.create_pq_config_request(EXAMPLE_URL)?;
+            let (_, response) = answer_classic(&gateway, &request.body, 200, &listed);
+            let error = builder
+                .process_pq_config_response(&corrupt(response), ohttp_ctx)
+                .expect_err("the response can't be read");
+            assert!(error.is_ohttp_decapsulation_failure(), "{error}");
+        }
+        Ok(())
+    }
+
+    /// The session's receiver key is the internal key tweaked to commit to the ML-KEM key and the
+    /// directory's configuration, so a sender holding only it can open the key message.
+    #[test]
+    fn with_post_quantum_tweaks_receiver_key() -> Result<(), BoxError> {
+        let (_, pq_ohttp_keys, builder) = pq_builder();
+        let session_context = &builder.session_context;
+        let pq = session_context.pq.as_ref().expect("the session offers the post-quantum layer");
+        let receiver_key = session_context.receiver_key.public_key();
+
+        let opened = crate::pq::open_key_message(
+            &builder.key_message,
+            receiver_key,
+            std::slice::from_ref(&pq_ohttp_keys),
+        )?
+        .expect("the key message holds ML-KEM-768 keys");
+        assert_eq!(opened.ek, pq.mlkem_key.encapsulation_key());
+        assert_eq!(opened.config, pq_ohttp_keys);
+        Ok(())
+    }
+
+    /// A post-quantum Message A, fetched through the nested OHTTP layer, makes every reply of the
+    /// session post-quantum, live and when the session is replayed from its event log.
+    #[test]
+    fn process_pq_message_a() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+
+        let (gateway, _, session_context) = pq_session();
+        let persister = InMemoryPersister::default();
+        persister.save_event(SessionEvent::Created(session_context.clone()))?;
+        let receiver = Receiver { state: Initialized {}, session_context: session_context.clone() };
+        let (request, ohttp_ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+
+        let receiver_key = session_context.receiver_key.public_key();
+        let ek = session_context.pq.as_ref().expect("post-quantum").mlkem_key.encapsulation_key();
+        let reply = HpkeKeyPair::gen_keypair();
+        let body = crate::pq::message_a_body(&PARSED_ORIGINAL_PSBT.serialize(), QUERY_PARAMS)?;
+        let (message_a, reply_secret) = crate::pq::encrypt_message_a(
+            body,
+            reply.public_key(),
+            receiver_key,
+            &ek,
+            &mut hpke::rand_core::OsRng,
+            &mut hpke::rand_core::OsRng,
+        )?;
+        let (_, response) =
+            answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &message_a));
+
+        let unchecked = match receiver.process_response(&response, ohttp_ctx).save(&persister)? {
+            OptionalTransitionOutcome::Progress(unchecked) => unchecked,
+            OptionalTransitionOutcome::Stasis(_) => panic!("the mailbox holds a Message A"),
+        };
+        assert_eq!(unchecked.state.original.psbt, PARSED_ORIGINAL_PSBT.clone());
+        assert_eq!(unchecked.session_context.reply_key.as_ref(), Some(reply.public_key()));
+        let message_b = unchecked
+            .session_context
+            .encrypt_reply(b"reply".to_vec())?
+            .expect("the sender gave a reply key");
+        let opened = crate::pq::decrypt_message_b(
+            &message_b,
+            &reply_secret,
+            receiver_key,
+            reply.secret_key(),
+        )?;
+        assert_eq!(&opened[..5], b"reply");
+
+        let (replayed, _) = replay_event_log(&persister)?;
+        assert_eq!(replayed, ReceiveSession::UncheckedOriginalPayload(unchecked));
+        Ok(())
     }
 
     #[test]

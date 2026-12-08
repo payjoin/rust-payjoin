@@ -44,7 +44,8 @@ use payjoin::receive::v2::{
     Receiver, ReceiverBuilder, SessionEvent as ReceiverEvent, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
-    replay_event_log as replay_sender_log, SendSession, SenderBuilder, SessionEvent as SenderEvent,
+    replay_event_log as replay_sender_log, InitialSender, SendSession, SenderBuilder,
+    SessionEvent as SenderEvent,
 };
 use payjoin::OhttpKeys;
 
@@ -502,7 +503,9 @@ fn run_session(
         }
     };
     let Ok(built) = built else { return Stage::Rejected };
-    let sender = built.save(send_persister).expect(INFALLIBLE);
+    let InitialSender::WithReplyKey(sender) = built.save(send_persister).expect(INFALLIBLE) else {
+        panic!("a sender for a classic URI starts ready to post its original")
+    };
     let mut stage = Stage::SenderCreated;
 
     // Sender posts the original PSBT (message A) to the receiver's mailbox.

@@ -16,9 +16,9 @@ use payjoin::receive::v2::{
     WantsOutputs,
 };
 use payjoin::send::v2::{
-    replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
-    PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
-    WithReplyKey,
+    replay_event_log as replay_sender_event_log, FetchingPqKeys,
+    PendingFallback as SenderPendingFallback, PollingForProposal, SendSession, Sender,
+    SenderBuilder, SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
 use payjoin::{ImplementationError, PjParam, Uri};
 use tokio::sync::watch;
@@ -79,6 +79,7 @@ trait StatusText {
 impl StatusText for SendSession {
     fn status_text(&self) -> &'static str {
         match self {
+            SendSession::FetchingPqKeys(_) => "Fetching the receiver's post-quantum keys",
             SendSession::WithReplyKey(_) | SendSession::PollingForProposal(_) =>
                 "Waiting for proposal",
             SendSession::Closed(session_outcome) => match session_outcome {
@@ -536,7 +537,7 @@ impl AppTrait for App {
                                 .build_recommended(fee_rate)?
                                 .save(&persister)?;
 
-                        (SendSession::WithReplyKey(sender), persister)
+                        (sender.into(), persister)
                     }
                 };
                 let mut interrupt = self.interrupt.clone();
@@ -785,6 +786,7 @@ impl App {
         };
 
         let pending: Sender<SenderPendingFallback> = match session {
+            SendSession::FetchingPqKeys(sender) => sender.cancel().save(&persister)?,
             SendSession::WithReplyKey(sender) => sender.cancel().save(&persister)?,
             SendSession::PollingForProposal(sender) => sender.cancel().save(&persister)?,
             SendSession::PendingFallback(sender) => sender,
@@ -987,6 +989,11 @@ impl App {
     ) -> Result<bool> {
         loop {
             session = match session {
+                SendSession::FetchingPqKeys(context) =>
+                    match self.fetch_pq_keys(context, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 SendSession::WithReplyKey(context) =>
                     match self.post_original_proposal(context, persister).await? {
                         ControlFlow::Continue(session) => session,
@@ -1036,6 +1043,34 @@ impl App {
                 persister.print("Posted Original PSBT...");
                 Ok(ControlFlow::Continue(SendSession::PollingForProposal(sender)))
             }
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
+            }
+            RelayOutcome::Expired => {
+                self.cancel_sender_session(persister.session_id(), true)?;
+                Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
+            }
+            RelayOutcome::Failed(e) => Err(e.into()),
+        }
+    }
+
+    /// Take one step of fetching the receiver's post-quantum keys from the
+    /// directory.
+    async fn fetch_pq_keys(
+        &self,
+        sender: Sender<FetchingPqKeys>,
+        persister: &SenderPersister,
+    ) -> Result<ControlFlow<(), SendSession>> {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
+            RelayOutcome::Done(OptionalTransitionOutcome::Progress(sender)) => {
+                persister.print("Fetched the receiver's post-quantum keys.");
+                Ok(ControlFlow::Continue(SendSession::WithReplyKey(sender)))
+            }
+            // No delay: a GET of an empty key mailbox waits at the directory
+            // like a proposal poll.
+            RelayOutcome::Done(OptionalTransitionOutcome::Stasis(sender)) =>
+                Ok(ControlFlow::Continue(SendSession::FetchingPqKeys(sender))),
             RelayOutcome::Transient(_, reason) => {
                 persister.print_paused(reason);
                 Ok(ControlFlow::Break(()))

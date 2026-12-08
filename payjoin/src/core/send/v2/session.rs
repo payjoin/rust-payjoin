@@ -1,6 +1,6 @@
 use crate::error::{InternalReplayError, ReplayError};
 use crate::persist::{AsyncSessionPersister, SessionPersister};
-use crate::send::v2::{SendSession, SessionContext};
+use crate::send::v2::{PqKeys, SendSession, SessionContext};
 use crate::uri::v2::PjParam;
 use crate::ImplementationError;
 
@@ -159,6 +159,9 @@ pub enum SessionStatus {
 pub enum SessionEvent {
     /// Sender was created with session data
     Created(Box<SessionContext>),
+    /// Sender fetched the receiver's post-quantum keys and checked them against the URI. `None`
+    /// when they name a suite this crate doesn't implement, so the session continues classic.
+    FetchedPqKeys(Option<PqKeys>),
     /// Sender POSTed the Original PSBT and is waiting to receive a Proposal PSBT
     PostedOriginalPsbt(),
     /// User initiated cancellation of the session
@@ -331,7 +334,8 @@ mod tests {
             .build_recommended(FeeRate::BROADCAST_MIN)
             .unwrap()
             .save(&InMemoryPersister::default())
-            .unwrap();
+            .unwrap()
+            .expect_with_reply_key();
         let test = SessionHistoryTest {
             events: vec![SessionEvent::Created(Box::new(sender.session_context.clone()))],
             expected_session_history: SessionHistoryExpectedOutcome {
@@ -358,7 +362,8 @@ mod tests {
             .build_recommended(FeeRate::BROADCAST_MIN)
             .unwrap()
             .save(&InMemoryPersister::default())
-            .unwrap();
+            .unwrap()
+            .expect_with_reply_key();
         sender.session_context.pj_param.expiration =
             Time::from_now(std::time::Duration::from_secs(60)).unwrap();
         let test = SessionHistoryTest {
@@ -387,7 +392,8 @@ mod tests {
             .build_recommended(FeeRate::BROADCAST_MIN)
             .unwrap()
             .save(&InMemoryPersister::default())
-            .unwrap();
+            .unwrap()
+            .expect_with_reply_key();
 
         let reply_key = HpkeKeyPair::gen_keypair();
         let endpoint = Url::parse(&sender.endpoint()).expect("Could not parse url");
@@ -428,7 +434,8 @@ mod tests {
             .build_recommended(FeeRate::BROADCAST_MIN)
             .unwrap()
             .save(&InMemoryPersister::default())
-            .unwrap();
+            .unwrap()
+            .expect_with_reply_key();
         sender.session_context.pj_param.expiration =
             Time::try_from(SystemTime::now() - Duration::from_secs(1))
                 .expect("expiration in the past");
@@ -463,7 +470,8 @@ mod tests {
             .build_recommended(FeeRate::BROADCAST_MIN)
             .unwrap()
             .save(&InMemoryPersister::default())
-            .unwrap();
+            .unwrap()
+            .expect_with_reply_key();
 
         let persister = InMemoryPersister::<SessionEvent>::default();
         persister

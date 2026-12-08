@@ -48,6 +48,7 @@
   post-quantum OHTTP key configuration, and a sender's copy of the
   receiver's ML-KEM-768 encapsulation key and OHTTP key configuration
   and the seed of its own encapsulation.
+- Session logs saved by payjoin 1.3.0 still replay.
 
 ### API Additions
 

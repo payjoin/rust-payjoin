@@ -2,6 +2,13 @@
 
 pub const ENCAPSULATED_MESSAGE_BYTES: usize = 8192;
 
+/// Size of a nested OHTTP request: a request to the directory's ML-KEM-768 key configuration
+/// carried inside a request to its secp256k1 key configuration.
+pub const PQ_ENCAPSULATED_REQUEST_BYTES: usize = 9728;
+
+/// Size of the gateway's response to a nested OHTTP request.
+pub const PQ_ENCAPSULATED_RESPONSE_BYTES: usize = 8320;
+
 /// A 64-bit identifier used to identify Payjoin Directory entries.
 ///
 /// ShortId is derived from a truncated SHA256 hash of a compressed public key. While SHA256 is used

@@ -78,9 +78,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         ohttp_relay = services.ohttp_relay_url()
         ohttp_keys = await fetch_ohttp_keys(ohttp_relay, directory, services.cert())
         recv_persister = InMemoryReceiverPersister()
-        pj_uri = self.create_receiver_context(
-            receiver_address, directory, ohttp_keys, recv_persister
-        ).pj_uri()
+        receiver = await self.create_receiver_context(
+            receiver_address, directory, ohttp_keys, recv_persister, ohttp_relay
+        )
+        pj_uri = receiver.pj_uri()
 
         with self.assertRaises(SenderInputError.FfiValidation) as ctx:
             SenderBuilder(original_psbt(), pj_uri).build_recommended(2**64 - 1)
@@ -161,20 +162,34 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
 
         raise Exception(f"Unknown receiver state: {receiver}")
 
-    def create_receiver_context(
+    async def create_receiver_context(
         self,
         address: str,
         directory: str,
         ohttp_keys: OhttpKeys,
         recv_persister: InMemoryReceiverPersister,
+        ohttp_relay: str,
     ) -> Initialized:
-        receiver = (
+        initial_receiver = (
             ReceiverBuilder(address=address, directory=directory, ohttp_keys=ohttp_keys)
             .build()
             .save(recv_persister)
-            .inner
         )
-        return receiver
+        self.assertTrue(initial_receiver.is_PUBLISHING_PQ_KEY())
+        self.assertTrue(
+            replay_receiver_event_log(recv_persister).state().is_PUBLISHING_PQ_KEY()
+        )
+        publishing: PublishingPqKey = initial_receiver.inner
+        agent = httpx2.AsyncClient()
+        request: RequestResponse = publishing.create_pq_key_request(ohttp_relay)
+        response = await agent.post(
+            url=request.request.url,
+            headers={"Content-Type": request.request.content_type},
+            content=request.request.body,
+        )
+        return publishing.process_response(
+            response.content, request.client_response
+        ).save(recv_persister)
 
     async def retrieve_receiver_proposal(
         self,
@@ -360,8 +375,8 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             # Inside the Receiver:
             recv_persister = InMemoryReceiverPersister()
             sender_persister = InMemorySenderPersister()
-            session = self.create_receiver_context(
-                receiver_address, directory, ohttp_keys, recv_persister
+            session = await self.create_receiver_context(
+                receiver_address, directory, ohttp_keys, recv_persister, ohttp_relay
             )
             process_response = await self.process_receiver_proposal(
                 cast(ReceiveSession, ReceiveSession.INITIALIZED(session)),
@@ -375,12 +390,39 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             # Inside the Sender:
             # Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
             pj_uri = session.pj_uri()
+            self.assertIn("PQ1", pj_uri.pj_endpoint())
             psbt = build_sweep_psbt(self.sender, pj_uri)
-            req_ctx: WithReplyKey = (
+            initial_sender = (
                 SenderBuilder(psbt, pj_uri)
                 .build_recommended(1000)
                 .save(sender_persister)
-                .inner
+            )
+            self.assertTrue(initial_sender.is_FETCHING_PQ_KEYS())
+            self.assertTrue(
+                replay_sender_event_log(sender_persister).state().is_FETCHING_PQ_KEYS()
+            )
+            fetching: FetchingPqKeys = initial_sender.inner
+            req_ctx: Optional[WithReplyKey] = None
+            key_steps = 0
+            while req_ctx is None:
+                key_steps += 1
+                self.assertLessEqual(key_steps, 2)
+                key_request = fetching.create_pq_key_request(ohttp_relay)
+                response = await agent.post(
+                    url=key_request.request.url,
+                    headers={"Content-Type": key_request.request.content_type},
+                    content=key_request.request.body,
+                )
+                outcome = fetching.process_response(
+                    response.content, key_request.ohttp_ctx
+                ).save(sender_persister)
+                if outcome.is_STASIS():
+                    fetching = outcome.inner
+                else:
+                    req_ctx = outcome.inner
+            self.assertEqual(key_steps, 2)
+            self.assertTrue(
+                replay_sender_event_log(sender_persister).state().is_WITH_REPLY_KEY()
             )
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(
                 ohttp_relay
@@ -393,6 +435,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             send_ctx: PollingForProposal = req_ctx.process_response(
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
+            self.assertEqual(len(request_send.request.body), 9728)
             # POST Original PSBT
 
             # **********************

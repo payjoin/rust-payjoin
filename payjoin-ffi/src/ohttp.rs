@@ -8,19 +8,25 @@ pub mod error {
 }
 
 impl From<payjoin::OhttpKeys> for OhttpKeys {
-    fn from(value: payjoin::OhttpKeys) -> Self { Self(value) }
+    fn from(value: payjoin::OhttpKeys) -> Self { Self(value, None) }
 }
 impl From<OhttpKeys> for payjoin::OhttpKeys {
     fn from(value: OhttpKeys) -> Self { value.0 }
 }
+/// A directory's secp256k1 key configuration and, when the directory offers BIP 77's
+/// post-quantum OHTTP, its ML-KEM-768 configuration.
 #[derive(Debug, Clone, uniffi::Object)]
-pub struct OhttpKeys(payjoin::OhttpKeys);
+pub struct OhttpKeys(payjoin::OhttpKeys, pub(crate) Option<payjoin::PqOhttpKeys>);
 
 #[uniffi::export]
 impl OhttpKeys {
-    /// Decode an OHTTP KeyConfig
+    /// Decode an OHTTP KeyConfig, or the key configuration list a directory serves at
+    /// `/.well-known/ohttp-gateway?config_list`
     #[uniffi::constructor]
     pub fn decode(bytes: Vec<u8>) -> Result<Self, OhttpError> {
+        if let Some(keys) = payjoin::OhttpKeys::from_config_list(&bytes) {
+            return Ok(Self(keys, payjoin::PqOhttpKeys::from_config_list(&bytes)));
+        }
         payjoin::OhttpKeys::decode(bytes.as_slice()).map(Into::into).map_err(Into::into)
     }
 }

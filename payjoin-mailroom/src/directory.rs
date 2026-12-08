@@ -313,7 +313,7 @@ impl<D: Db> Service<D> {
         }
         match self.db.post_v2_payload(&id, req.into()).await {
             Ok(_) => Ok(none_response),
-            Err(e) => Err(HandlerError::InternalServerError(e.into())),
+            Err(e) => Err(handle_db_error(e)),
         }
     }
 
@@ -361,7 +361,7 @@ impl<D: Db> Service<D> {
 
         match self.db.post_v1_response(&id, req.into()).await {
             Ok(_) => Ok(ok_response),
-            Err(e) => Err(HandlerError::BadRequest(e.into())),
+            Err(e) => Err(handle_db_error(e)),
         }
     }
 
@@ -455,20 +455,26 @@ fn handle_peek<E: SendableError>(
 ) -> Result<Response<Body>, HandlerError> {
     match result {
         Ok(payload) => Ok(Response::new(full((*payload).clone()))), // TODO Bytes instead of Arc<Vec<u8>>
-        Err(e) => match e {
-            DbError::Operational(err) => {
-                error!("Storage error: {err}");
-                Err(HandlerError::InternalServerError(anyhow::Error::msg("Internal server error")))
-            }
-            DbError::Timeout(_) => Ok(timeout_response),
-            DbError::OverCapacity => Err(HandlerError::ServiceUnavailable(anyhow::Error::msg(
-                "mailbox storage at capacity",
-            ))),
-            DbError::AlreadyRead => Ok(timeout_response),
-            DbError::V1SenderUnavailable => Err(HandlerError::SenderGone(anyhow::Error::msg(
-                "Sender is unavailable try a new request",
-            ))),
-        },
+        Err(DbError::Timeout(_) | DbError::AlreadyRead) => Ok(timeout_response),
+        Err(e) => Err(handle_db_error(e)),
+    }
+}
+
+/// Map a storage error to the response status the client sees.
+///
+/// Operational failures are the server's fault and must not be reported as
+/// a bad request. Reads turn `Timeout` and `AlreadyRead` into a timeout
+/// response before calling this, so here they are unexpected.
+fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
+    match e {
+        DbError::Operational(err) =>
+            HandlerError::InternalServerError(anyhow::anyhow!("Storage error: {err}")),
+        DbError::OverCapacity =>
+            HandlerError::ServiceUnavailable(anyhow::Error::msg("mailbox storage at capacity")),
+        DbError::V1SenderUnavailable =>
+            HandlerError::SenderGone(anyhow::Error::msg("Sender is unavailable try a new request")),
+        DbError::Timeout(_) | DbError::AlreadyRead =>
+            HandlerError::InternalServerError(anyhow::anyhow!("Unexpected storage error: {e}")),
     }
 }
 
@@ -548,7 +554,7 @@ impl HandlerError {
                 *res.status_mut() = StatusCode::SERVICE_UNAVAILABLE
             }
             HandlerError::SenderGone(e) => {
-                error!("Sender gone: {}", e);
+                warn!("Sender gone: {}", e);
                 *res.status_mut() = StatusCode::GONE
             }
             HandlerError::OhttpKeyRejection(e) => {
@@ -741,8 +747,8 @@ mod tests {
 
     /// Send a request through the OHTTP gateway the way payjoin's client
     /// does and return the status and content the client ends up with.
-    async fn through_gateway(
-        svc: &mut Service<FilesDb>,
+    async fn through_gateway<D: Db>(
+        svc: &mut Service<D>,
         method: &str,
         path: &str,
         body: &[u8],
@@ -763,8 +769,8 @@ mod tests {
     /// status and content of the encapsulated response. Fails the test if
     /// the gateway answers without encapsulating, since every response to a
     /// request it decapsulated must be encapsulated.
-    async fn through_gateway_bhttp(
-        svc: &mut Service<FilesDb>,
+    async fn through_gateway_bhttp<D: Db>(
+        svc: &mut Service<D>,
         mut bhttp_req: Vec<u8>,
     ) -> (StatusCode, Vec<u8>) {
         let encoded_config = svc.ohttp.config().encode().expect("encode key config");
@@ -905,6 +911,102 @@ mod tests {
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, V1_UNAVAILABLE_RES_JSON);
+    }
+
+    #[tokio::test]
+    async fn put_v1_response_with_no_waiting_sender_returns_gone() {
+        let mut svc = test_service(Some(V1::new(None))).await;
+        let path = format!("/{}", valid_short_id_path());
+
+        let (status, _) = through_gateway(&mut svc, "PUT", &path, b"base64-psbt").await;
+        assert_eq!(status, StatusCode::GONE);
+    }
+
+    /// Makes the error a [`FailingDb`] fails with.
+    type MakeDbError = fn() -> DbError<std::io::Error>;
+
+    /// A store whose every operation fails with the error its function makes.
+    #[derive(Clone)]
+    struct FailingDb(MakeDbError);
+
+    impl Db for FailingDb {
+        type OperationalError = std::io::Error;
+
+        async fn post_v2_payload(
+            &self,
+            _: &ShortId,
+            _: Vec<u8>,
+        ) -> Result<Option<()>, DbError<std::io::Error>> {
+            Err((self.0)())
+        }
+
+        async fn wait_for_v2_payload(
+            &self,
+            _: &ShortId,
+        ) -> Result<Arc<Vec<u8>>, DbError<std::io::Error>> {
+            Err((self.0)())
+        }
+
+        async fn post_v1_response(
+            &self,
+            _: &ShortId,
+            _: Vec<u8>,
+        ) -> Result<(), DbError<std::io::Error>> {
+            Err((self.0)())
+        }
+
+        async fn post_v1_request_and_wait_for_response(
+            &self,
+            _: &ShortId,
+            _: Vec<u8>,
+        ) -> Result<Arc<Vec<u8>>, DbError<std::io::Error>> {
+            Err((self.0)())
+        }
+    }
+
+    /// A storage failure on a mailbox write or a v1 response reaches the
+    /// client through the gateway as a server error, not a bad request.
+    #[tokio::test]
+    async fn write_storage_errors_return_server_errors() {
+        let path = format!("/{}", valid_short_id_path());
+        let cases: [(MakeDbError, StatusCode); 2] = [
+            (
+                || DbError::Operational(std::io::Error::other("disk failed")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (|| DbError::OverCapacity, StatusCode::SERVICE_UNAVAILABLE),
+        ];
+        for (fail, expected) in cases {
+            let ohttp: ohttp::Server =
+                crate::key_config::gen_ohttp_server_config().expect("ohttp config").into();
+            let mut svc = Service::new(
+                FailingDb(fail),
+                ohttp,
+                SentinelTag::new([0u8; 32]),
+                Some(V1::new(None)),
+            );
+            for method in ["POST", "PUT"] {
+                let (status, _) = through_gateway(&mut svc, method, &path, b"payload").await;
+                assert_eq!(status, expected, "{method}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_errors_map_to_server_side_statuses() {
+        let status = |e: DbError<std::io::Error>| handle_db_error(e).to_response().status();
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("a pending future should time out");
+
+        assert_eq!(
+            status(DbError::Operational(std::io::Error::other("disk full"))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(status(DbError::OverCapacity), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(DbError::V1SenderUnavailable), StatusCode::GONE);
+        assert_eq!(status(DbError::Timeout(elapsed)), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status(DbError::AlreadyRead), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     // Address screening

@@ -1,0 +1,3 @@
+- Report storage errors on mailbox writes and v1 responses with the status mailbox reads already use, instead of `400` for every v1 response error and `500` for every mailbox write error: `500` for a storage failure, `503` for a full mailbox store, and `410` for a v1 response after the sender stopped waiting
+- A receiver whose v1 response hits a storage failure or a full mailbox store now gets a transient error and can retry, where a `400` sent it to its fallback
+- Log a v1 sender that stopped waiting as a warning instead of an error, and log each storage failure once instead of twice

@@ -11,7 +11,7 @@ async def fetch_ohttp_keys(
     directory_url: str,
     certificate: bytes,
 ) -> OhttpKeys:
-    keys_url = urljoin(directory_url, "/.well-known/ohttp-gateway")
+    keys_url = urljoin(directory_url, "/.well-known/ohttp-gateway?config_list")
     ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ssl_context.check_hostname = True
     ssl_context.verify_mode = ssl.CERT_REQUIRED

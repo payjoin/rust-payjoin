@@ -59,7 +59,7 @@ namespace Payjoin.Http
         {
             ArgumentNullException.ThrowIfNull(directoryUrl);
 
-            var keysUrl = new System.Uri(directoryUrl, "/.well-known/ohttp-gateway");
+            var keysUrl = new System.Uri(directoryUrl, "/.well-known/ohttp-gateway?config_list");
 
             using var request = new HttpRequestMessage(HttpMethod.Get, keysUrl);
             request.Headers.Accept.ParseAdd("application/ohttp-keys");

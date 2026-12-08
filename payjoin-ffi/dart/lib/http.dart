@@ -10,11 +10,12 @@ import 'payjoin.dart' show OhttpKeys;
 /// proxy so the directory never observes the client IP address.
 ///
 /// [ohttpRelayUrl] is the HTTP(S) CONNECT proxy that tunnels the request.
-/// [directoryUrl] is the payjoin directory whose `/.well-known/ohttp-gateway`
-/// endpoint is queried. [certificate] is the DER-encoded certificate the
-/// directory is expected to present, intended for local test setups that use a
-/// self-signed directory certificate; leave unset in production so normal
-/// system trust-root validation applies. [relayCertificate] serves the same
+/// [directoryUrl] is the payjoin directory whose
+/// `/.well-known/ohttp-gateway?config_list` endpoint is queried.
+/// [certificate] is the DER-encoded certificate the directory is expected
+/// to present, intended for local test setups that use a self-signed
+/// directory certificate; leave unset in production so normal system
+/// trust-root validation applies. [relayCertificate] serves the same
 /// purpose for an HTTPS relay.
 Future<OhttpKeys> fetchOhttpKeys({
   required String ohttpRelayUrl,
@@ -25,7 +26,8 @@ Future<OhttpKeys> fetchOhttpKeys({
 }) async {
   final relayUri = Uri.parse(ohttpRelayUrl);
   _validateUrl(relayUri, 'ohttpRelayUrl', ohttpRelayUrl);
-  final keysUrl = Uri.parse(directoryUrl).resolve('/.well-known/ohttp-gateway');
+  final keysUrl = Uri.parse(directoryUrl)
+      .resolve('/.well-known/ohttp-gateway?config_list');
   _validateUrl(keysUrl, 'directoryUrl', directoryUrl);
 
   final client = HttpClient()..connectionTimeout = timeout;
@@ -142,7 +144,8 @@ String _proxyHost(Uri uri) {
   return uri.host.contains(':') ? '[${uri.host}]' : uri.host;
 }
 
-const _maxBodyBytes = 1024;
+// A key configuration list with an ML-KEM-768 configuration is about 1.3 kB.
+const _maxBodyBytes = 4096;
 
 Future<Uint8List> _collectBytes(Stream<List<int>> stream) async {
   final builder = BytesBuilder(copy: false);

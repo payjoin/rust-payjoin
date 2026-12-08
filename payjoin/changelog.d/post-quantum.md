@@ -75,3 +75,5 @@
   the session continues classic. Adds `send::v2::PqKeys` and
   `DirectoryPqKeyConfig`, an opaque type for the configurations a
   directory lists.
+- Add `OhttpKeys::from_config_list`, which reads the
+  secp256k1 configuration from a directory's key configuration list.

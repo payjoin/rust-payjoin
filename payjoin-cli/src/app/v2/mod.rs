@@ -8,11 +8,12 @@ use payjoin::bitcoin::{Address, Amount, FeeRate, Transaction, Txid};
 use payjoin::persist::{OptionalTransitionOutcome, SessionPersister};
 use payjoin::receive::mark_checklist;
 use payjoin::receive::v2::{
-    replay_event_log as replay_receiver_event_log, HasReplyableError, Initialized,
+    replay_event_log as replay_receiver_event_log, HasReplyableError, InitialReceiver, Initialized,
     MaybeInputsOwned, MaybeInputsSeen, OutputsUnknown, PayjoinProposal,
-    PendingFallback as ReceiverPendingFallback, ProvisionalProposal, ReceiveSession, Receiver,
-    ReceiverBuilder, Resolution, ResolvedBy, SessionOutcome as ReceiverSessionOutcome,
-    UncheckedOriginalPayload, WantsFeeRange, WantsInputs, WantsOutputs,
+    PendingFallback as ReceiverPendingFallback, ProvisionalProposal, PublishingPqKey,
+    ReceiveSession, Receiver, ReceiverBuilder, Resolution, ResolvedBy,
+    SessionOutcome as ReceiverSessionOutcome, UncheckedOriginalPayload, WantsFeeRange, WantsInputs,
+    WantsOutputs,
 };
 use payjoin::send::v2::{
     replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
@@ -92,6 +93,7 @@ impl StatusText for SendSession {
 impl StatusText for ReceiveSession {
     fn status_text(&self) -> &'static str {
         match self {
+            ReceiveSession::PublishingPqKey(_) => "Storing the post-quantum key message",
             ReceiveSession::Initialized(_) => "Waiting for original proposal",
             ReceiveSession::UncheckedOriginalPayload(_)
             | ReceiveSession::MaybeInputsOwned(_)
@@ -116,6 +118,11 @@ impl StatusText for ReceiveSession {
             },
         }
     }
+}
+
+fn print_pj_uri(session: &Receiver<Initialized>, persister: &ReceiverPersister) {
+    persister.print("Request Payjoin by sharing this Payjoin Uri:");
+    println!("{}", session.pj_uri());
 }
 
 fn print_header() {
@@ -597,10 +604,12 @@ impl AppTrait for App {
         }
         let session = receiver_builder.build().save(&persister)?;
         persister.print("Session established");
-
-        let pj_uri = session.pj_uri();
-        persister.print("Request Payjoin by sharing this Payjoin Uri:");
-        println!("{pj_uri}");
+        let session = match session {
+            InitialReceiver::Initialized(session) => session,
+            InitialReceiver::PublishingPqKey(session) =>
+                self.publish_pq_key(session, &persister).await?,
+        };
+        print_pj_uri(&session, &persister);
 
         // Interrupting is safe at any phase: every transition is saved to the
         // event log before the next await, so the session resumes from its
@@ -836,6 +845,11 @@ impl App {
         };
 
         let pending: Receiver<ReceiverPendingFallback> = match session {
+            ReceiveSession::PublishingPqKey(receiver) => {
+                receiver.cancel().save(&persister)?;
+                persister.print("Session cancelled. No fallback transaction to broadcast.");
+                return Ok(());
+            }
             ReceiveSession::Initialized(receiver) => {
                 receiver.cancel().save(&persister)?;
                 persister.print("Session cancelled. No fallback transaction to broadcast.");
@@ -1034,6 +1048,30 @@ impl App {
         }
     }
 
+    /// Store the session's post-quantum key message at the directory. A
+    /// sender can send nothing until it has fetched it, so the URI is shared
+    /// only after this succeeds. If no relay stores it, the session is
+    /// cancelled, since nobody has its URI.
+    async fn publish_pq_key(
+        &self,
+        session: Receiver<PublishingPqKey>,
+        persister: &ReceiverPersister,
+    ) -> Result<Receiver<Initialized>> {
+        let failure = match self.mailroom_manager.post_via_relay(session, persister).await? {
+            RelayOutcome::Done(session) => return Ok(session),
+            RelayOutcome::Transient(session, reason) => {
+                session.cancel().save(persister)?;
+                anyhow!("No relay stored the post-quantum key message: {reason}")
+            }
+            RelayOutcome::Expired => {
+                self.cancel_receiver_session(persister.session_id(), true)?;
+                anyhow!("Session expired before its key message was stored")
+            }
+            RelayOutcome::Failed(e) => e.into(),
+        };
+        Err(failure)
+    }
+
     async fn get_proposed_payjoin_psbt(
         &self,
         sender: Sender<PollingForProposal>,
@@ -1079,6 +1117,11 @@ impl App {
     ) -> Result<bool> {
         loop {
             session = match session {
+                ReceiveSession::PublishingPqKey(session) => {
+                    let session = self.publish_pq_key(session, persister).await?;
+                    print_pj_uri(&session, persister);
+                    ReceiveSession::Initialized(session)
+                }
                 ReceiveSession::Initialized(proposal) =>
                     match self.read_from_directory(proposal, persister).await? {
                         ControlFlow::Continue(session) => session,

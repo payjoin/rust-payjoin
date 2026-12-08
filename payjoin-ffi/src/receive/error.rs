@@ -339,6 +339,9 @@ mod tests {
             .build()
             .save(&persister)
             .expect("in-memory persister is infallible");
+        let payjoin::receive::v2::InitialReceiver::Initialized(receiver) = receiver else {
+            panic!("a session without the post-quantum layer starts initialized")
+        };
         let expired =
             receiver.create_poll_request(EXAMPLE_URL).map(|_| ()).expect_err("session is expired");
         assert!(ReceiverCreateRequestError::from(expired).is_expired());
@@ -367,6 +370,9 @@ mod tests {
             .build()
             .save(&persister)
             .expect("in-memory persister is infallible");
+        let payjoin::receive::v2::InitialReceiver::Initialized(receiver) = receiver else {
+            panic!("a session without the post-quantum layer starts initialized")
+        };
 
         // A right-sized garbage body fails OHTTP decapsulation.
         let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
@@ -404,6 +410,9 @@ mod tests {
             .build()
             .save(&persister)
             .expect("in-memory persister is infallible");
+        let payjoin::receive::v2::InitialReceiver::Initialized(receiver) = receiver else {
+            panic!("a session without the post-quantum layer starts initialized")
+        };
 
         // An undersized directory response fails the size check, which is
         // retryable, so the binding error classifies it as transient.

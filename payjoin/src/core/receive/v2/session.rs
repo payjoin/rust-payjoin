@@ -109,6 +109,11 @@ impl SessionHistory {
     }
 
     /// Receiver session Payjoin URI
+    ///
+    /// A session that offers BIP 77's post-quantum layer has its URI from the start, but the URI
+    /// must not be shared before the session's key message is published, that is before the
+    /// receiver is [`Initialized`](super::Initialized): whoever posts to the key mailbox first
+    /// decides what it holds, and a sender needs the receiver's key message.
     pub fn pj_uri(&self) -> PjUri {
         self.events
             .iter()
@@ -205,13 +210,25 @@ pub enum SessionStatus {
 #[allow(clippy::large_enum_variant)]
 pub enum SessionEvent {
     Created(SessionContext),
-    RetrievedOriginalPayload { original: OriginalPayload, reply_key: Option<crate::HpkePublicKey> },
+    /// The session stored its post-quantum key message at the directory, so its Payjoin URI can
+    /// be shared.
+    PublishedPqKey(),
+    RetrievedOriginalPayload {
+        original: OriginalPayload,
+        reply_key: Option<crate::HpkePublicKey>,
+    },
     CheckedBroadcastSuitability(),
     CheckedInputsNotOwned(),
     CheckedNoInputsSeenBefore(),
     IdentifiedReceiverOutputs(Vec<usize>),
-    CommittedOutputs { outputs: Vec<bitcoin::TxOut>, change_vout: usize },
-    CommittedInputs { receiver_inputs: Vec<InputPair>, payjoin_psbt: bitcoin::Psbt },
+    CommittedOutputs {
+        outputs: Vec<bitcoin::TxOut>,
+        change_vout: usize,
+    },
+    CommittedInputs {
+        receiver_inputs: Vec<InputPair>,
+        payjoin_psbt: bitcoin::Psbt,
+    },
     AppliedFeeRange(PsbtContext),
     FinalizedProposal(bitcoin::Psbt),
     GotReplyableError(JsonReply),
@@ -1275,6 +1292,22 @@ mod tests {
         assert_eq!(uri.extras().output_substitution(), OutputSubstitution::Disabled);
 
         Ok(())
+    }
+
+    /// A post-quantum session's history has its URI before the key message is published, and
+    /// the same URI after.
+    #[test]
+    fn test_session_history_pq_uri() {
+        let (_, _, session_context) = crate::receive::v2::test::pq_session();
+        let expected =
+            crate::receive::v2::pj_uri(&session_context, OutputSubstitution::Disabled).to_string();
+        assert!(expected.contains("-PQ1"), "{expected}");
+
+        let mut events = vec![SessionEvent::Created(session_context)];
+        assert_eq!(SessionHistory { events: events.clone() }.pj_uri().to_string(), expected);
+
+        events.push(SessionEvent::PublishedPqKey());
+        assert_eq!(SessionHistory { events }.pj_uri().to_string(), expected);
     }
 
     #[test]

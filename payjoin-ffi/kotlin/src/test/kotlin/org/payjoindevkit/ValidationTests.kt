@@ -170,7 +170,7 @@ private fun v2PjUri(): PjUri {
         "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
         "https://example.com",
         ohttpKeys,
-    ).build().save(persister).pjUri()
+    ).build().save(persister).initialized().pjUri()
 }
 
 private fun validInput() = TxIn(OutPoint("00".repeat(32), 0u), ByteArray(0), 0u, emptyList())

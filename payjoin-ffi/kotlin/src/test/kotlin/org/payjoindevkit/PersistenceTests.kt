@@ -48,7 +48,7 @@ class PersistenceTests {
             "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
             "https://example.com",
             ohttpKeys,
-        ).build().save(receiverPersister)
+        ).build().save(receiverPersister).initialized()
         val uri = receiver.pjUri()
         val senderPersister = InMemorySenderPersister()
         SenderBuilder(originalPsbt(), uri).buildRecommended(1000u).save(senderPersister)
@@ -83,7 +83,7 @@ class PersistenceTests {
             "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
             "https://example.com",
             ohttpKeys,
-        ).build().saveAsync(receiverPersister)
+        ).build().saveAsync(receiverPersister).initialized()
         val uri = receiver.pjUri()
         val senderPersister = InMemorySenderPersisterAsync()
         SenderBuilder(originalPsbt(), uri).buildRecommended(1000u).saveAsync(senderPersister)

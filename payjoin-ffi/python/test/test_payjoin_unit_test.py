@@ -106,6 +106,7 @@ class TestSenderPersistence(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         uri = receiver.pj_uri()
 
@@ -161,6 +162,7 @@ class TestSenderAsyncPersistence(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            receiver = receiver.inner
             uri = receiver.pj_uri()
 
             persister = InMemorySenderPersisterAsync()
@@ -189,6 +191,7 @@ class TestReceiverCancel(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         cancel_transition = initialized.cancel()
         fallback_tx = cancel_transition.save(persister)
@@ -216,6 +219,7 @@ class TestReceiverCancelAsync(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            initialized = initialized.inner
             cancel_transition = initialized.cancel()
             fallback_tx = await cancel_transition.save_async(persister)
             self.assertIsNone(fallback_tx)
@@ -241,6 +245,7 @@ class TestSenderCancel(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         uri = receiver.pj_uri()
 
@@ -280,6 +285,7 @@ class TestSenderCancelAsync(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            receiver = receiver.inner
             uri = receiver.pj_uri()
 
             persister = InMemorySenderPersisterAsync()

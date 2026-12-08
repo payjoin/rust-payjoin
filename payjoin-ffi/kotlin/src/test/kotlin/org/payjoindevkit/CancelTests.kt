@@ -16,7 +16,7 @@ class CancelTests {
             "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
             "https://example.com",
             ohttpKeys,
-        ).build().save(persister)
+        ).build().save(persister).initialized()
         val fallbackTx = initialized.cancel().save(persister)
         assertNull(fallbackTx)
         assertIs<ReceiveSession.Closed>(replayReceiverEventLog(persister).state())
@@ -31,7 +31,7 @@ class CancelTests {
             "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
             "https://example.com",
             ohttpKeys,
-        ).build().saveAsync(persister)
+        ).build().saveAsync(persister).initialized()
         val fallbackTx = initialized.cancel().saveAsync(persister)
         assertNull(fallbackTx)
         assertIs<ReceiveSession.Closed>(replayReceiverEventLogAsync(persister).state())
@@ -46,7 +46,7 @@ class CancelTests {
             "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
             "https://example.com",
             ohttpKeys,
-        ).build().save(receiverPersister)
+        ).build().save(receiverPersister).initialized()
         val uri = receiver.pjUri()
         val persister = InMemorySenderPersister()
         val withReplyKey = SenderBuilder(originalPsbt(), uri).buildRecommended(1000u).save(persister)
@@ -67,7 +67,7 @@ class CancelTests {
             "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
             "https://example.com",
             ohttpKeys,
-        ).build().saveAsync(receiverPersister)
+        ).build().saveAsync(receiverPersister).initialized()
         val uri = receiver.pjUri()
         val persister = InMemorySenderPersisterAsync()
         val withReplyKey = SenderBuilder(originalPsbt(), uri).buildRecommended(1000u).saveAsync(persister)

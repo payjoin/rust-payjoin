@@ -1,0 +1,1 @@
+- Reject a `blocked_ips` entry that is blank or not an IP address or CIDR range when the config loads, with an error that names the setting

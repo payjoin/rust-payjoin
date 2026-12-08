@@ -1,0 +1,1 @@
+- Ignore `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`, and use `telemetry.auth_token` for the OTLP `Authorization` header even when `OTEL_EXPORTER_OTLP_HEADERS` sets one, so mailroom settings take precedence over `OTEL_*` variables. Refuse to start if `telemetry.auth_token` is not a valid HTTP header value, instead of exporting without credentials

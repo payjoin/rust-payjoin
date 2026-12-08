@@ -1,0 +1,1 @@
+- Keep `PJ_*` environment values as strings, so values such as `007` keep their leading zeros and list values that look like numbers or booleans still split on commas. Trim spaces around comma-separated entries for `acme.domains`, `acme.contact`, `access_control.blocked_regions` and `access_control.blocked_ips`

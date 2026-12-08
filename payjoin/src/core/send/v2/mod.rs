@@ -36,12 +36,13 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpResponse,
+    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpResponse, PqOhttpKeys,
 };
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
+use crate::pq::{ReplySecret, SeededRng, EK_BYTES};
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -247,23 +248,111 @@ pub struct SessionContext {
     pub(crate) psbt_ctx: PsbtContext,
     /// The secret key to decrypt the receiver's reply.
     pub(crate) reply_key: HpkeSecretKey,
+    /// The receiver's post-quantum keys, when the session uses BIP 77's post-quantum layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq: Option<SenderPq>,
 }
 
 impl SessionContext {
     fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
-        let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+        full_relay_url(&self.pj_param, ohttp_relay)
+    }
 
-        // Only reveal scheme and authority to the relay
-        let directory_base = self
-            .pj_param
-            .endpoint()
-            .join("/")
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+    /// The key configurations every request of this session is encapsulated to: nested inside
+    /// the committed post-quantum configuration when the session uses the post-quantum layer.
+    fn encapsulation(&self) -> Result<Encapsulation<'_>, InternalCreateRequestError> {
+        Ok(match self.pq_keys()? {
+            Some(keys) => Encapsulation::Nested(self.pj_param.ohttp_keys(), &keys.ohttp_keys),
+            None => Encapsulation::Classic(self.pj_param.ohttp_keys()),
+        })
+    }
 
-        // Append that information as a path to the relay URL
-        relay_base
-            .join(&format!("/{directory_base}"))
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))
+    /// The receiver's verified post-quantum keys, or `None` for a classic session. Fails while
+    /// the keys are still to be fetched, because the session must not fall back to classic.
+    fn pq_keys(&self) -> Result<Option<&PqKeys>, InternalCreateRequestError> {
+        match &self.pq {
+            None => Ok(None),
+            Some(pq) => pq.keys.as_ref().map(Some).ok_or(InternalCreateRequestError::PqKeysPending),
+        }
+    }
+}
+
+fn full_relay_url(
+    pj_param: &PjParam,
+    ohttp_relay: impl IntoUrl,
+) -> Result<Url, InternalCreateRequestError> {
+    let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+
+    // Only reveal scheme and authority to the relay
+    let directory_base =
+        pj_param.endpoint().join("/").map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+
+    // Append that information as a path to the relay URL
+    relay_base
+        .join(&format!("/{directory_base}"))
+        .map_err(|e| InternalCreateRequestError::Url(e.into()))
+}
+
+/// The post-quantum state of a sender session: the seed of this sender's ML-KEM
+/// encapsulation, and the receiver's keys once fetched and checked against the receiver key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SenderPq {
+    /// Drawn when the session is created and stored with it. It must not be derived from any
+    /// secp256k1 secret: whoever recovers such a secret could then recompute the ML-KEM shared
+    /// secret and open the post-quantum layer.
+    encapsulation_seed: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<PqKeys>,
+}
+
+/// The receiver's post-quantum keys, as checked against the URI's receiver key: its ML-KEM-768
+/// encapsulation key and the directory's post-quantum OHTTP key configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PqKeys {
+    ek: Vec<u8>,
+    ohttp_keys: PqOhttpKeys,
+}
+
+impl SenderPq {
+    /// Message A, whose inner layer is the same on every call so that any copy the receiver
+    /// reads matches [`SenderPq::reply_secret`].
+    fn encrypt_message_a(
+        &self,
+        body: Vec<u8>,
+        reply_pk: &crate::HpkePublicKey,
+        receiver_pk: &crate::HpkePublicKey,
+    ) -> Result<(Vec<u8>, ReplySecret), crate::hpke::HpkeError> {
+        crate::pq::encrypt_message_a(
+            body,
+            reply_pk,
+            receiver_pk,
+            self.ek()?,
+            &mut hpke::rand_core::OsRng,
+            &mut SeededRng::new(self.encapsulation_seed),
+        )
+    }
+
+    fn reply_secret(
+        &self,
+        reply_pk: &crate::HpkePublicKey,
+        receiver_pk: &crate::HpkePublicKey,
+    ) -> Result<ReplySecret, crate::hpke::HpkeError> {
+        self.encrypt_message_a(Vec::new(), reply_pk, receiver_pk).map(|(_, secret)| secret)
+    }
+
+    fn ek(&self) -> Result<&[u8; EK_BYTES], crate::hpke::HpkeError> {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.ek.as_slice().try_into().ok())
+            .ok_or(crate::hpke::HpkeError::InvalidKeyLength)
+    }
+}
+
+impl std::fmt::Debug for SenderPq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderPq")
+            .field("ohttp_keys", &self.keys.as_ref().map(|keys| &keys.ohttp_keys))
+            .finish_non_exhaustive()
     }
 }
 
@@ -387,6 +476,7 @@ impl Sender<WithReplyKey> {
                 pj_param,
                 psbt_ctx,
                 reply_key: HpkeKeyPair::gen_keypair().0,
+                pq: None,
             },
         }
     }
@@ -413,12 +503,24 @@ impl Sender<WithReplyKey> {
 
         let mut sanitized_psbt = self.session_context.psbt_ctx.original_psbt.clone();
         clear_unneeded_fields(&mut sanitized_psbt);
-        let body = serialize_v2_body(
-            &sanitized_psbt,
-            self.session_context.psbt_ctx.output_substitution,
-            self.session_context.psbt_ctx.fee_contribution,
-            self.session_context.psbt_ctx.min_fee_rate,
-        )?;
+        let psbt_ctx = &self.session_context.psbt_ctx;
+        let body = match &self.session_context.pq {
+            Some(_) => crate::pq::message_a_body(
+                &sanitized_psbt.serialize(),
+                &v2_query_params(
+                    psbt_ctx.output_substitution,
+                    psbt_ctx.fee_contribution,
+                    psbt_ctx.min_fee_rate,
+                ),
+            )
+            .map_err(InternalCreateRequestError::Hpke)?,
+            None => serialize_v2_body(
+                &sanitized_psbt,
+                psbt_ctx.output_substitution,
+                psbt_ctx.fee_contribution,
+                psbt_ctx.min_fee_rate,
+            )?,
+        };
         let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
         Ok((request, ohttp_ctx))
     }
@@ -470,15 +572,17 @@ pub(crate) fn extract_request(
     ohttp_relay: impl IntoUrl,
     body: Vec<u8>,
 ) -> Result<(Request, OhttpResponse), CreateRequestError> {
-    let body = encrypt_message_a(
-        body,
-        HpkeKeyPair::from_secret_key(&session_context.reply_key).public_key(),
-        session_context.pj_param.receiver_pubkey(),
-    )
+    let reply_pk = HpkeKeyPair::from_secret_key(&session_context.reply_key).1;
+    let receiver_pk = session_context.pj_param.receiver_pubkey();
+    let encapsulation = session_context.encapsulation()?;
+    let body = match &session_context.pq {
+        Some(pq) => pq.encrypt_message_a(body, &reply_pk, receiver_pk).map(|(body, _)| body),
+        None => encrypt_message_a(body, &reply_pk, receiver_pk),
+    }
     .map_err(InternalCreateRequestError::Hpke)?;
 
     let (body, ohttp_ctx) = ohttp_encapsulate(
-        Encapsulation::Classic(session_context.pj_param.ohttp_keys()),
+        encapsulation,
         "POST",
         session_context.pj_param.endpoint().as_str(),
         Some(&body),
@@ -496,14 +600,23 @@ pub(crate) fn serialize_v2_body(
     fee_contribution: Option<AdditionalFeeContribution>,
     min_fee_rate: FeeRate,
 ) -> Result<Vec<u8>, CreateRequestError> {
+    let query_params = v2_query_params(output_substitution, fee_contribution, min_fee_rate);
+    let base64 = psbt.to_string();
+    Ok(format!("{base64}\n{query_params}").into_bytes())
+}
+
+/// The sender's optional parameters as the query string that follows the Original PSBT.
+fn v2_query_params(
+    output_substitution: OutputSubstitution,
+    fee_contribution: Option<AdditionalFeeContribution>,
+    min_fee_rate: FeeRate,
+) -> String {
     // Grug say localhost base be discarded anyway. no big brain needed.
     let base_url = Url::parse("http://localhost").expect("invalid URL");
 
     let placeholder_url =
         serialize_url(base_url, output_substitution, fee_contribution, min_fee_rate, Version::Two);
-    let query_params = placeholder_url.query().unwrap_or_default();
-    let base64 = psbt.to_string();
-    Ok(format!("{base64}\n{query_params}").into_bytes())
+    placeholder_url.query().unwrap_or_default().to_string()
 }
 
 /// State polling the Payjoin Directory for the receiver's Payjoin proposal.
@@ -548,16 +661,27 @@ impl Sender<PollingForProposal> {
             .expect("Could not parse url")
             .join(&mailbox.to_string())
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-        let body = encrypt_message_a(
-            Vec::new(),
-            HpkeKeyPair::from_secret_key(&self.session_context.reply_key).public_key(),
-            self.session_context.pj_param.receiver_pubkey(),
-        )
+        let reply_pk = HpkeKeyPair::from_secret_key(&self.session_context.reply_key).1;
+        let receiver_pk = self.session_context.pj_param.receiver_pubkey();
+        let encapsulation = self.session_context.encapsulation()?;
+        let body = match &self.session_context.pq {
+            // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
+            // poll looks like any other request, and its randomness must not come from the
+            // session seed, which would reuse the inner key and nonce for a different plaintext.
+            Some(pq) => crate::pq::encrypt_message_a(
+                Vec::new(),
+                &reply_pk,
+                receiver_pk,
+                pq.ek().map_err(InternalCreateRequestError::Hpke)?,
+                &mut hpke::rand_core::OsRng,
+                &mut hpke::rand_core::OsRng,
+            )
+            .map(|(message_a, _)| message_a),
+            None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
+        }
         .map_err(InternalCreateRequestError::Hpke)?;
-        let ohttp_keys = self.session_context.pj_param.ohttp_keys();
-        let (body, ohttp_ctx) =
-            ohttp_encapsulate(Encapsulation::Classic(ohttp_keys), "GET", url.as_str(), Some(&body))
-                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        let (body, ohttp_ctx) = ohttp_encapsulate(encapsulation, "GET", url.as_str(), Some(&body))
+            .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
         Ok((Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body), ohttp_ctx))
     }
@@ -603,11 +727,16 @@ impl Sender<PollingForProposal> {
                 },
         };
 
-        let body = match decrypt_message_b(
-            &body,
-            self.session_context.pj_param.receiver_pubkey().clone(),
-            &self.session_context.reply_key,
-        ) {
+        let receiver_pk = self.session_context.pj_param.receiver_pubkey().clone();
+        let reply_sk = &self.session_context.reply_key;
+        let decrypted = match &self.session_context.pq {
+            Some(pq) =>
+                pq.reply_secret(&HpkeKeyPair::from_secret_key(reply_sk).1, &receiver_pk).and_then(
+                    |secret| crate::pq::decrypt_message_b(&body, &secret, &receiver_pk, reply_sk),
+                ),
+            None => decrypt_message_b(&body, receiver_pk, reply_sk),
+        };
+        let body = match decrypted {
             Ok(body) => body,
             Err(e) =>
                 return MaybeSuccessTransitionWithNoResults::fatal(
@@ -718,6 +847,7 @@ mod test {
                     payee: ScriptBuf::from(vec![0x00]),
                 },
                 reply_key: HpkeKeyPair::gen_keypair().0,
+                pq: None,
             },
         })
     }

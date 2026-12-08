@@ -236,6 +236,7 @@ mod tests {
                     payee: ScriptBuf::from(vec![0x00]),
                 },
                 reply_key: keypair.0.clone(),
+                pq: None,
             },
         };
 
@@ -408,6 +409,7 @@ mod tests {
                 pj_param: pj_param.clone(),
                 psbt_ctx: sender.session_context.psbt_ctx.clone(),
                 reply_key: reply_key.0,
+                pq: None,
             },
         };
 

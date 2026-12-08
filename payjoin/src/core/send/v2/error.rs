@@ -17,6 +17,8 @@ pub(crate) enum InternalCreateRequestError {
     Hpke(crate::hpke::HpkeError),
     OhttpEncapsulation(crate::ohttp::OhttpEncapsulationError),
     Expired(Time),
+    /// The receiver's post-quantum keys must be fetched before Message A
+    PqKeysPending,
 }
 
 impl fmt::Display for CreateRequestError {
@@ -28,6 +30,8 @@ impl fmt::Display for CreateRequestError {
             Hpke(e) => write!(f, "v2 error: {e}"),
             OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
             Expired(_expiration) => write!(f, "session expired"),
+            PqKeysPending =>
+                write!(f, "the receiver's post-quantum keys must be fetched before Message A"),
         }
     }
 }
@@ -41,6 +45,7 @@ impl std::error::Error for CreateRequestError {
             Hpke(error) => Some(error),
             OhttpEncapsulation(error) => Some(error),
             Expired(_) => None,
+            PqKeysPending => None,
         }
     }
 }

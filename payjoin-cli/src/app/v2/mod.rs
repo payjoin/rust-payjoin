@@ -16,8 +16,8 @@ use payjoin::receive::v2::{
 };
 use payjoin::send::v2::{
     replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
-    PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
-    WithReplyKey,
+    PollingForProposal, PqConfigFetch, SendSession, Sender, SenderBuilder,
+    SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
 use payjoin::{ImplementationError, PjParam, Uri};
 use tokio::sync::watch;
@@ -27,7 +27,7 @@ use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::v2::relay_exchange::RelayOutcome;
+use crate::app::v2::relay_exchange::{ReceiverKeys, RelayOutcome};
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
@@ -520,14 +520,28 @@ impl AppTrait for App {
                 let (sender_state, persister) = match sender_state {
                     Some((sender_state, persister)) => (sender_state, persister),
                     None => {
+                        // Fetch the keys first, so that a fetch that fails
+                        // leaves no session and no locked coins.
+                        let pq_keys = match PqConfigFetch::new(pj_param) {
+                            Some(fetch) => {
+                                let mut interrupt = self.interrupt.clone();
+                                tokio::select! {
+                                    res = self.fetch_pq_keys(fetch) => res?,
+                                    _ = interrupt.changed() => return Err(anyhow!("Interrupted")),
+                                }
+                            }
+                            None => ReceiverKeys::Classic,
+                        };
                         let psbt = self.create_original_psbt(&address, amount, fee_rate)?;
+                        let mut builder =
+                            SenderBuilder::from_parts(psbt, pj_param, &address, Some(amount));
+                        if let ReceiverKeys::PostQuantum(keys) = pq_keys {
+                            builder = builder.with_pq_keys(keys)?;
+                        }
                         let persister =
                             SenderPersister::new(self.db.clone(), bip21, receiver_pubkey)?;
                         persister.print("Session established");
-                        let sender =
-                            SenderBuilder::from_parts(psbt, pj_param, &address, Some(amount))
-                                .build_recommended(fee_rate)?
-                                .save(&persister)?;
+                        let sender = builder.build_recommended(fee_rate)?.save(&persister)?;
 
                         (SendSession::WithReplyKey(sender), persister)
                     }
@@ -1031,6 +1045,44 @@ impl App {
                 Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(e) => Err(e.into()),
+        }
+    }
+
+    /// Fetch the post-quantum keys of a receiver from its directory: first the
+    /// directory's post-quantum OHTTP key configurations, then the key message
+    /// until the receiver has stored it. The configurations are held only
+    /// here, so another run fetches them again.
+    ///
+    /// An error means nothing was sent to the receiver. It never falls back to
+    /// classic BIP 77, since that would let a relay or the directory decide
+    /// that the session is.
+    async fn fetch_pq_keys(&self, fetch: PqConfigFetch) -> Result<ReceiverKeys> {
+        let failed = |reason: String| {
+            anyhow!("Could not fetch the receiver's post-quantum keys: {reason}. Nothing was sent.")
+        };
+        let expired = || failed("the Payjoin URI has expired".to_owned());
+        let mut fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
+            RelayOutcome::Done(fetch) => fetch,
+            RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
+            RelayOutcome::Expired => return Err(expired()),
+            RelayOutcome::Failed(never) => match never {},
+        };
+        loop {
+            fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
+                RelayOutcome::Done(OptionalTransitionOutcome::Progress(keys)) => {
+                    println!("{}", match &keys {
+                        ReceiverKeys::PostQuantum(_) => "Fetched the receiver's post-quantum keys.",
+                        ReceiverKeys::Classic =>
+                            "The receiver's post-quantum keys use an unsupported suite. Continuing without them.",
+                    });
+                    return Ok(keys);
+                }
+                RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) =>
+                    current_state,
+                RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
+                RelayOutcome::Expired => return Err(expired()),
+                RelayOutcome::Failed(e) => return Err(failed(e.to_string())),
+            };
         }
     }
 

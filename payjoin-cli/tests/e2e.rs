@@ -1535,6 +1535,66 @@ mod e2e {
         Ok(())
     }
 
+    /// A receiver that never stores its post-quantum keys keeps the sender
+    /// asking for them until the URI expires. The sender then fails without
+    /// a session.
+    #[cfg(feature = "v2")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sender_expires_without_pq_keys_v2() -> Result<(), BoxError> {
+        use payjoin::bitcoin::{Address, Network, ScriptBuf};
+        use payjoin::receive::v2::ReceiverBuilder;
+        use payjoin_test_utils::{init_tracing, InMemoryPersister, TestServices};
+
+        init_tracing();
+        let services = TestServices::initialize().await.map_err(|e| -> BoxError { e })?;
+        let temp_dir = tempdir()?;
+        let (bitcoind, _sender, _receiver) = init_bitcoind_sender_receiver(None, None)?;
+        let cert_path = temp_dir.path().join("localhost.der");
+        tokio::fs::write(&cert_path, services.cert()).await?;
+        services.wait_for_services_ready().await?;
+        let ohttp_keys = services.fetch_ohttp_keys().await?;
+        let db_path = temp_dir.path().join("sender_db");
+        let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
+
+        // A classic session stores no key message, so adding the `PQ`
+        // parameter to its URI offers keys that never arrive.
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let receiver = ReceiverBuilder::new(address, services.directory_url(), ohttp_keys)?
+            .with_amount(Amount::from_sat(RECEIVE_SATS.parse()?))
+            .with_expiration(std::time::Duration::from_secs(5))
+            .build()
+            .save(&InMemoryPersister::default())?;
+        let classic = receiver.pj_uri().to_string();
+        let bip21 = classic.replacen("-RK1", "-PQ1-RK1", 1);
+        assert_ne!(bip21, classic, "URI should have a receiver key parameter");
+
+        let send = Command::new(payjoin_cli)
+            .arg("--root-certificate")
+            .arg(&cert_path)
+            .arg("--rpchost")
+            .arg(format!("http://{}/wallet/sender", bitcoind.params.rpc_socket))
+            .arg("--cookie-file")
+            .arg(&bitcoind.params.cookie_file)
+            .arg("--db-path")
+            .arg(&db_path)
+            .arg("--ohttp-relays")
+            .arg(services.ohttp_relay_urls())
+            .arg("send")
+            .arg(&bip21)
+            .arg("--fee-rate")
+            .arg("1")
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(tokio::time::Duration::from_secs(60), send).await??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stdout}");
+        assert!(stderr.contains("the Payjoin URI has expired. Nothing was sent."), "{stderr}");
+        assert!(!stdout.contains("Session established"), "{stdout}");
+
+        Ok(())
+    }
+
     /// When every relay fails, the receiver stops without an error and tells
     /// the user to resume later, and the session resumes from where it was.
     #[cfg(feature = "v2")]

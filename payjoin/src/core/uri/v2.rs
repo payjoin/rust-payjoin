@@ -719,4 +719,54 @@ mod tests {
         let url_only_rk1 = Url::parse("https://example.com/TXJCGKTKXLUUZ#RK1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC").unwrap();
         assert!(matches!(PjParam::parse(url_only_rk1), Err(PjParseError::NotV2)));
     }
+
+    #[test]
+    fn test_pq_param_round_trip() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI offering PQ should parse");
+        assert_eq!(pj_param.pq(), Some(Ok(())));
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
+
+        let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=0.01\
+                   &pjos=0&pj=HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   %23EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let pjuri = Uri::try_from(uri).unwrap().assume_checked().check_pj_supported().unwrap();
+        assert_eq!(
+            pjuri.extras().pj_param().to_string(),
+            format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")
+        );
+    }
+
+    #[test]
+    fn test_pq_param_absent() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI without PQ should parse");
+        assert_eq!(pj_param.pq(), None);
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
+    }
+
+    #[test]
+    fn test_with_pq() {
+        let url = Url::parse("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   #EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
+        .unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI without PQ should parse").with_pq();
+        assert_eq!(pj_param.pq(), Some(Ok(())));
+        assert_eq!(
+            pj_param.endpoint().fragment(),
+            Some("EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
+        );
+    }
+
+    #[test]
+    fn test_pq_param_with_value() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1QQQQ-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param =
+            PjParam::parse(url).expect("a PQ parameter with a value should not fail parsing");
+        assert_eq!(pj_param.pq(), Some(Err(InvalidPqParam)));
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
+    }
 }

@@ -160,7 +160,6 @@ pub(crate) fn seal_key_message(
 }
 
 /// The receiver keys a sender recovered from a key message and checked against `RK`.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct OpenedKeyMessage {
     pub(crate) ek: [u8; EK_BYTES],
@@ -175,7 +174,6 @@ pub(crate) struct OpenedKeyMessage {
 /// KEM or an OHTTP KEM this implementation doesn't implement. Only the receiver could have
 /// committed to them, so the sender proceeds with classic BIP 77, which receivers accept while
 /// they migrate.
-#[allow(dead_code)]
 pub(crate) fn open_key_message(
     message: &[u8],
     receiver_key: &HpkePublicKey,

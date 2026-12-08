@@ -143,7 +143,6 @@ impl PjParam {
     /// Whether the URI offers the post-quantum layer, which it does whenever it has a `PQ`
     /// parameter. Data after the parameter's separator does not withdraw the offer: reading such
     /// a URI as classical would let a later receiver's offer be silently downgraded.
-    #[allow(dead_code)]
     pub(crate) fn pq(&self) -> bool { self.pq.is_some() }
 
     /// The receiver's ephemeral public key. This field is accessible outside of

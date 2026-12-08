@@ -141,7 +141,6 @@ impl PjParam {
 
     /// Whether the URI offers the post-quantum layer: `None` without a `PQ` parameter, and an
     /// error if the parameter has a value, since the flag has none.
-    #[allow(dead_code)]
     pub(crate) fn pq(&self) -> Option<Result<(), InvalidPqParam>> {
         self.pq.as_deref().map(|raw| if raw == PQ_FLAG { Ok(()) } else { Err(InvalidPqParam) })
     }

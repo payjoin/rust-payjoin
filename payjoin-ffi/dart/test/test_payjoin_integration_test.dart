@@ -538,9 +538,11 @@ Future<void> run_integration_v2_to_v2(
   // Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
   var pj_uri = session.pjUri();
   var psbt = build_sweep_psbt(sender, pj_uri);
-  payjoin.WithReplyKey req_ctx = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
+  var initial_sender = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
       .buildRecommended(minFeeRateSatPerKwu: 1000)
       .save(persister: sender_persister);
+  payjoin.WithReplyKey req_ctx =
+      (initial_sender as payjoin.WithReplyKeyInitialSender).inner;
   payjoin.RequestOhttpContext request = req_ctx.createV2PostRequest(
     ohttpRelay: ohttp_relay,
   );

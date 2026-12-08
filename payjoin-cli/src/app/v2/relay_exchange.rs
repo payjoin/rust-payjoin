@@ -6,6 +6,7 @@
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
 //! a transient rejection so the request can be retried.
+use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
@@ -14,8 +15,8 @@ use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PublishingPqKey,
     Receiver, UncheckedOriginalPayload,
 };
-use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
-use payjoin::OhttpResponse;
+use payjoin::send::v2::{FetchingPqKeys, PollingForProposal, Sender, WithReplyKey};
+use payjoin::{DirectoryPqKeyConfig, OhttpResponse};
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -183,6 +184,82 @@ macro_rules! impl_relay_exchange {
             }
         }
     };
+}
+
+/// A sender asking the directory for its post-quantum OHTTP key
+/// configurations, the first step of fetching the receiver's keys. Nothing
+/// is persisted: the configurations are held for the second step only.
+pub(crate) struct DirectoryPqKeyConfigQuery(pub(crate) Sender<FetchingPqKeys>);
+
+impl RelayExchange for DirectoryPqKeyConfigQuery {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = (Sender<FetchingPqKeys>, DirectoryPqKeyConfig);
+    type Error = Infallible;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_directory_pq_key_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Infallible> {
+        match self.0.process_directory_pq_key_config_response(body, ctx) {
+            Ok(directory) => Processed::Done((self.0, directory)),
+            Err(e) if e.is_ohttp_decapsulation_failure() =>
+                Processed::DecapsulationFailure(self, e.to_string()),
+            Err(e) => Processed::Transient(self, e.to_string()),
+        }
+    }
+}
+
+/// A sender asking for the receiver's key message, nested inside the
+/// directory's post-quantum configuration, the second step of fetching the
+/// receiver's keys.
+pub(crate) struct PqKeyQuery<'a>(
+    pub(crate) Sender<FetchingPqKeys>,
+    pub(crate) &'a DirectoryPqKeyConfig,
+);
+
+impl RelayExchange for PqKeyQuery<'_> {
+    type Persister = SenderPersister;
+    type Ctx = OhttpResponse;
+    type Output = OptionalTransitionOutcome<Sender<WithReplyKey>, Sender<FetchingPqKeys>>;
+    type Error = PersistedError<
+        payjoin::send::v2::DecapsulationError,
+        crate::db::error::Error,
+        (),
+        Sender<FetchingPqKeys>,
+    >;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_pq_key_request(relay, self.1).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        persister: &SenderPersister,
+    ) -> Processed<Self, Self::Output, Self::Error> {
+        let PqKeyQuery(sender, directory) = self;
+        let processed: Processed<Sender<FetchingPqKeys>, _, _> =
+            sender.process_pq_key_response(body, ctx, directory).save(persister).into();
+        match processed {
+            Processed::Done(outcome) => Processed::Done(outcome),
+            Processed::DecapsulationFailure(sender, message) =>
+                Processed::DecapsulationFailure(PqKeyQuery(sender, directory), message),
+            Processed::Transient(sender, message) =>
+                Processed::Transient(PqKeyQuery(sender, directory), message),
+            Processed::Fatal(e) => Processed::Fatal(e),
+            Processed::Storage(e) => Processed::Storage(e),
+        }
+    }
 }
 
 impl_relay_exchange!(

@@ -561,6 +561,34 @@ impl<'de> serde::Deserialize<'de> for PqOhttpKeys {
     }
 }
 
+/// The post-quantum OHTTP key configurations a directory lists, in list order, never empty.
+///
+/// A sender whose session follows BIP 77's post-quantum layer gets it from
+/// [`Sender<FetchingPqKeys>::process_directory_pq_key_config_response`](crate::send::v2::Sender::process_directory_pq_key_config_response)
+/// and passes it to the requests for the receiver's key message. Only this crate makes one, from
+/// a directory's response.
+pub struct DirectoryPqKeyConfig {
+    first: PqOhttpKeys,
+    rest: Vec<PqOhttpKeys>,
+}
+
+impl DirectoryPqKeyConfig {
+    /// The configurations of `listed`, or `None` if it has none.
+    pub(crate) fn from_listed(listed: Vec<PqOhttpKeys>) -> Option<Self> {
+        let mut listed = listed.into_iter();
+        let first = listed.next()?;
+        Some(Self { first, rest: listed.collect() })
+    }
+
+    /// The first listed configuration, the one the directory names for new sessions.
+    pub(crate) fn first(&self) -> &PqOhttpKeys { &self.first }
+
+    /// Every listed configuration, in list order.
+    pub(crate) fn listed(&self) -> Vec<PqOhttpKeys> {
+        std::iter::once(&self.first).chain(&self.rest).cloned().collect()
+    }
+}
+
 /// An opaque OHTTP client context.
 ///
 /// Returned alongside the [`Request`](crate::Request) by a `create_*_request`
@@ -1088,6 +1116,24 @@ pub(crate) mod test {
         let response = outer_server.encapsulate(&outer_response).unwrap();
         assert_eq!(response.len(), NESTED_RESPONSE_BYTES);
         (inner_request, response)
+    }
+
+    /// Open a classic `request` at `server` and answer it with `status` and `body`. Returns the
+    /// BHTTP request and the encapsulated response.
+    pub(crate) fn answer_classic(
+        server: &ohttp::Server,
+        request: &[u8],
+        status: u16,
+        body: &[u8],
+    ) -> (bhttp::Message, Vec<u8>) {
+        assert_eq!(request.len(), ENCAPSULATED_MESSAGE_BYTES);
+        let (bhttp_request, server_response) = server.decapsulate(request).unwrap();
+        let bhttp_request =
+            bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&bhttp_request)).unwrap();
+        let response = bhttp_response(status, None, body, ENCAPSULATED_MESSAGE_BYTES - 32 - N_T);
+        let response = server_response.encapsulate(&response).unwrap();
+        assert_eq!(response.len(), ENCAPSULATED_MESSAGE_BYTES);
+        (bhttp_request, response)
     }
 
     /// Encapsulate a nested GET of a mailbox and have the gateway answer it.

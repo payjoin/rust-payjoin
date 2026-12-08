@@ -380,6 +380,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                 SenderBuilder(psbt, pj_uri)
                 .build_recommended(1000)
                 .save(sender_persister)
+                .inner
             )
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(
                 ohttp_relay

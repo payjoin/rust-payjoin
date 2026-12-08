@@ -243,9 +243,10 @@ public class CancelTests
 
         var senderPersister = new InMemorySenderPersister();
         var psbt = PayjoinMethods.OriginalPsbt();
-        var withReplyKey = new SenderBuilder(psbt, uri)
+        var initialSender = new SenderBuilder(psbt, uri)
             .BuildRecommended(1000)
             .Save(senderPersister);
+        var withReplyKey = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = cancelTransition.Save(senderPersister);
         Assert.NotNull(pendingFallback);
@@ -274,9 +275,10 @@ public class CancelTests
 
         var senderPersister = new InMemorySenderPersisterAsync();
         var psbt = PayjoinMethods.OriginalPsbt();
-        var withReplyKey = await new SenderBuilder(psbt, uri)
+        var initialSender = await new SenderBuilder(psbt, uri)
             .BuildRecommended(1000)
             .SaveAsync(senderPersister);
+        var withReplyKey = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = await cancelTransition.SaveAsync(senderPersister);
         Assert.NotNull(pendingFallback);

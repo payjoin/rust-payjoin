@@ -239,9 +239,11 @@ void main() {
 
       var sender_persister = InMemorySenderPersister();
       var psbt = payjoin.originalPsbt();
-      var withReplyKey = payjoin.SenderBuilder(psbt: psbt, uri: uri)
+      var initialSender = payjoin.SenderBuilder(psbt: psbt, uri: uri)
           .buildRecommended(minFeeRateSatPerKwu: 1000)
           .save(persister: sender_persister);
+      var withReplyKey =
+          (initialSender as payjoin.WithReplyKeyInitialSender).inner;
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = cancelTransition.save(persister: sender_persister);
       expect(pendingFallback, isNotNull);
@@ -282,9 +284,11 @@ void main() {
 
       var sender_persister = InMemorySenderPersisterAsync();
       var psbt = payjoin.originalPsbt();
-      var withReplyKey = await payjoin.SenderBuilder(psbt: psbt, uri: uri)
+      var initialSender = await payjoin.SenderBuilder(psbt: psbt, uri: uri)
           .buildRecommended(minFeeRateSatPerKwu: 1000)
           .saveAsync(persister: sender_persister);
+      var withReplyKey =
+          (initialSender as payjoin.WithReplyKeyInitialSender).inner;
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = await cancelTransition.saveAsync(
         persister: sender_persister,

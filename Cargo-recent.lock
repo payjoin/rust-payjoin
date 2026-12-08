@@ -578,9 +578,8 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-hpke"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b82f6af50f93d6dcda676e622840c128044cd0ba7771aab00aed5fa8208adee3"
+version = "0.20.1"
+source = "git+https://github.com/payjoin/bitcoin-hpke?rev=56266619ea706cd87e644b77b2c38a1c6eca907c#56266619ea706cd87e644b77b2c38a1c6eca907c"
 dependencies = [
  "aead",
  "bitcoin_hashes",
@@ -610,8 +609,7 @@ dependencies = [
 [[package]]
 name = "bitcoin-ohttp"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea931154237aee3527fc6bc529cf2c8e3b045f81044ee2215b760df2a722c38b"
+source = "git+https://github.com/DanGould/ohttp?rev=a9ab4c1de2f5796470ee31f8372f396ce440836d#a9ab4c1de2f5796470ee31f8372f396ce440836d"
 dependencies = [
  "bitcoin-hpke",
  "bitcoin_hashes",
@@ -3853,7 +3851,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

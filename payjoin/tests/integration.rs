@@ -1239,6 +1239,779 @@ mod integration {
             Ok(payjoin)
         }
 
+        /// BIP 77's post-quantum layer, end to end.
+        mod pq {
+            use std::path::Path;
+            use std::sync::Mutex;
+
+            use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
+            use hpke::{Deserializable, Kem as _, Serializable};
+            use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
+            use payjoin::receive::v2::{Initialized, PqKeyPostStep};
+            use payjoin::send::v2::{
+                DecapsulationError, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, SendSession,
+            };
+            use payjoin::PjParam;
+            use payjoin_test_utils::rfc9458;
+
+            use super::*;
+
+            const PQ_REQUEST_BYTES: usize = payjoin::directory::PQ_ENCAPSULATED_REQUEST_BYTES;
+            const PQ_RESPONSE_BYTES: usize = payjoin::directory::PQ_ENCAPSULATED_RESPONSE_BYTES;
+
+            /// Every request a client sent through the relay and the response it got back:
+            /// exactly the bytes the relay sees.
+            #[derive(Default)]
+            struct Wire(Mutex<Vec<(Vec<u8>, Vec<u8>)>>);
+
+            impl Wire {
+                fn exchanges(&self) -> Vec<(Vec<u8>, Vec<u8>)> { self.0.lock().unwrap().clone() }
+            }
+
+            async fn exchange(
+                services: &TestServices,
+                req: Request,
+                wire: &Wire,
+            ) -> Result<Vec<u8>, BoxError> {
+                let response = services
+                    .http_agent()
+                    .post(req.url)
+                    .header("Content-Type", req.content_type)
+                    .body(req.body.clone())
+                    .send()
+                    .await?;
+                assert!(response.status().is_success(), "error response: {}", response.status());
+                let body = response.bytes().await?.to_vec();
+                wire.0.lock().unwrap().push((req.body, body.clone()));
+                Ok(body)
+            }
+
+            /// A receiver session that offers the post-quantum layer. Its key message is stored at
+            /// the directory before the session exists.
+            async fn pq_receiver(
+                services: &TestServices,
+                wallet: &bitcoind::Client,
+                persister: &InMemoryPersister<payjoin::receive::v2::SessionEvent>,
+                wire: &Wire,
+            ) -> Result<Receiver<Initialized>, BoxError> {
+                let relay = services.ohttp_relay_url();
+                let builder = ReceiverBuilder::new(
+                    wallet.new_address()?,
+                    services.directory_url().as_str(),
+                    services.fetch_ohttp_keys().await?,
+                )?;
+                let (req, ctx) = builder.create_pq_config_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                let pq_ohttp_keys = builder
+                    .process_pq_config_response(&res, ctx)?
+                    .expect("the test directory serves a post-quantum key");
+                let builder = builder.with_post_quantum(pq_ohttp_keys);
+                let (req, ctx) = builder.create_key_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                let receiver = match builder.process_key_response(&res, ctx)? {
+                    PqKeyPostStep::Stored(initialized) => initialized.save(persister)?,
+                    PqKeyPostStep::Retry(_, e) => return Err(e.into()),
+                };
+                assert!(receiver.pj_uri().to_string().contains("-PQ1"));
+                Ok(receiver)
+            }
+
+            /// The first step of fetching the keys `pj_uri` offers, or `None` if it offers none.
+            fn pq_config_fetch(pj_uri: &PjUri) -> Option<PqConfigFetch> {
+                match pj_uri.extras().pj_param() {
+                    PjParam::V2(pj_param) => PqConfigFetch::new(pj_param),
+                    _ => panic!("the URI is a BIP 77 URI"),
+                }
+            }
+
+            /// Fetch the post-quantum OHTTP key configurations the directory lists, to get the
+            /// second step of fetching the keys `pj_uri` offers.
+            async fn pq_key_fetch(
+                services: &TestServices,
+                pj_uri: &PjUri,
+                wire: &Wire,
+            ) -> Result<PqKeyFetch, BoxError> {
+                let fetch = pq_config_fetch(pj_uri).expect("the URI offers the layer");
+                let (req, ctx) = fetch.create_request(services.ohttp_relay_url().as_str())?;
+                let res = exchange(services, req, wire).await?;
+                Ok(fetch.process_response(&res, ctx)?)
+            }
+
+            /// Ask for the receiver's key message, which is in the key mailbox whenever a URI
+            /// exists. The inner error is a fatal one.
+            async fn fetch_pq_keys(
+                services: &TestServices,
+                fetch: &PqKeyFetch,
+                wire: &Wire,
+            ) -> Result<Result<PqKeys, DecapsulationError>, BoxError> {
+                let (req, ctx) = fetch.create_request(services.ohttp_relay_url().as_str())?;
+                let res = exchange(services, req, wire).await?;
+                match fetch.process_response(&res, ctx) {
+                    Ok(PqKeyFetchStep::Ready(keys)) => Ok(Ok(keys)),
+                    Ok(other) => panic!("the key message should be in the mailbox, got {other:?}"),
+                    Err(e) => Ok(Err(e)),
+                }
+            }
+
+            fn parse_pj_uri(uri: &PjUri) -> Result<PjUri, BoxError> {
+                Ok(Uri::from_str(&uri.to_string())
+                    .map_err(|e| e.to_string())?
+                    .assume_checked()
+                    .check_pj_supported()
+                    .map_err(|e| e.to_string())?)
+            }
+
+            /// One BIP 77 session from an existing receiver to a payjoin broadcast.
+            #[allow(clippy::too_many_arguments)]
+            async fn finish_session(
+                services: &TestServices,
+                session: Receiver<Initialized>,
+                receiver: &bitcoind::Client,
+                sender: &bitcoind::Client,
+                recv_persister: &InMemoryPersister<payjoin::receive::v2::SessionEvent>,
+                send_persister: &InMemoryPersister<payjoin::send::v2::SessionEvent>,
+                asks_for_pq: bool,
+                wire: &Wire,
+            ) -> Result<Transaction, BoxError> {
+                let relay = services.ohttp_relay_url();
+                let pj_uri = parse_pj_uri(&session.pj_uri())?;
+                let mut pq_keys = None;
+                if asks_for_pq {
+                    // A sender stopped after the first step has persisted nothing of it, so it
+                    // starts again at the first step.
+                    pq_key_fetch(services, &pj_uri, wire).await?;
+                    let fetch = pq_key_fetch(services, &pj_uri, wire).await?;
+                    pq_keys = Some(fetch_pq_keys(services, &fetch, wire).await??);
+                }
+                let psbt = build_sweep_psbt(sender, &pj_uri)?;
+                let mut builder = sender_builder(psbt, &pj_uri);
+                if let Some(pq_keys) = pq_keys {
+                    builder = builder.with_pq_keys(pq_keys)?;
+                }
+                let req_ctx =
+                    builder.build_recommended(FeeRate::BROADCAST_MIN)?.save(send_persister)?;
+                // A sender resumed from its event log before it posts Message A is the same sender.
+                match replay_sender_event_log(send_persister)?.0 {
+                    SendSession::WithReplyKey(resumed) => assert_eq!(resumed, req_ctx),
+                    other => panic!("unexpected sender state {other:?}"),
+                }
+                let (req, ctx) = req_ctx.create_v2_post_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                let send_ctx = req_ctx.process_response(&res, ctx).save(send_persister)?;
+
+                let (req, ctx) = session.create_poll_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                let proposal = match session.process_response(&res, ctx).save(recv_persister)? {
+                    OptionalTransitionOutcome::Progress(proposal) => proposal,
+                    _ => panic!("the Original PSBT should be in the mailbox"),
+                };
+                // A receiver resumed from its event log, as after a restart, must be the same
+                // receiver, so its replies still take the form the sender's Message A did.
+                match replay_receiver_event_log(recv_persister)?.0 {
+                    ReceiveSession::UncheckedOriginalPayload(replayed) =>
+                        assert_eq!(replayed, proposal),
+                    other => panic!("unexpected receiver state {other:?}"),
+                };
+                let payjoin_proposal =
+                    handle_directory_proposal(receiver, proposal, recv_persister, None)?;
+                let (req, ctx) = payjoin_proposal.create_post_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                payjoin_proposal.process_response(&res, ctx).save(recv_persister)?;
+
+                let (req, ctx) = send_ctx.create_poll_request(relay.as_str())?;
+                let res = exchange(services, req, wire).await?;
+                let psbt = match send_ctx.process_response(&res, ctx).save(send_persister)? {
+                    OptionalTransitionOutcome::Progress(psbt) => psbt,
+                    _ => panic!("the Payjoin proposal should be in the mailbox"),
+                };
+                let tx = extract_pj_tx(sender, psbt)?;
+                sender.send_raw_transaction(&tx)?;
+                Ok(tx)
+            }
+
+            fn assert_confirms(
+                bitcoind: &bitcoind::BitcoinD,
+                wallet: &bitcoind::Client,
+                tx: &Transaction,
+            ) -> Result<(), BoxError> {
+                bitcoind.client.generate_to_address(1, &wallet.new_address()?)?;
+                let info: serde_json::Value =
+                    wallet.call("gettransaction", &[json!(tx.compute_txid().to_string())])?;
+                assert!(info["confirmations"].as_i64().unwrap_or_default() >= 1, "{info}");
+                Ok(())
+            }
+
+            /// The keys of a session as its persisted events hold them.
+            fn json_key(events: &serde_json::Value, path: &[&str]) -> Vec<u8> {
+                let mut value = events;
+                for p in path {
+                    value = &value[p];
+                }
+                value
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{path:?} in {events}"))
+                    .iter()
+                    .map(|b| b.as_u64().unwrap() as u8)
+                    .collect()
+            }
+
+            /// The secp256k1 secrets of a session, everything a later secp256k1 break hands
+            /// an attacker who recorded it.
+            struct Secrets {
+                directory_sk: Vec<u8>,
+                receiver_sk: Vec<u8>,
+                receiver_pk: Vec<u8>,
+                reply_sk: Vec<u8>,
+            }
+
+            impl Secrets {
+                fn collect(
+                    services: &TestServices,
+                    recv_persister: &InMemoryPersister<payjoin::receive::v2::SessionEvent>,
+                    send_persister: &InMemoryPersister<payjoin::send::v2::SessionEvent>,
+                ) -> Result<Self, BoxError> {
+                    let recv = serde_json::to_value(recv_persister.load()?.collect::<Vec<_>>())?;
+                    let send = serde_json::to_value(send_persister.load()?.collect::<Vec<_>>())?;
+                    let receiver_key = &recv[0]["Created"]["receiver_key"];
+                    Ok(Self {
+                        directory_sk: Self::directory_sk(services)?,
+                        receiver_sk: json_key(&receiver_key[0], &[]),
+                        receiver_pk: json_key(&receiver_key[1], &[]),
+                        reply_sk: json_key(&send[0]["Created"]["reply_key"], &[]),
+                    })
+                }
+
+                fn directory_sk(services: &TestServices) -> Result<Vec<u8>, BoxError> {
+                    let ikm = std::fs::read(
+                        services.directory_storage().join("ohttp-keys").join("1.ikm"),
+                    )?;
+                    Ok(hpke::kem::SecpK256HkdfSha256::derive_keypair(&ikm).0.to_bytes().to_vec())
+                }
+            }
+
+            fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+                let mut engine = HmacEngine::<sha256::Hash>::new(salt);
+                engine.input(ikm);
+                Hmac::from_engine(engine).to_byte_array()
+            }
+
+            fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+                let mut engine = HmacEngine::<sha256::Hash>::new(prk);
+                engine.input(info);
+                engine.input(&[1]);
+                Hmac::from_engine(engine).to_byte_array()[..len].to_vec()
+            }
+
+            type SecpKem = hpke::kem::SecpK256HkdfSha256;
+            type Aead = hpke::aead::ChaCha20Poly1305;
+            type Kdf = hpke::kdf::HkdfSha256;
+
+            /// Open the secp256k1 HPKE layer of a BIP 77 message: Message A (Base mode), classic
+            /// or post-quantum, or a classic Message B (Auth mode). A post-quantum Message B is
+            /// AuthPSK with a PSK from Message A's inner layer, which secp256k1 secrets don't open.
+            fn open_message(secrets: &Secrets, msg: &[u8]) -> Vec<Vec<u8>> {
+                use bitcoin::secp256k1::ellswift::ElligatorSwift;
+                let Some((enc, ct)) = msg.split_at_checked(64) else { return vec![] };
+                let enc = bitcoin::secp256k1::PublicKey::from_ellswift(ElligatorSwift::from_array(
+                    enc.try_into().unwrap(),
+                ));
+                let Ok(enc) =
+                    <SecpKem as hpke::Kem>::EncappedKey::from_bytes(&enc.serialize_uncompressed())
+                else {
+                    return vec![];
+                };
+                let receiver_sk =
+                    <SecpKem as hpke::Kem>::PrivateKey::from_bytes(&secrets.receiver_sk).unwrap();
+                let reply_sk =
+                    <SecpKem as hpke::Kem>::PrivateKey::from_bytes(&secrets.reply_sk).unwrap();
+                let receiver_pk = <SecpKem as hpke::Kem>::PublicKey::from_bytes(
+                    &bitcoin::secp256k1::PublicKey::from_slice(&secrets.receiver_pk)
+                        .unwrap()
+                        .serialize_uncompressed(),
+                )
+                .unwrap();
+                let mut opened = vec![];
+                for info in [&b"PjV2MsgA"[..], b"PjV2PqMsgA"] {
+                    if let Ok(mut ctx) = hpke::setup_receiver::<Aead, Kdf, SecpKem>(
+                        &hpke::OpModeR::Base,
+                        &receiver_sk,
+                        &enc,
+                        info,
+                    ) {
+                        opened.extend(ctx.open(ct, &[]).ok());
+                    }
+                }
+                if let Ok(mut ctx) = hpke::setup_receiver::<Aead, Kdf, SecpKem>(
+                    &hpke::OpModeR::Auth(receiver_pk),
+                    &reply_sk,
+                    &enc,
+                    b"PjV2MsgB",
+                ) {
+                    opened.extend(ctx.open(ct, &[]).ok());
+                }
+                opened
+            }
+
+            /// Everything someone holding `secrets` can read from the relay's records and the
+            /// directory's stored messages.
+            struct Harvest {
+                /// Plaintext recovered from the relay's records.
+                wire: Vec<Vec<u8>>,
+                /// Plaintext recovered from the messages the directory stored.
+                stored: Vec<Vec<u8>>,
+            }
+
+            fn harvest(wire: &Wire, storage: &Path, secrets: &Secrets) -> Harvest {
+                let mut recovered = Vec::new();
+                for (req, res) in wire.exchanges() {
+                    let Some((bhttp, secret)) =
+                        rfc9458::open_secp256k1_request(&secrets.directory_sk, &req)
+                    else {
+                        continue;
+                    };
+                    recovered.push(bhttp.clone());
+                    let mut cursor = std::io::Cursor::new(&bhttp);
+                    if let Ok(request) = bhttp::Message::read_bhttp(&mut cursor) {
+                        if let Some((inner, _)) = rfc9458::open_secp256k1_request(
+                            &secrets.directory_sk,
+                            request.content(),
+                        ) {
+                            recovered.push(inner);
+                        }
+                        recovered.extend(open_message(secrets, request.content()));
+                    }
+                    if let Some(response) = rfc9458::open_response(&secret, &res) {
+                        let mut cursor = std::io::Cursor::new(&response);
+                        if let Ok(response) = bhttp::Message::read_bhttp(&mut cursor) {
+                            recovered.extend(open_message(secrets, response.content()));
+                        }
+                        recovered.push(response);
+                    }
+                }
+
+                let mut stored = Vec::new();
+                for entry in walk(storage) {
+                    let Some(xor) =
+                        entry.parent().and_then(|d| std::fs::read(d.join("xor.dat")).ok())
+                    else {
+                        continue;
+                    };
+                    let name = entry.file_name().unwrap().to_string_lossy().to_string();
+                    if ShortId::from_str(&name).is_err() {
+                        continue;
+                    }
+                    let mut payload = std::fs::read(&entry).unwrap();
+                    for (byte, pattern) in payload.iter_mut().zip(xor.iter().cycle()) {
+                        *byte ^= pattern;
+                    }
+                    stored.extend(open_message(secrets, &payload));
+                    stored.push(payload);
+                }
+                Harvest { wire: recovered, stored }
+            }
+
+            fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+                let mut files = Vec::new();
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        files.extend(walk(&path));
+                    } else {
+                        files.push(path);
+                    }
+                }
+                files
+            }
+
+            fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+                haystack.windows(needle.len()).any(|w| w == needle)
+            }
+
+            /// Whether any plaintext holds a PSBT, base64 or binary.
+            fn has_psbt(plaintexts: &[Vec<u8>]) -> bool {
+                plaintexts.iter().any(|p| contains(p, b"cHNidP8") || contains(p, b"psbt\xff"))
+            }
+
+            fn has_any(plaintexts: &[Vec<u8>], needles: &[String]) -> bool {
+                plaintexts.iter().any(|p| needles.iter().any(|n| contains(p, n.as_bytes())))
+            }
+
+            /// The receiver key `RK` in a Payjoin URI, compressed.
+            fn receiver_key(pj_uri: &PjUri) -> Vec<u8> {
+                let uri = pj_uri.to_string().replace("%23", "#");
+                let param = uri
+                    .split('#')
+                    .nth(1)
+                    .and_then(|f| f.split(['-', '&']).find(|p| p.starts_with("RK1")))
+                    .expect("a BIP 77 URI has a receiver key");
+                CheckedHrpstring::new::<NoChecksum>(param).unwrap().byte_iter().collect()
+            }
+
+            /// BIP 77's key mailbox: `HKDF-Expand(HKDF-Extract("", RK), "PjV2PqKeyMailbox", 8)`.
+            fn key_mailbox(receiver_key: &[u8]) -> ShortId {
+                let prk = hkdf_extract(&[], receiver_key);
+                ShortId(hkdf_expand(&prk, b"PjV2PqKeyMailbox", 8).try_into().unwrap())
+            }
+
+            fn reply_pk(secrets: &Secrets) -> Vec<u8> {
+                let reply_sk =
+                    bitcoin::secp256k1::SecretKey::from_slice(&secrets.reply_sk).unwrap();
+                reply_sk.public_key(&bitcoin::secp256k1::Secp256k1::new()).serialize().to_vec()
+            }
+
+            /// The mailbox IDs of a session: the receiver's, the sender's reply mailbox and,
+            /// for a post-quantum session, the key mailbox.
+            fn mailbox_ids(pj_uri: &PjUri, secrets: &Secrets) -> Vec<String> {
+                let receiver_pk =
+                    bitcoin::secp256k1::PublicKey::from_slice(&secrets.receiver_pk).unwrap();
+                let receiver = ShortId::from(sha256::Hash::hash(&receiver_pk.serialize()));
+                let reply = ShortId::from(sha256::Hash::hash(&reply_pk(secrets)));
+                let mut ids = vec![receiver.to_string(), reply.to_string()];
+                if pj_uri.to_string().contains("-PQ1") {
+                    ids.push(key_mailbox(&receiver_key(pj_uri)).to_string());
+                }
+                ids
+            }
+
+            /// J1: a post-quantum receiver and sender complete a payjoin, and nothing in the
+            /// relay's records opens with every secp256k1 secret of the session. The same
+            /// procedure run on a classic session recovers mailbox IDs and PSBTs.
+            #[tokio::test]
+            async fn pq_receiver_pq_sender() -> Result<(), BoxSendSyncError> {
+                init_tracing();
+                let mut services = TestServices::initialize().await?;
+                let (bitcoind, senders, receiver) =
+                    payjoin_test_utils::init_bitcoind_multi_sender_single_receiver(2)
+                        .map_err(|e| e.to_string())?;
+                let result = tokio::select!(
+                    err = services.take_ohttp_relay_handle() => panic!("Ohttp relay exited early: {:?}", err),
+                    err = services.take_directory_handle() => panic!("Directory server exited early: {:?}", err),
+                    res = async {
+                        services.wait_for_services_ready().await?;
+                        let pq = run(&services, &receiver, &senders[0], true).await?;
+                        // Confirm the first payjoin so the receiver has a coin to contribute.
+                        bitcoind.client.generate_to_address(1, &receiver.new_address()?)?;
+                        let classic = run(&services, &receiver, &senders[1], false).await?;
+                        Ok::<_, BoxError>((pq, classic))
+                    } => res
+                );
+                let (
+                    (pq_tx, pq_wire, pq_secrets, pq_ids),
+                    (classic_tx, classic_wire, classic_secrets, classic_ids),
+                ) = result.map_err(|e| e.to_string())?;
+                assert_confirms(&bitcoind, &receiver, &pq_tx).map_err(|e| e.to_string())?;
+                assert_confirms(&bitcoind, &receiver, &classic_tx).map_err(|e| e.to_string())?;
+
+                // Only the key configuration list requests are classic: the receiver's, and the
+                // sender's before and after it starts over. Every other request and response is
+                // nested, and exactly the nested sizes.
+                let exchanges = pq_wire.exchanges();
+                let classic: Vec<_> = exchanges
+                    .iter()
+                    .filter(|(req, _)| req.len() == ENCAPSULATED_MESSAGE_BYTES)
+                    .collect();
+                assert_eq!(classic.len(), 3);
+                for (req, res) in &classic {
+                    let (bhttp, ..) =
+                        rfc9458::open_secp256k1_request(&pq_secrets.directory_sk, req).unwrap();
+                    assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
+                    assert_eq!(res.len(), ENCAPSULATED_MESSAGE_BYTES);
+                }
+                for (req, res) in
+                    exchanges.iter().filter(|(req, _)| req.len() != ENCAPSULATED_MESSAGE_BYTES)
+                {
+                    assert_eq!(req.len(), PQ_REQUEST_BYTES);
+                    assert_eq!(res.len(), PQ_RESPONSE_BYTES);
+                }
+
+                let storage = services.directory_storage();
+                let pq_harvest = harvest(&pq_wire, storage, &pq_secrets);
+                assert!(!pq_harvest.wire.is_empty(), "the outer layer opens");
+                assert!(!has_any(&pq_harvest.wire, &pq_ids), "a mailbox ID leaked");
+                assert!(!has_psbt(&pq_harvest.wire), "a PSBT leaked from the relay's records");
+                assert!(!has_psbt(&pq_harvest.stored), "a PSBT leaked from stored messages");
+                let pq_reply_pk = reply_pk(&pq_secrets);
+                assert!(
+                    !pq_harvest
+                        .wire
+                        .iter()
+                        .chain(&pq_harvest.stored)
+                        .any(|p| contains(p, &pq_reply_pk)),
+                    "the reply key leaked, and with it the sender's mailbox"
+                );
+
+                let classic_harvest = harvest(&classic_wire, storage, &classic_secrets);
+                assert!(has_any(&classic_harvest.wire, &classic_ids));
+                assert!(has_psbt(&classic_harvest.wire));
+                assert!(has_psbt(&classic_harvest.stored));
+                let classic_reply_pk = reply_pk(&classic_secrets);
+                assert!(classic_harvest.wire.iter().any(|p| contains(p, &classic_reply_pk)));
+                Ok(())
+            }
+
+            type Run = (Transaction, Wire, Secrets, Vec<String>);
+
+            async fn run(
+                services: &TestServices,
+                receiver: &bitcoind::Client,
+                sender: &bitcoind::Client,
+                pq: bool,
+            ) -> Result<Run, BoxError> {
+                let wire = Wire::default();
+                let recv_persister = InMemoryPersister::default();
+                let send_persister = InMemoryPersister::default();
+                let session = if pq {
+                    pq_receiver(services, receiver, &recv_persister, &wire).await?
+                } else {
+                    ReceiverBuilder::new(
+                        receiver.new_address()?,
+                        services.directory_url().as_str(),
+                        services.fetch_ohttp_keys().await?,
+                    )?
+                    .build()
+                    .save(&recv_persister)?
+                };
+                let pj_uri = parse_pj_uri(&session.pj_uri())?;
+                let tx = finish_session(
+                    services,
+                    session,
+                    receiver,
+                    sender,
+                    &recv_persister,
+                    &send_persister,
+                    pq,
+                    &wire,
+                )
+                .await?;
+                let secrets = Secrets::collect(services, &recv_persister, &send_persister)?;
+                let ids = mailbox_ids(&pj_uri, &secrets);
+                Ok((tx, wire, secrets, ids))
+            }
+
+            /// J2: a post-quantum receiver completes a payjoin with a sender that doesn't
+            /// ask for the layer, over classic encryption.
+            #[tokio::test]
+            async fn pq_receiver_classic_sender() -> Result<(), BoxSendSyncError> {
+                init_tracing();
+                let mut services = TestServices::initialize().await?;
+                let (bitcoind, sender, receiver) =
+                    init_bitcoind_sender_receiver(None, None).map_err(|e| e.to_string())?;
+                let result = tokio::select!(
+                    err = services.take_ohttp_relay_handle() => panic!("Ohttp relay exited early: {:?}", err),
+                    err = services.take_directory_handle() => panic!("Directory server exited early: {:?}", err),
+                    res = async {
+                        services.wait_for_services_ready().await?;
+                        let wire = Wire::default();
+                        let recv_persister = InMemoryPersister::default();
+                        let send_persister = InMemoryPersister::default();
+                        let session = pq_receiver(&services, &receiver, &recv_persister, &wire).await?;
+                        let offered = wire.exchanges().len();
+                        let tx = finish_session(&services, session, &receiver, &sender, &recv_persister, &send_persister, false, &wire).await?;
+                        // The sender's Message A, the first request of the payjoin, is classic.
+                        assert_eq!(wire.exchanges()[offered].0.len(), ENCAPSULATED_MESSAGE_BYTES);
+                        Ok::<_, BoxError>(tx)
+                    } => res
+                );
+                let tx = result.map_err(|e| e.to_string())?;
+                assert_confirms(&bitcoind, &receiver, &tx).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+
+            /// J3: the directory serves a key message that doesn't match the URI. The sender
+            /// gives up before it has funded an Original PSBT, and nothing reaches the receiver.
+            #[tokio::test]
+            async fn directory_serves_unmatched_key() -> Result<(), BoxSendSyncError> {
+                init_tracing();
+                let mut services = TestServices::initialize().await?;
+                let (_bitcoind, _sender, receiver) =
+                    init_bitcoind_sender_receiver(None, None).map_err(|e| e.to_string())?;
+                let result = tokio::select!(
+                    err = services.take_ohttp_relay_handle() => panic!("Ohttp relay exited early: {:?}", err),
+                    err = services.take_directory_handle() => panic!("Directory server exited early: {:?}", err),
+                    res = unmatched_key(&services, &receiver) => res
+                );
+                result.map_err(|e| e.to_string())?;
+                Ok(())
+            }
+
+            async fn unmatched_key(
+                services: &TestServices,
+                receiver: &bitcoind::Client,
+            ) -> Result<(), BoxError> {
+                services.wait_for_services_ready().await?;
+                let recv_wire = Wire::default();
+                let recv_persister = InMemoryPersister::default();
+                let session = pq_receiver(services, receiver, &recv_persister, &recv_wire).await?;
+                let pj_uri = parse_pj_uri(&session.pj_uri())?;
+
+                // The directory alters the key message it stored.
+                let mailbox = key_mailbox(&receiver_key(&pj_uri)).to_string();
+                let stored = walk(services.directory_storage())
+                    .into_iter()
+                    .find(|path| path.file_name().is_some_and(|name| name == mailbox.as_str()))
+                    .expect("the directory stores the key message");
+                let mut key_message = std::fs::read(&stored)?;
+                *key_message.last_mut().expect("the key message has content") ^= 1;
+                std::fs::write(&stored, key_message)?;
+
+                let send_wire = Wire::default();
+                let fetch = pq_key_fetch(services, &pj_uri, &send_wire).await?;
+                let fetched = fetch_pq_keys(services, &fetch, &send_wire).await?;
+                assert!(fetched.is_err(), "the sender must reject the altered key message");
+
+                // The sender asked for the directory's configurations, then for the key message
+                // inside the post-quantum one, and sent nothing else.
+                let exchanges = send_wire.exchanges();
+                let [(config_req, _), (key_req, _)] = exchanges.as_slice() else {
+                    panic!("expected two exchanges, got {}", exchanges.len())
+                };
+                assert_eq!(config_req.len(), ENCAPSULATED_MESSAGE_BYTES);
+                let directory_sk = Secrets::directory_sk(services)?;
+                let (bhttp, ..) =
+                    rfc9458::open_secp256k1_request(&directory_sk, config_req).unwrap();
+                assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
+                assert_eq!(key_req.len(), PQ_REQUEST_BYTES);
+
+                // No Original PSBT reached the receiver.
+                let (req, ctx) =
+                    session.create_poll_request(services.ohttp_relay_url().as_str())?;
+                let res = exchange(services, req, &recv_wire).await?;
+                assert!(matches!(
+                    session.process_response(&res, ctx).save(&recv_persister)?,
+                    OptionalTransitionOutcome::Stasis(_)
+                ));
+                Ok(())
+            }
+
+            /// J4: sessions persisted by payjoin 1.3.0 load in this version and finish classic.
+            ///
+            /// The fixture holds a receiver and a sender session created with payjoin 1.3.0's
+            /// `ReceiverBuilder` and `SenderBuilder`, serialized as their event logs. Only the
+            /// values that tie them to a place and a wallet are replaced: the directory URL and
+            /// OHTTP keys of this test's directory, and the receiver's address. The sender's
+            /// Original PSBT spends coins this test's wallets don't have, so the sender session
+            /// is resumed only as far as posting its Message A.
+            #[tokio::test]
+            async fn sessions_from_1_3_0_resume() -> Result<(), BoxSendSyncError> {
+                init_tracing();
+                let mut services = TestServices::initialize().await?;
+                let (bitcoind, sender, receiver) =
+                    init_bitcoind_sender_receiver(None, None).map_err(|e| e.to_string())?;
+                let result = tokio::select!(
+                    err = services.take_ohttp_relay_handle() => panic!("Ohttp relay exited early: {:?}", err),
+                    err = services.take_directory_handle() => panic!("Directory server exited early: {:?}", err),
+                    res = resume_1_3_0(&services, &receiver, &sender) => res
+                );
+                let tx = result.map_err(|e| e.to_string())?;
+                assert_confirms(&bitcoind, &receiver, &tx).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+
+            async fn resume_1_3_0(
+                services: &TestServices,
+                receiver: &bitcoind::Client,
+                sender: &bitcoind::Client,
+            ) -> Result<Transaction, BoxError> {
+                services.wait_for_services_ready().await?;
+                let fixture: serde_json::Value =
+                    serde_json::from_str(include_str!("vectors/payjoin-1.3.0-sessions.json"))?;
+                let directory = format!("{}/", services.directory_url());
+                let ohttp_keys = serde_json::to_value(services.fetch_ohttp_keys().await?)?;
+                let fixture_directory = fixture["receiver_events"][0]["Created"]["directory"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                let mut recv_events = fixture["receiver_events"].clone();
+                let created = &mut recv_events[0]["Created"];
+                created["directory"] = json!(directory);
+                created["ohttp_keys"] = ohttp_keys.clone();
+                created["address"] = json!(receiver.new_address()?.to_string());
+                let recv_persister = InMemoryPersister::default();
+                for event in
+                    serde_json::from_value::<Vec<payjoin::receive::v2::SessionEvent>>(recv_events)?
+                {
+                    recv_persister.save_event(event)?;
+                }
+                let session = match replay_receiver_event_log(&recv_persister)?.0 {
+                    ReceiveSession::Initialized(session) => session,
+                    other => panic!("unexpected receiver state {other:?}"),
+                };
+                assert!(!session.pj_uri().to_string().contains("-PQ1"));
+
+                let send_events = serde_json::to_string(&fixture["sender_events"])?
+                    .replace(&fixture_directory, &directory);
+                let mut send_events: serde_json::Value = serde_json::from_str(&send_events)?;
+                send_events[0]["Created"]["pj_param"]["ohttp_keys"] = ohttp_keys;
+                let send_persister = InMemoryPersister::default();
+                for event in
+                    serde_json::from_value::<Vec<payjoin::send::v2::SessionEvent>>(send_events)?
+                {
+                    send_persister.save_event(event)?;
+                }
+                let old_sender = match replay_sender_event_log(&send_persister)?.0 {
+                    SendSession::WithReplyKey(sender) => sender,
+                    other => panic!("unexpected sender state {other:?}"),
+                };
+                let wire = Wire::default();
+                let (req, ctx) =
+                    old_sender.create_v2_post_request(services.ohttp_relay_url().as_str())?;
+                assert_eq!(req.body.len(), ENCAPSULATED_MESSAGE_BYTES);
+                let res = exchange(services, req, &wire).await?;
+                old_sender.process_response(&res, ctx).save(&send_persister)?;
+
+                // The mailbox is write-once, so the receiver reads the 1.3.0 sender's Original PSBT.
+                let (req, ctx) =
+                    session.create_poll_request(services.ohttp_relay_url().as_str())?;
+                let res = exchange(services, req, &wire).await?;
+                match session.clone().process_response(&res, ctx).save(&recv_persister)? {
+                    OptionalTransitionOutcome::Progress(proposal) => {
+                        let fixture_psbt: Psbt = serde_json::from_value(
+                            fixture["sender_events"][0]["Created"]["psbt_ctx"]["original_psbt"]
+                                .clone(),
+                        )?;
+                        // The ntxid leaves out the signatures the receiver sees and the
+                        // unsigned transaction lacks.
+                        assert_eq!(
+                            proposal.extract_tx_to_check_broadcast_suitability().compute_ntxid(),
+                            fixture_psbt.unsigned_tx.compute_ntxid()
+                        );
+                    }
+                    _ => panic!("the 1.3.0 sender's Original PSBT should be in the mailbox"),
+                }
+
+                let mut recv_events = fixture["receiver_events"].clone();
+                let created = &mut recv_events[0]["Created"];
+                created["directory"] = json!(directory);
+                created["ohttp_keys"] = serde_json::to_value(services.fetch_ohttp_keys().await?)?;
+                created["address"] = json!(receiver.new_address()?.to_string());
+                created["receiver_key"] =
+                    serde_json::to_value(payjoin::HpkeKeyPair::gen_keypair())?;
+                let recv_persister = InMemoryPersister::default();
+                for event in
+                    serde_json::from_value::<Vec<payjoin::receive::v2::SessionEvent>>(recv_events)?
+                {
+                    recv_persister.save_event(event)?;
+                }
+                let session = match replay_receiver_event_log(&recv_persister)?.0 {
+                    ReceiveSession::Initialized(session) => session,
+                    other => panic!("unexpected receiver state {other:?}"),
+                };
+                let send_persister = InMemoryPersister::default();
+                finish_session(
+                    services,
+                    session,
+                    receiver,
+                    sender,
+                    &recv_persister,
+                    &send_persister,
+                    false,
+                    &wire,
+                )
+                .await
+            }
+        }
+
         pub fn build_sweep_psbt(
             sender: &bitcoind::Client,
             pj_uri: &PjUri,

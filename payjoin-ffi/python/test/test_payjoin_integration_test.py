@@ -343,7 +343,60 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             "generatetoaddress", [json.dumps(101), json.dumps(sender_address)]
         )
 
-    async def _run_integration_v2_to_v2(self, mode: TransitionMode):
+    async def create_pq_receiver_context(
+        self,
+        address: str,
+        directory: str,
+        ohttp_keys: OhttpKeys,
+        recv_persister: InMemoryReceiverPersister,
+        ohttp_relay: str,
+    ) -> Initialized:
+        builder = ReceiverBuilder(
+            address=address, directory=directory, ohttp_keys=ohttp_keys
+        )
+        request: RequestResponse = builder.create_pq_config_request(ohttp_relay)
+        response = await self.post(request.request)
+        pq_ohttp_keys = builder.process_pq_config_response(
+            response.content, request.client_response
+        )
+        assert pq_ohttp_keys is not None
+        pq_builder = builder.with_post_quantum(pq_ohttp_keys)
+        request = pq_builder.create_key_request(ohttp_relay)
+        response = await self.post(request.request)
+        step = pq_builder.process_key_response(
+            response.content, request.client_response
+        )
+        self.assertTrue(step.is_STORED())
+        return step.inner.save(recv_persister)
+
+    async def fetch_pq_keys(self, pj_uri: PjUri, ohttp_relay: str) -> PqKeys:
+        config_fetch = pj_uri.pq_config_fetch()
+        self.assertIsNotNone(config_fetch)
+        request: RequestOhttpContext = config_fetch.create_request(ohttp_relay)
+        with self.assertRaises(SenderError.Decapsulation) as ctx:
+            config_fetch.process_response(bytes(1), request.ohttp_ctx)
+        self.assertTrue(ctx.exception[0].is_ohttp_decapsulation_failure())
+        # The step is still there to ask again.
+        request = config_fetch.create_request(ohttp_relay)
+        response = await self.post(request.request)
+        key_fetch = config_fetch.process_response(response.content, request.ohttp_ctx)
+        request = key_fetch.create_request(ohttp_relay)
+        response = await self.post(request.request)
+        step = key_fetch.process_response(response.content, request.ohttp_ctx)
+        self.assertTrue(step.is_READY())
+        return step.inner
+
+    async def post(self, request: Request) -> httpx2.Response:
+        async with httpx2.AsyncClient() as agent:
+            return await agent.post(
+                url=request.url,
+                headers={"Content-Type": request.content_type},
+                content=request.body,
+            )
+
+    async def _run_integration_v2_to_v2(
+        self, mode: TransitionMode, post_quantum: bool = False
+    ):
         try:
             receiver_address = json.loads(self.receiver.call("getnewaddress", []))
             init_tracing()
@@ -359,9 +412,14 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             # Inside the Receiver:
             recv_persister = InMemoryReceiverPersister()
             sender_persister = InMemorySenderPersister()
-            session = self.create_receiver_context(
-                receiver_address, directory, ohttp_keys, recv_persister
-            )
+            if post_quantum:
+                session = await self.create_pq_receiver_context(
+                    receiver_address, directory, ohttp_keys, recv_persister, ohttp_relay
+                )
+            else:
+                session = self.create_receiver_context(
+                    receiver_address, directory, ohttp_keys, recv_persister
+                )
             process_response = await self.process_receiver_proposal(
                 cast(ReceiveSession, ReceiveSession.INITIALIZED(session)),
                 recv_persister,
@@ -374,11 +432,16 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             # Inside the Sender:
             # Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
             pj_uri = session.pj_uri()
+            self.assertEqual("PQ1" in pj_uri.pj_endpoint(), post_quantum)
+            pq_keys = (
+                await self.fetch_pq_keys(pj_uri, ohttp_relay) if post_quantum else None
+            )
             psbt = build_sweep_psbt(self.sender, pj_uri)
-            req_ctx: WithReplyKey = (
-                SenderBuilder(psbt, pj_uri)
-                .build_recommended(1000)
-                .save(sender_persister)
+            builder = SenderBuilder(psbt, pj_uri)
+            if pq_keys is not None:
+                builder = builder.with_pq_keys(pq_keys)
+            req_ctx: WithReplyKey = builder.build_recommended(1000).save(
+                sender_persister
             )
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(
                 ohttp_relay
@@ -391,6 +454,9 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             send_ctx: PollingForProposal = req_ctx.process_response(
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
+            self.assertEqual(
+                len(request_send.request.body), 9728 if post_quantum else 8192
+            )
             # POST Original PSBT
 
             # **********************
@@ -505,13 +571,16 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         await self._run_integration_v2_to_v2("callback")
 
     async def test_integration_v2_to_v2_nonblocking(self):
-        await self._run_integration_v2_to_v2("nonblocking")
+        await self._run_integration_v2_to_v2("nonblocking", post_quantum=True)
+
+    async def test_integration_v2_to_v2_post_quantum(self):
+        await self._run_integration_v2_to_v2("callback", post_quantum=True)
 
     async def test_integration_v2_to_v2_taproot(self):
         self.env = init_bitcoind_sender_receiver_taproot()
         self.receiver = self.env.get_receiver()
         self.sender = self.env.get_sender()
-        await self._run_integration_v2_to_v2("callback")
+        await self._run_integration_v2_to_v2("callback", post_quantum=True)
 
 
 def build_sweep_psbt(sender: RpcClient, pj_uri: PjUri) -> str:

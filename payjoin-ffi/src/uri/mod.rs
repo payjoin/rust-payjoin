@@ -5,6 +5,7 @@ pub use error::{PjNotSupported, UriParseError, UrlParseError};
 use payjoin::bitcoin::address::NetworkChecked;
 
 use crate::error::FfiValidationError;
+use crate::send::PqConfigFetch;
 use crate::validation::validate_amount_sat;
 
 pub mod error;
@@ -73,6 +74,18 @@ impl PjUri {
     pub fn pj_endpoint(&self) -> String { self.0.extras().endpoint().to_string() }
 
     pub fn as_string(&self) -> String { self.0.clone().to_string() }
+
+    /// Prepare to fetch the receiver's keys for BIP 77's post-quantum layer.
+    ///
+    /// Returns `None` if the URI doesn't offer the layer. A sender that doesn't fetch the keys
+    /// pays a URI that does as classic BIP 77.
+    pub fn pq_config_fetch(&self) -> Option<Arc<PqConfigFetch>> {
+        match self.0.extras().pj_param() {
+            payjoin::PjParam::V2(pj_param) =>
+                payjoin::send::v2::PqConfigFetch::new(pj_param).map(|fetch| Arc::new(fetch.into())),
+            _ => None,
+        }
+    }
 }
 
 impl From<payjoin::Url> for Url {

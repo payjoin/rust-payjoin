@@ -104,18 +104,27 @@ mod e2e {
         out
     }
 
-    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<(), BoxError> {
+    /// Run the sender until it has posted the Original PSBT and polled once.
+    ///
+    /// Returns whether it fetched the receiver's post-quantum keys first.
+    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<bool, BoxError> {
         let mut stdout = cli_sender.stdout.take().expect("failed to take stdout of child process");
+        let fetched_pq_keys = std::sync::atomic::AtomicBool::new(false);
         let timeout = tokio::time::Duration::from_secs(35);
         let res = tokio::time::timeout(
             timeout,
-            wait_for_stdout_match(&mut stdout, |line| line.contains("No response yet.")),
+            wait_for_stdout_match(&mut stdout, |line| {
+                if line.contains("Fetched the receiver's post-quantum keys.") {
+                    fetched_pq_keys.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                line.contains("No response yet.")
+            }),
         )
         .await?;
 
         terminate(cli_sender).await.expect("Failed to kill payjoin-cli initial sender");
         assert!(res.is_some(), "Fallback send was not detected");
-        Ok(())
+        Ok(fetched_pq_keys.into_inner())
     }
 
     #[cfg(feature = "v1")]
@@ -312,6 +321,7 @@ mod e2e {
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
             let bip21 = get_bip21_from_receiver(cli_receive_initiator).await;
+            assert!(bip21.contains("-PQ1"), "URI should offer the post-quantum layer: {bip21}");
             let cli_send_initiator = Command::new(payjoin_cli)
                 .arg("--root-certificate")
                 .arg(cert_path)
@@ -331,7 +341,8 @@ mod e2e {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
-            send_until_request_timeout(cli_send_initiator).await?;
+            let fetched_pq_keys = send_until_request_timeout(cli_send_initiator).await?;
+            assert!(fetched_pq_keys, "sender should fetch the receiver's post-quantum keys");
 
             let cli_receive_resumer = Command::new(payjoin_cli)
                 .arg("--root-certificate")

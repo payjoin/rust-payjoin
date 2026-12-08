@@ -412,9 +412,15 @@ class ReceiverProcessor {
         directory: string,
         ohttpKeys: ReturnType<PayjoinModule["OhttpKeys"]["decode"]>,
     ): PJ<"Initialized"> {
-        return new this.payjoin.ReceiverBuilder(address, directory, ohttpKeys)
+        const initial = new this.payjoin.ReceiverBuilder(
+            address,
+            directory,
+            ohttpKeys,
+        )
             .build()
-            .save(this.recvPersister) as PJ<"Initialized">;
+            .save(this.recvPersister);
+        assert.ok(initial instanceof this.payjoin.InitialReceiver.Initialized);
+        return initial.inner.inner as PJ<"Initialized">;
     }
 
     private async retrieveReceiverProposal(
@@ -657,9 +663,11 @@ async function testIntegrationV2ToV2(
 
     const pjUri = session.pjUri();
     const psbt = buildSweepPsbt(sender, pjUri as PJ<"PjUri">);
-    const reqCtx = new payjoin.SenderBuilder(psbt, pjUri)
+    const initialSender = new payjoin.SenderBuilder(psbt, pjUri)
         .buildRecommended(1000n)
         .save(senderPersister);
+    assert.ok(initialSender instanceof payjoin.InitialSender.WithReplyKey);
+    const reqCtx = initialSender.inner.inner;
 
     const request = reqCtx.createV2PostRequest(ohttpRelay);
     const response = await fetch(request.request.url, {

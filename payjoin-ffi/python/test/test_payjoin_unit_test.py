@@ -106,6 +106,7 @@ class TestSenderPersistence(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         uri = receiver.pj_uri()
 
@@ -161,6 +162,7 @@ class TestSenderAsyncPersistence(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            receiver = receiver.inner
             uri = receiver.pj_uri()
 
             persister = InMemorySenderPersisterAsync()
@@ -189,6 +191,7 @@ class TestReceiverCancel(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         cancel_transition = initialized.cancel()
         fallback_tx = cancel_transition.save(persister)
@@ -216,6 +219,7 @@ class TestReceiverCancelAsync(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            initialized = initialized.inner
             cancel_transition = initialized.cancel()
             fallback_tx = await cancel_transition.save_async(persister)
             self.assertIsNone(fallback_tx)
@@ -241,13 +245,17 @@ class TestSenderCancel(unittest.TestCase):
             )
             .build()
             .save(persister)
+            .inner
         )
         uri = receiver.pj_uri()
 
         persister = InMemorySenderPersister()
         psbt = payjoin.original_psbt()
         with_reply_key = (
-            payjoin.SenderBuilder(psbt, uri).build_recommended(1000).save(persister)
+            payjoin.SenderBuilder(psbt, uri)
+            .build_recommended(1000)
+            .save(persister)
+            .inner
         )
         cancel_transition = with_reply_key.cancel()
         pending_fallback = cancel_transition.save(persister)
@@ -280,15 +288,17 @@ class TestSenderCancelAsync(unittest.TestCase):
                 .build()
                 .save_async(persister)
             )
+            receiver = receiver.inner
             uri = receiver.pj_uri()
 
             persister = InMemorySenderPersisterAsync()
             psbt = payjoin.original_psbt()
-            with_reply_key = await (
+            initial_sender = await (
                 payjoin.SenderBuilder(psbt, uri)
                 .build_recommended(1000)
                 .save_async(persister)
             )
+            with_reply_key = initial_sender.inner
             cancel_transition = with_reply_key.cancel()
             pending_fallback = await cancel_transition.save_async(persister)
             self.assertIsNotNone(pending_fallback)

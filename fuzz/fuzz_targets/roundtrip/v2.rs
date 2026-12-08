@@ -40,11 +40,12 @@ use payjoin::bitcoin::{Address, Amount, FeeRate, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin::persist::{InMemoryPersister, OptionalTransitionOutcome};
 use payjoin::receive::v2::{
-    replay_event_log as replay_receiver_log, HasReplyableError, ReceiveSession, Receiver,
-    ReceiverBuilder, SessionEvent as ReceiverEvent, UncheckedOriginalPayload,
+    replay_event_log as replay_receiver_log, HasReplyableError, InitialReceiver, ReceiveSession,
+    Receiver, ReceiverBuilder, SessionEvent as ReceiverEvent, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
-    replay_event_log as replay_sender_log, SendSession, SenderBuilder, SessionEvent as SenderEvent,
+    replay_event_log as replay_sender_log, InitialSender, SendSession, SenderBuilder,
+    SessionEvent as SenderEvent,
 };
 use payjoin::OhttpKeys;
 
@@ -456,11 +457,15 @@ fn run_session(
     let ohttp_keys = OhttpKeys::decode(&KEY_CONFIG_BYTES).expect("derived config decodes");
     let mut directory = MockDirectory::default();
 
-    let session = ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys)
-        .expect("valid directory url")
-        .build()
-        .save(recv_persister)
-        .expect(INFALLIBLE);
+    let InitialReceiver::Initialized(session) =
+        ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys)
+            .expect("valid directory url")
+            .build()
+            .save(recv_persister)
+            .expect(INFALLIBLE)
+    else {
+        panic!("a classic receiver session can share its URI at once")
+    };
 
     // A receiver polling an empty mailbox stays where it is.
     let session = if s.receiver_polls_early {
@@ -498,7 +503,9 @@ fn run_session(
         }
     };
     let Ok(built) = built else { return Stage::Rejected };
-    let sender = built.save(send_persister).expect(INFALLIBLE);
+    let InitialSender::WithReplyKey(sender) = built.save(send_persister).expect(INFALLIBLE) else {
+        panic!("a sender for a classic URI starts ready to post its original")
+    };
     let mut stage = Stage::SenderCreated;
 
     // Sender posts the original PSBT (message A) to the receiver's mailbox.

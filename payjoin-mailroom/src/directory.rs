@@ -8,7 +8,9 @@ use axum::body::{Body, Bytes};
 use axum::http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE};
 use axum::http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
-use payjoin::directory::{ShortId, ShortIdError, ENCAPSULATED_MESSAGE_BYTES};
+use payjoin::directory::{
+    ShortId, ShortIdError, ENCAPSULATED_MESSAGE_BYTES, PQ_ENCAPSULATED_RESPONSE_BYTES,
+};
 use tracing::{error, warn};
 
 use crate::db::{Db, Error as DbError, SendableError};
@@ -19,6 +21,14 @@ const POLY1305_TAG_SIZE: usize = 16;
 pub const BHTTP_REQ_BYTES: usize =
     ENCAPSULATED_MESSAGE_BYTES - (CHACHA20_POLY1305_NONCE_LEN + POLY1305_TAG_SIZE);
 const V1_MAX_BUFFER_SIZE: usize = 65536;
+
+/// Padded size of the BHTTP response that wraps the inner response of a nested request.
+const PQ_OUTER_BHTTP_RES_BYTES: usize =
+    PQ_ENCAPSULATED_RESPONSE_BYTES - (CHACHA20_POLY1305_NONCE_LEN + POLY1305_TAG_SIZE);
+/// KEM IDs as they appear in an RFC 9458 request header.
+const KEM_ID_SECP256K1: u16 = 0x0016;
+const KEM_ID_ML_KEM_768: u16 = 0x0041;
+const OHTTP_GATEWAY_PATH: &str = "/.well-known/ohttp-gateway";
 
 /// bhttp framing around a mailbox payload in the gateway's `200` response:
 /// framing indicator (1), status code (2), empty header section (1),
@@ -210,37 +220,84 @@ impl<D: Db> Service<D> {
             .map_err(|e| HandlerError::BadRequest(anyhow::anyhow!(e.into())))?
             .to_bytes();
 
+        // A post-quantum key configuration is only ever used for the inner request of a nested
+        // request, so that confidentiality never rests on ML-KEM alone.
+        if request_kem(&ohttp_body) != Some(KEM_ID_SECP256K1) {
+            return Err(HandlerError::OhttpKeyRejection(anyhow::anyhow!(
+                "outer requests must use the secp256k1 key configuration"
+            )));
+        }
+
         // Decapsulate OHTTP request
         let (bhttp_req, res_ctx) = self
             .ohttp
             .decapsulate(&ohttp_body)
             .map_err(|e| HandlerError::OhttpKeyRejection(e.into()))?;
-        let mut cursor = std::io::Cursor::new(bhttp_req);
-        let req = bhttp::Message::read_bhttp(&mut cursor)
-            .map_err(|e| HandlerError::BadRequest(e.into()))?;
-        let uri = Uri::builder()
-            .scheme(req.control().scheme().unwrap_or_default())
-            .authority(req.control().authority().unwrap_or_default())
-            .path_and_query(req.control().path().unwrap_or_default())
-            .build()?;
-        let body = req.content().to_vec();
-        let mut http_req =
-            Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
-        for header in req.header().fields() {
-            http_req = http_req.header(header.name(), header.value())
-        }
-        let request = http_req.body(full(body))?;
+        let request = decode_bhttp_request(bhttp_req)?;
 
-        // Handle decapsulated request
-        let response = self.handle_decapsulated_request(request).await?;
+        if is_nested_request(&request) {
+            let outer_response = match self.handle_nested_request(request.into_body()).await {
+                Ok(inner_res) => {
+                    let mut res = Response::new(full(inner_res));
+                    res.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("message/ohttp-res"));
+                    res
+                }
+                Err(status) => {
+                    let mut res = Response::new(empty());
+                    *res.status_mut() = status;
+                    res
+                }
+            };
+            let bhttp_bytes =
+                encode_bhttp_response(outer_response, PQ_OUTER_BHTTP_RES_BYTES).await?;
+            let ohttp_res = res_ctx
+                .encapsulate(&bhttp_bytes)
+                .map_err(|e| HandlerError::InternalServerError(e.into()))?;
+            return sized_response(ohttp_res, PQ_ENCAPSULATED_RESPONSE_BYTES);
+        }
+
+        let response = if is_config_list_request(&request) {
+            self.get_ohttp_config_list().await?
+        } else {
+            self.handle_decapsulated_request(request).await?
+        };
 
         // Encapsulate OHTTP response
-        let bhttp_bytes = encode_bhttp_response(response).await?;
+        let bhttp_bytes = encode_bhttp_response(response, BHTTP_REQ_BYTES).await?;
         let ohttp_res = res_ctx
             .encapsulate(&bhttp_bytes)
             .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-        assert!(ohttp_res.len() == ENCAPSULATED_MESSAGE_BYTES, "Unexpected OHTTP response size");
-        Ok(Response::new(full(ohttp_res)))
+        sized_response(ohttp_res, ENCAPSULATED_MESSAGE_BYTES)
+    }
+
+    /// Handle the inner request of a nested request and return its encapsulated response.
+    ///
+    /// Nesting is one level deep: the inner request must use a post-quantum key configuration
+    /// and target a mailbox. Every failure is reported as a status on the outer response, so an
+    /// outer response is always the same size.
+    async fn handle_nested_request(&self, body: Body) -> Result<Vec<u8>, StatusCode> {
+        let inner = body.collect().await.map_err(|_| StatusCode::BAD_REQUEST)?.to_bytes();
+        if request_kem(&inner) != Some(KEM_ID_ML_KEM_768) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let (bhttp_req, res_ctx) =
+            self.ohttp.decapsulate(&inner).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let request = decode_bhttp_request(bhttp_req).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !targets_mailbox(&request) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let response =
+            self.handle_decapsulated_request(request).await.unwrap_or_else(|e| e.to_response());
+        let bhttp_bytes = encode_bhttp_response(response, BHTTP_REQ_BYTES)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let inner_res =
+            res_ctx.encapsulate(&bhttp_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if inner_res.len() != ENCAPSULATED_MESSAGE_BYTES {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Ok(inner_res)
     }
 
     async fn handle_decapsulated_request(
@@ -368,8 +425,19 @@ impl<D: Db> Service<D> {
     async fn handle_ohttp_gateway_get(&self, query: &str) -> Result<Response<Body>, HandlerError> {
         match query {
             "allowed_purposes" => Ok(self.get_ohttp_allowed_purposes().await),
+            "config_list" => self.get_ohttp_config_list().await,
             _ => self.get_ohttp_keys().await,
         }
+    }
+
+    /// The RFC 9458 §3.2 list of the key configurations clients may use, served under its own
+    /// query because deployed clients expect the bare path to return one configuration.
+    async fn get_ohttp_config_list(&self) -> Result<Response<Body>, HandlerError> {
+        let list = ohttp::KeyConfig::encode_list(self.ohttp.configs())
+            .map_err(|e| HandlerError::InternalServerError(e.into()))?;
+        let mut res = Response::new(full(list));
+        res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/ohttp-keys"));
+        Ok(res)
     }
 
     async fn get_ohttp_keys(&self) -> Result<Response<Body>, HandlerError> {
@@ -435,7 +503,10 @@ fn handle_peek<E: SendableError>(
 ///
 /// A response that does not fit is an error rather than being cut off:
 /// truncated bhttp decrypts fine but cannot be parsed by the client.
-async fn encode_bhttp_response(response: Response<Body>) -> Result<Vec<u8>, HandlerError> {
+async fn encode_bhttp_response(
+    response: Response<Body>,
+    padded_len: usize,
+) -> Result<Vec<u8>, HandlerError> {
     let (parts, body) = response.into_parts();
     let mut bhttp_res = bhttp::Message::response(
         bhttp::StatusCode::try_from(parts.status.as_u16())
@@ -451,14 +522,67 @@ async fn encode_bhttp_response(response: Response<Body>) -> Result<Vec<u8>, Hand
     bhttp_res
         .write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_bytes)
         .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-    if bhttp_bytes.len() > BHTTP_REQ_BYTES {
+    if bhttp_bytes.len() > padded_len {
         return Err(HandlerError::InternalServerError(anyhow::anyhow!(
-            "bhttp response of {} bytes does not fit in {BHTTP_REQ_BYTES}",
+            "bhttp response of {} bytes does not fit in {padded_len}",
             bhttp_bytes.len()
         )));
     }
-    bhttp_bytes.resize(BHTTP_REQ_BYTES, 0);
+    bhttp_bytes.resize(padded_len, 0);
     Ok(bhttp_bytes)
+}
+
+/// Clients only accept responses of the exact size for the request they sent.
+fn sized_response(ohttp_res: Vec<u8>, expected_len: usize) -> Result<Response<Body>, HandlerError> {
+    if ohttp_res.len() != expected_len {
+        return Err(HandlerError::InternalServerError(anyhow::anyhow!(
+            "OHTTP response of {} bytes, expected {expected_len}",
+            ohttp_res.len()
+        )));
+    }
+    Ok(Response::new(full(ohttp_res)))
+}
+
+/// The KEM ID in an RFC 9458 request header: key ID (1), KEM ID (2), KDF ID (2), AEAD ID (2).
+fn request_kem(request: &[u8]) -> Option<u16> {
+    request.get(1..3).map(|kem| u16::from_be_bytes([kem[0], kem[1]]))
+}
+
+fn decode_bhttp_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerError> {
+    let mut cursor = std::io::Cursor::new(bhttp_req);
+    let req =
+        bhttp::Message::read_bhttp(&mut cursor).map_err(|e| HandlerError::BadRequest(e.into()))?;
+    let uri = Uri::builder()
+        .scheme(req.control().scheme().unwrap_or_default())
+        .authority(req.control().authority().unwrap_or_default())
+        .path_and_query(req.control().path().unwrap_or_default())
+        .build()?;
+    let body = req.content().to_vec();
+    let mut http_req =
+        Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
+    for header in req.header().fields() {
+        http_req = http_req.header(header.name(), header.value())
+    }
+    Ok(http_req.body(full(body))?)
+}
+
+/// A request to the gateway itself carrying another encapsulated request.
+fn is_nested_request(req: &Request<Body>) -> bool {
+    req.method() == Method::POST
+        && req.uri().path() == OHTTP_GATEWAY_PATH
+        && req.headers().get(CONTENT_TYPE).is_some_and(|v| v == "message/ohttp-req")
+}
+
+fn is_config_list_request(req: &Request<Body>) -> bool {
+    req.method() == Method::GET
+        && req.uri().path() == OHTTP_GATEWAY_PATH
+        && req.uri().query() == Some("config_list")
+}
+
+fn targets_mailbox(req: &Request<Body>) -> bool {
+    let path_segments: Vec<&str> = req.uri().path().split('/').collect();
+    matches!(*req.method(), Method::GET | Method::POST | Method::PUT)
+        && matches!(path_segments.as_slice(), ["", id] if !id.is_empty() && !id.starts_with('.'))
 }
 
 fn landing_page_html() -> String {
@@ -695,6 +819,180 @@ mod tests {
         assert_eq!(body, V1_REJECT_RES_JSON);
     }
 
+    // Post-quantum OHTTP
+
+    fn unhex(v: &serde_json::Value) -> Vec<u8> {
+        use hex::FromHex;
+        Vec::<u8>::from_hex(v.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    async fn call_gateway(svc: &mut Service<FilesDb>, request: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/.well-known/ohttp-gateway")
+            .body(Body::from(request))
+            .unwrap();
+        let res = tower::Service::call(svc, req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (parts.status, body.collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// The gateway answers every nested exchange in BIP 77's post-quantum test vectors as the
+    /// vectors say: same status, same inner response once opened, and a same-size outer
+    /// `400` for every inner request it must refuse.
+    #[tokio::test]
+    async fn gateway_answers_pq_vectors() {
+        use payjoin_test_utils::rfc9458;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../payjoin/tests/vectors/bip77-pq-vectors.json"))
+                .unwrap();
+        let suite = vec![ohttp::SymmetricSuite::new(
+            ohttp::hpke::Kdf::HkdfSha256,
+            ohttp::hpke::Aead::ChaCha20Poly1305,
+        )];
+        let classic_ikm = unhex(&vectors["inputs"]["directory_classic_ikm"]);
+        let pq_ikm = unhex(&vectors["inputs"]["directory_pq_ikm"]);
+        let pq_key_id = vectors["inputs"]["directory_pq_key_id"].as_u64().unwrap() as u8;
+        let server = ohttp::Server::new_with_configs(vec![
+            ohttp::KeyConfig::derive(1, ohttp::hpke::Kem::K256Sha256, suite.clone(), &classic_ikm)
+                .unwrap(),
+            ohttp::KeyConfig::derive(pq_key_id, ohttp::hpke::Kem::MlKem768, suite, &pq_ikm)
+                .unwrap(),
+        ])
+        .unwrap();
+        let mut svc = test_service(None).await;
+        svc.ohttp = server;
+        let (_, classic_pk) = rfc9458::secp256k1_keypair(&classic_ikm);
+
+        for case in vectors["ohttp"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            if case.get("outer_request").is_none() {
+                let (status, _) = call_gateway(&mut svc, unhex(&case["request"])).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+                continue;
+            }
+            let (status, response) = call_gateway(&mut svc, unhex(&case["outer_request"])).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(response.len(), PQ_ENCAPSULATED_RESPONSE_BYTES, "{name}");
+
+            let (_, outer_secret) = rfc9458::encapsulate_request(
+                1,
+                rfc9458::KEM_SECP256K1,
+                &classic_pk,
+                &unhex(&case["outer_ikm_e"]),
+                &unhex(&case["outer_bhttp_request"]),
+            );
+            let outer = rfc9458::open_response(&outer_secret, &response).expect(name);
+            let expected_outer = unhex(&case["outer_bhttp_response"]);
+            assert_eq!(outer.len(), expected_outer.len(), "{name}");
+            let outer_msg = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&outer)).unwrap();
+            let status = outer_msg.control().status().unwrap().code();
+            assert_eq!(status as u64, case["outer_status"].as_u64().unwrap(), "{name}");
+            if status != 200 {
+                assert_eq!(outer, expected_outer, "{name}");
+                continue;
+            }
+            let inner_key_id = case["inner_key_id"].as_u64().unwrap() as u8;
+            let pq_pk = rfc9458::ml_kem_768_public_key(&pq_ikm);
+            let (_, inner_secret) = rfc9458::encapsulate_request(
+                inner_key_id,
+                rfc9458::KEM_ML_KEM_768,
+                &pq_pk,
+                &unhex(&case["inner_ikm_e"]),
+                &unhex(&case["inner_bhttp_request"]),
+            );
+            let inner = rfc9458::open_response(&inner_secret, outer_msg.content()).expect(name);
+            assert_eq!(inner, unhex(&case["inner_bhttp_response"]), "{name}");
+        }
+    }
+
+    /// A nested GET of an empty mailbox: an inner request to the ML-KEM-768 key `pq_key_id`
+    /// inside an outer request to the secp256k1 key. Returns the request and the outer
+    /// response secret.
+    fn nested_mailbox_get(
+        classic_pk: &[u8],
+        pq_key_id: u8,
+        pq_pk: &[u8],
+    ) -> (Vec<u8>, payjoin_test_utils::rfc9458::ResponseSecret) {
+        use payjoin_test_utils::rfc9458;
+        let mut inner = bhttp::Message::request(
+            b"GET".to_vec(),
+            b"https".to_vec(),
+            b"localhost".to_vec(),
+            format!("/{}", valid_short_id_path()).into_bytes(),
+        );
+        inner.write_content(b"");
+        let mut inner_bhttp = Vec::new();
+        inner.write_bhttp(bhttp::Mode::KnownLength, &mut inner_bhttp).unwrap();
+        let (inner_req, _) = rfc9458::encapsulate_request(
+            pq_key_id,
+            rfc9458::KEM_ML_KEM_768,
+            pq_pk,
+            &[1; 32],
+            &inner_bhttp,
+        );
+        let mut outer = bhttp::Message::request(
+            b"POST".to_vec(),
+            b"https".to_vec(),
+            b"localhost".to_vec(),
+            OHTTP_GATEWAY_PATH.as_bytes().to_vec(),
+        );
+        outer.put_header("content-type", "message/ohttp-req");
+        outer.write_content(&inner_req);
+        let mut outer_bhttp = Vec::new();
+        outer.write_bhttp(bhttp::Mode::KnownLength, &mut outer_bhttp).unwrap();
+        rfc9458::encapsulate_request(1, rfc9458::KEM_SECP256K1, classic_pk, &[2; 32], &outer_bhttp)
+    }
+
+    fn nested_outer_status(
+        secret: &payjoin_test_utils::rfc9458::ResponseSecret,
+        response: &[u8],
+    ) -> u16 {
+        let outer = payjoin_test_utils::rfc9458::open_response(secret, response).unwrap();
+        bhttp::Message::read_bhttp(&mut std::io::Cursor::new(outer))
+            .unwrap()
+            .control()
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    /// Generate and persist a gateway's keys in `dir`. Returns the secp256k1 and ML-KEM-768
+    /// public keys.
+    fn persisted_keys(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+        use payjoin_test_utils::rfc9458;
+        crate::key_config::persist_new_key_config(
+            crate::key_config::gen_ohttp_server_config().unwrap(),
+            dir,
+        )
+        .unwrap();
+        let classic_ikm = std::fs::read(dir.join("1.ikm")).unwrap();
+        let pq_ikm = std::fs::read(dir.join("2.ikm")).unwrap();
+        (rfc9458::secp256k1_keypair(&classic_ikm).1, rfc9458::ml_kem_768_public_key(&pq_ikm))
+    }
+
+    /// A gateway with the keys of a fresh key directory lists its ML-KEM-768 configuration after
+    /// the secp256k1 one and answers a request nested inside to it.
+    #[tokio::test]
+    async fn gateway_lists_and_serves_its_pq_key() {
+        let keys = tempfile::tempdir().unwrap();
+        let (classic_pk, pq_pk) = persisted_keys(keys.path());
+        let mut svc = test_service(None).await;
+        svc.ohttp = crate::key_config::read_server_config(keys.path()).unwrap().into();
+
+        let (status, list) =
+            through_gateway(&mut svc, "GET", "/.well-known/ohttp-gateway?config_list", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = ohttp::KeyConfig::decode_list(&list).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(&listed[1].encode().unwrap()[3..3 + pq_pk.len()], &pq_pk[..]);
+
+        let (request, secret) = nested_mailbox_get(&classic_pk, 2, &pq_pk);
+        let (status, response) = call_gateway(&mut svc, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(nested_outer_status(&secret, &response), 200);
+    }
+
     // Gateway response size
 
     /// Send a request through the OHTTP gateway the way payjoin's client
@@ -773,12 +1071,13 @@ mod tests {
     #[tokio::test]
     async fn oversized_bhttp_response_is_an_error() {
         let fits = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES]));
-        let encoded = encode_bhttp_response(fits).await.expect("largest payload fits");
+        let encoded =
+            encode_bhttp_response(fits, BHTTP_REQ_BYTES).await.expect("largest payload fits");
         assert_eq!(encoded.len(), BHTTP_REQ_BYTES);
 
         let too_large = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES + 1]));
         assert!(matches!(
-            encode_bhttp_response(too_large).await,
+            encode_bhttp_response(too_large, BHTTP_REQ_BYTES).await,
             Err(HandlerError::InternalServerError(_))
         ));
     }

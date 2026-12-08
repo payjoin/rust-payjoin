@@ -11,6 +11,8 @@ Note that this binary is under active development and thus the CLI and configura
 
 payjoin-mailroom reads configuration from `config.toml` (or the path given with `--config`). Every setting can also be supplied via environment variables prefixed with `PJ_`, using double underscores for nesting (e.g., `PJ_TELEMETRY__ENDPOINT`).
 
+The directory serves BIP 77's post-quantum OHTTP: an ML-KEM-768 key configuration, stored as `2.ikm` next to the secp256k1 one, listed at `/.well-known/ohttp-gateway?config_list` and accepted only nested inside a request to the secp256k1 key.
+
 Logs go to stdout. `log_format = "text"`, the default, writes one readable line per event; `log_format = "json"` writes one JSON object per line for log collectors. `RUST_LOG` filters either.
 
 ## Usage

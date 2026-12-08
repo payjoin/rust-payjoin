@@ -93,6 +93,10 @@ pub struct PjParam {
     pub(crate) expiration: Time,
     ohttp_keys: OhttpKeys,
     receiver_pubkey: HpkePublicKey,
+    /// The `PQ1…` fragment parameter as it appeared in the URI. It is checked only by a sender
+    /// that implements the post-quantum layer; any other sender ignores it, malformed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<String>,
 }
 
 impl PjParam {
@@ -103,8 +107,11 @@ impl PjParam {
         ohttp_keys: OhttpKeys,
         receiver_pubkey: HpkePublicKey,
     ) -> Self {
-        Self { directory, id, expiration, ohttp_keys, receiver_pubkey }
+        Self { directory, id, expiration, ohttp_keys, receiver_pubkey, pq: None }
     }
+
+    /// Offer the post-quantum layer, whose keys the receiver key is tweaked to commit to.
+    pub(crate) fn with_pq(self) -> Self { Self { pq: Some(PQ_FLAG.to_owned()), ..self } }
 
     pub(super) fn parse(url: Url) -> Result<Self, PjParseError> {
         let path_segments: Vec<&str> = url.path_segments().map(|c| c.collect()).unwrap_or_default();
@@ -127,8 +134,15 @@ impl PjParam {
         let rk = receiver_pubkey(&url).map_err(PjParseError::InvalidReceiverPubkey)?;
         let oh = ohttp(&url).map_err(PjParseError::InvalidOhttpKeys)?;
         let ex = expiration(&url).map_err(PjParseError::InvalidExp)?;
+        let pq = get_param(&url, "PQ1").ok().flatten().map(str::to_owned);
 
-        Ok(Self::new(url, id, ex, oh, rk))
+        Ok(Self { pq, ..Self::new(url, id, ex, oh, rk) })
+    }
+
+    /// Whether the URI offers the post-quantum layer: `None` without a `PQ` parameter, and an
+    /// error if the parameter has a value, since the flag has none.
+    pub(crate) fn pq(&self) -> Option<Result<(), InvalidPqParam>> {
+        self.pq.as_deref().map(|raw| if raw == PQ_FLAG { Ok(()) } else { Err(InvalidPqParam) })
     }
 
     /// The receiver's ephemeral public key. This field is accessible outside of
@@ -145,9 +159,27 @@ impl PjParam {
         set_receiver_pubkey(&mut endpoint, &self.receiver_pubkey);
         set_ohttp(&mut endpoint, &self.ohttp_keys);
         set_expiration(&mut endpoint, &self.expiration);
+        if let Some(pq) = &self.pq {
+            set_param(&mut endpoint, pq);
+        }
         endpoint
     }
 }
+
+/// The `PQ` fragment parameter: the HRP and separator with an empty value.
+const PQ_FLAG: &str = "PQ1";
+
+/// The `PQ` fragment parameter has a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidPqParam;
+
+impl std::fmt::Display for InvalidPqParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the PQ fragment parameter must have no value")
+    }
+}
+
+impl std::error::Error for InvalidPqParam {}
 
 #[derive(Debug)]
 pub(crate) enum ParseFragmentError {

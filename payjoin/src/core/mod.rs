@@ -36,6 +36,10 @@ pub use crate::hpke::{HpkeKeyPair, HpkePublicKey};
 #[cfg(feature = "v2")]
 pub(crate) mod ohttp;
 #[cfg(feature = "v2")]
+pub(crate) mod pq;
+#[cfg(feature = "v2")]
+pub use crate::ohttp::PqOhttpKeys;
+#[cfg(feature = "v2")]
 pub use crate::ohttp::{OhttpKeys, OhttpKeysError, OhttpResponse};
 
 #[cfg(feature = "io")]

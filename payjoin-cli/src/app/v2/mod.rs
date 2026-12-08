@@ -7,18 +7,19 @@ use payjoin::bitcoin::{Address, Amount, FeeRate, Transaction, Txid};
 use payjoin::persist::{OptionalTransitionOutcome, SessionPersister};
 use payjoin::receive::mark_checklist;
 use payjoin::receive::v2::{
-    replay_event_log as replay_receiver_event_log, HasReplyableError, Initialized,
+    replay_event_log as replay_receiver_event_log, HasReplyableError, InitialReceiver, Initialized,
     MaybeInputsOwned, MaybeInputsSeen, OutputsUnknown, PayjoinProposal,
-    PendingFallback as ReceiverPendingFallback, ProvisionalProposal, ReceiveSession, Receiver,
-    ReceiverBuilder, Resolution, ResolvedBy, SessionOutcome as ReceiverSessionOutcome,
-    UncheckedOriginalPayload, WantsFeeRange, WantsInputs, WantsOutputs,
+    PendingFallback as ReceiverPendingFallback, ProvisionalProposal, PublishingPqKey,
+    ReceiveSession, Receiver, ReceiverBuilder, Resolution, ResolvedBy,
+    SessionOutcome as ReceiverSessionOutcome, UncheckedOriginalPayload, WantsFeeRange, WantsInputs,
+    WantsOutputs,
 };
 use payjoin::send::v2::{
-    replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
-    PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
-    WithReplyKey,
+    replay_event_log as replay_sender_event_log, FetchingPqKeys,
+    PendingFallback as SenderPendingFallback, PollingForProposal, SendSession, Sender,
+    SenderBuilder, SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
-use payjoin::{ImplementationError, PjParam, Uri};
+use payjoin::{ImplementationError, PjParam, Uri, Url};
 use tokio::sync::watch;
 
 use super::config::Config;
@@ -26,7 +27,7 @@ use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::v2::relay_exchange::RelayOutcome;
+use crate::app::v2::relay_exchange::{PqConfigQuery, RelayOutcome};
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
@@ -81,6 +82,7 @@ trait StatusText {
 impl StatusText for SendSession {
     fn status_text(&self) -> &'static str {
         match self {
+            SendSession::FetchingPqKeys(_) => "Fetching the receiver's post-quantum keys",
             SendSession::WithReplyKey(_) | SendSession::PollingForProposal(_) =>
                 "Waiting for proposal",
             SendSession::Closed(session_outcome) => match session_outcome {
@@ -95,6 +97,7 @@ impl StatusText for SendSession {
 impl StatusText for ReceiveSession {
     fn status_text(&self) -> &'static str {
         match self {
+            ReceiveSession::PublishingPqKey(_) => "Storing the post-quantum key message",
             ReceiveSession::Initialized(_) => "Waiting for original proposal",
             ReceiveSession::UncheckedOriginalPayload(_)
             | ReceiveSession::MaybeInputsOwned(_)
@@ -119,6 +122,11 @@ impl StatusText for ReceiveSession {
             },
         }
     }
+}
+
+fn print_pj_uri(session: &Receiver<Initialized>, persister: &ReceiverPersister) {
+    persister.print("Request Payjoin by sharing this Payjoin Uri:");
+    println!("{}", session.pj_uri());
 }
 
 fn print_header() {
@@ -521,7 +529,7 @@ impl AppTrait for App {
                                 .build_recommended(fee_rate)?
                                 .save(&persister)?;
 
-                        (SendSession::WithReplyKey(sender), persister)
+                        (sender.into(), persister)
                     }
                 };
                 let mut interrupt = self.interrupt.clone();
@@ -563,14 +571,10 @@ impl AppTrait for App {
     async fn receive_payjoin(&self, amount: Amount) -> Result<()> {
         let address = self.wallet().get_new_address()?;
         let persister = ReceiverPersister::new(self.db.clone())?;
-        let (directory, ohttp_keys) = loop {
+        let receiver_builder = loop {
             let directory = self.mailroom_manager.choose_directory()?;
-            match self
-                .mailroom_manager
-                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory)
-                .await
-            {
-                Ok(keys) => break (directory, keys.ohttp_keys),
+            match self.receiver_builder(&directory, &address).await {
+                Ok(builder) => break builder,
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
@@ -578,8 +582,7 @@ impl AppTrait for App {
                 }
             }
         };
-        let mut receiver_builder =
-            ReceiverBuilder::new(address, directory.as_str(), ohttp_keys)?.with_amount(amount);
+        let mut receiver_builder = receiver_builder.with_amount(amount);
         if let Some(max_fee_rate) = self.config.max_fee_rate {
             receiver_builder = receiver_builder.with_max_fee_rate(max_fee_rate);
         }
@@ -589,10 +592,12 @@ impl AppTrait for App {
         }
         let session = receiver_builder.build().save(&persister)?;
         persister.print("Session established");
-
-        let pj_uri = session.pj_uri();
-        persister.print("Request Payjoin by sharing this Payjoin Uri:");
-        println!("{pj_uri}");
+        let session = match session {
+            InitialReceiver::Initialized(session) => session,
+            InitialReceiver::PublishingPqKey(session) =>
+                self.publish_pq_key(session, &persister).await?,
+        };
+        print_pj_uri(&session, &persister);
 
         // Interrupting is safe at any phase: every transition is saved to the
         // event log before the next await, so the session resumes from its
@@ -771,6 +776,7 @@ impl App {
         };
 
         let pending: Sender<SenderPendingFallback> = match session {
+            SendSession::FetchingPqKeys(sender) => sender.cancel().save(&persister)?,
             SendSession::WithReplyKey(sender) => sender.cancel().save(&persister)?,
             SendSession::PollingForProposal(sender) => sender.cancel().save(&persister)?,
             SendSession::PendingFallback(sender) => sender,
@@ -831,6 +837,11 @@ impl App {
         };
 
         let pending: Receiver<ReceiverPendingFallback> = match session {
+            ReceiveSession::PublishingPqKey(receiver) => {
+                receiver.cancel().save(&persister)?;
+                persister.print("Session cancelled. No fallback transaction to broadcast.");
+                return Ok(());
+            }
             ReceiveSession::Initialized(receiver) => {
                 receiver.cancel().save(&persister)?;
                 persister.print("Session cancelled. No fallback transaction to broadcast.");
@@ -966,6 +977,8 @@ impl App {
     ) -> Result<()> {
         loop {
             session = match session {
+                SendSession::FetchingPqKeys(context) =>
+                    self.fetch_pq_keys(context, persister).await?,
                 SendSession::WithReplyKey(context) =>
                     self.post_original_proposal(context, persister).await?,
                 SendSession::PollingForProposal(context) =>
@@ -1022,6 +1035,85 @@ impl App {
         }
     }
 
+    /// A receiver builder for `directory`, offering BIP 77's post-quantum
+    /// layer if the directory serves a post-quantum OHTTP configuration.
+    ///
+    /// Fails if the directory's key configuration list can't be read through
+    /// any relay. Making the session classic then would let a relay that
+    /// drops the request decide that it is.
+    async fn receiver_builder(
+        &self,
+        directory: &Url,
+        address: &Address,
+    ) -> Result<ReceiverBuilder> {
+        let ohttp_keys = self
+            .mailroom_manager
+            .unwrap_ohttp_keys_or_else_fetch_from_directory(directory)
+            .await?
+            .ohttp_keys;
+        let builder = ReceiverBuilder::new(address.clone(), directory.as_str(), ohttp_keys)?;
+        match self.mailroom_manager.post_via_relay(PqConfigQuery(builder), &()).await? {
+            RelayOutcome::Done(builder) => Ok(builder),
+            RelayOutcome::Transient(_) =>
+                Err(anyhow!("No relay returned a usable key configuration list")),
+            RelayOutcome::Expired => Err(anyhow!("Key configuration list request expired")),
+            RelayOutcome::Failed(never) => match never {},
+        }
+    }
+
+    /// Take one step of fetching the receiver's post-quantum keys from the
+    /// directory.
+    async fn fetch_pq_keys(
+        &self,
+        sender: Sender<FetchingPqKeys>,
+        persister: &SenderPersister,
+    ) -> Result<SendSession> {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
+            RelayOutcome::Done(OptionalTransitionOutcome::Progress(sender)) => {
+                persister.print("Fetched the receiver's post-quantum keys.");
+                Ok(SendSession::WithReplyKey(sender))
+            }
+            // No delay: a GET of an empty key mailbox waits at the directory
+            // like a proposal poll.
+            RelayOutcome::Done(OptionalTransitionOutcome::Stasis(sender)) =>
+                Ok(SendSession::FetchingPqKeys(sender)),
+            RelayOutcome::Transient(sender) => {
+                tracing::debug!("Transient error fetching post-quantum keys, retrying");
+                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
+                Ok(SendSession::FetchingPqKeys(sender))
+            }
+            RelayOutcome::Expired => {
+                self.cancel_sender_session(persister.session_id(), true)?;
+                Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
+            }
+            RelayOutcome::Failed(e) => Err(e.into()),
+        }
+    }
+
+    /// Store the session's post-quantum key message at the directory. A
+    /// sender can send nothing until it has fetched it, so the URI is shared
+    /// only after this succeeds. If no relay stores it, the session is
+    /// cancelled, since nobody has its URI.
+    async fn publish_pq_key(
+        &self,
+        session: Receiver<PublishingPqKey>,
+        persister: &ReceiverPersister,
+    ) -> Result<Receiver<Initialized>> {
+        let failure = match self.mailroom_manager.post_via_relay(session, persister).await? {
+            RelayOutcome::Done(session) => return Ok(session),
+            RelayOutcome::Transient(session) => {
+                session.cancel().save(persister)?;
+                anyhow!("No relay stored the post-quantum key message")
+            }
+            RelayOutcome::Expired => {
+                self.cancel_receiver_session(persister.session_id(), true)?;
+                anyhow!("Session expired before its key message was stored")
+            }
+            RelayOutcome::Failed(e) => e.into(),
+        };
+        Err(failure)
+    }
+
     async fn get_proposed_payjoin_psbt(
         &self,
         sender: Sender<PollingForProposal>,
@@ -1066,6 +1158,11 @@ impl App {
     ) -> Result<bool> {
         loop {
             session = match session {
+                ReceiveSession::PublishingPqKey(session) => {
+                    let session = self.publish_pq_key(session, persister).await?;
+                    print_pj_uri(&session, persister);
+                    ReceiveSession::Initialized(session)
+                }
                 ReceiveSession::Initialized(proposal) =>
                     self.read_from_directory(proposal, persister).await?,
                 ReceiveSession::UncheckedOriginalPayload(proposal) =>

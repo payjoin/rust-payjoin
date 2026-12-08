@@ -11,3 +11,5 @@ payjoin = { path = "../../payjoin" }
 payjoin = { path = "../../payjoin" }
 payjoin-mailroom = { path = "../../payjoin-mailroom" }
 payjoin-test-utils = { path = "../../payjoin-test-utils" }
+bitcoin-hpke = { git = "https://github.com/payjoin/bitcoin-hpke", rev = "56266619ea706cd87e644b77b2c38a1c6eca907c" }
+bitcoin-ohttp = { git = "https://github.com/DanGould/ohttp", rev = "a9ab4c1de2f5796470ee31f8372f396ce440836d" }

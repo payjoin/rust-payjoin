@@ -23,6 +23,7 @@ use crate::BoxSendSyncError;
 pub struct TestServices {
     cert: Certificate,
     directory: (u16, Option<JoinHandle<Result<(), BoxSendSyncError>>>),
+    directory_storage: std::path::PathBuf,
     ohttp_relays: Vec<RelayEntry>,
     http_agent: Arc<Client>,
 }
@@ -42,7 +43,8 @@ impl TestServices {
         let mut root_store = RootCertStore::empty();
         root_store.add(CertificateDer::from(cert.cert.der().to_vec())).unwrap();
 
-        let directory = init_directory(cert_key, root_store.clone()).await?;
+        let (directory_port, directory_handle, directory_storage) =
+            init_directory_with_storage(cert_key, root_store.clone()).await?;
 
         let mut ohttp_relays = Vec::with_capacity(num_relays as usize);
         for _ in 0..num_relays {
@@ -54,7 +56,8 @@ impl TestServices {
 
         Ok(Self {
             cert: cert.cert,
-            directory: (directory.0, Some(directory.1)),
+            directory: (directory_port, Some(directory_handle)),
+            directory_storage,
             ohttp_relays,
             http_agent,
         })
@@ -63,6 +66,10 @@ impl TestServices {
     pub fn cert(&self) -> Vec<u8> { self.cert.der().to_vec() }
 
     pub fn directory_url(&self) -> String { format!("https://localhost:{}", self.directory.0) }
+
+    /// The directory's storage directory: its OHTTP keys and stored mailbox payloads, for tests
+    /// that check what someone holding the directory's records could read.
+    pub fn directory_storage(&self) -> &std::path::Path { &self.directory_storage }
 
     pub fn take_directory_handle(&mut self) -> JoinHandle<Result<(), BoxSendSyncError>> {
         self.directory.1.take().expect("directory handle not found")
@@ -126,7 +133,19 @@ pub async fn init_directory(
     (u16, tokio::task::JoinHandle<std::result::Result<(), BoxSendSyncError>>),
     BoxSendSyncError,
 > {
+    let (port, handle, _storage) = init_directory_with_storage(local_cert_key, root_store).await?;
+    Ok((port, handle))
+}
+
+async fn init_directory_with_storage(
+    local_cert_key: (Vec<u8>, Vec<u8>),
+    root_store: RootCertStore,
+) -> std::result::Result<
+    (u16, tokio::task::JoinHandle<std::result::Result<(), BoxSendSyncError>>, std::path::PathBuf),
+    BoxSendSyncError,
+> {
     let tempdir = tempdir()?;
+    let storage = tempdir.path().to_path_buf();
     let config = payjoin_mailroom::config::Config::new(
         "[::]:0".parse().expect("valid listener address"),
         tempdir.path().to_path_buf(),
@@ -146,7 +165,7 @@ pub async fn init_directory(
         handle.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string().into())
     });
 
-    Ok((port, handle))
+    Ok((port, handle, storage))
 }
 
 pub async fn init_ohttp_relay(

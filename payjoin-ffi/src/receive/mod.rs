@@ -248,6 +248,7 @@ macro_rules! impl_resolution_for_receiver {
     };
 }
 
+impl_terminal_cancel_for_receiver!(PublishingPqKey);
 impl_terminal_cancel_for_receiver!(Initialized);
 impl_terminal_cancel_for_receiver!(UncheckedOriginalPayload);
 impl_pending_fallback_cancel_for_receiver!(MaybeInputsOwned);
@@ -326,6 +327,7 @@ impl From<ReceiverSessionOutcome> for payjoin::receive::v2::SessionOutcome {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum ReceiveSession {
+    PublishingPqKey { inner: Arc<PublishingPqKey> },
     Initialized { inner: Arc<Initialized> },
     UncheckedOriginalPayload { inner: Arc<UncheckedOriginalPayload> },
     MaybeInputsOwned { inner: Arc<MaybeInputsOwned> },
@@ -346,6 +348,8 @@ impl From<payjoin::receive::v2::ReceiveSession> for ReceiveSession {
     fn from(value: payjoin::receive::v2::ReceiveSession) -> Self {
         use payjoin::receive::v2::ReceiveSession;
         match value {
+            ReceiveSession::PublishingPqKey(inner) =>
+                Self::PublishingPqKey { inner: Arc::new(PublishingPqKey(inner)) },
             ReceiveSession::Initialized(inner) =>
                 Self::Initialized { inner: Arc::new(inner.into()) },
             ReceiveSession::UncheckedOriginalPayload(inner) =>
@@ -431,6 +435,7 @@ pub fn close_receiver_session(
 fn core_session(session: ReceiveSession) -> payjoin::receive::v2::ReceiveSession {
     use payjoin::receive::v2::ReceiveSession as Core;
     match session {
+        ReceiveSession::PublishingPqKey { inner } => Core::PublishingPqKey(inner.0.clone()),
         ReceiveSession::Initialized { inner } => Core::Initialized(inner.0.clone()),
         ReceiveSession::UncheckedOriginalPayload { inner } =>
             Core::UncheckedOriginalPayload(inner.0.clone()),
@@ -510,7 +515,7 @@ pub struct InitialReceiveTransition(
             Option<
                 payjoin::persist::NextStateTransition<
                     payjoin::receive::v2::SessionEvent,
-                    payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
+                    payjoin::receive::v2::InitialReceiver,
                 >,
             >,
         >,
@@ -522,7 +527,7 @@ impl InitialReceiveTransition {
     pub fn save(
         &self,
         persister: Arc<dyn JsonReceiverSessionPersister>,
-    ) -> Result<Initialized, ForeignError> {
+    ) -> Result<InitialReceiver, ForeignError> {
         let adapter = CallbackPersisterAdapter::new(persister);
         let mut inner = self.0.write().expect("Lock should not be poisoned");
 
@@ -535,7 +540,7 @@ impl InitialReceiveTransition {
     pub async fn save_async(
         &self,
         persister: Arc<dyn JsonReceiverSessionPersisterAsync>,
-    ) -> Result<Initialized, ForeignError> {
+    ) -> Result<InitialReceiver, ForeignError> {
         let adapter = AsyncCallbackPersisterAdapter::new(persister);
         let value = {
             let mut inner = self.0.write().expect("Lock should not be poisoned");
@@ -544,6 +549,109 @@ impl InitialReceiveTransition {
 
         let res = value.save_async(&adapter).await?;
         Ok(res.into())
+    }
+}
+
+/// The state a new receiver session starts in.
+///
+/// A session that offers BIP 77's post-quantum layer stores its key message at the directory
+/// before its Payjoin URI can be shared. Any other session's URI can be shared at once.
+#[derive(Clone, uniffi::Enum)]
+pub enum InitialReceiver {
+    PublishingPqKey { inner: Arc<PublishingPqKey> },
+    Initialized { inner: Arc<Initialized> },
+}
+
+impl From<payjoin::receive::v2::InitialReceiver> for InitialReceiver {
+    fn from(value: payjoin::receive::v2::InitialReceiver) -> Self {
+        match value {
+            payjoin::receive::v2::InitialReceiver::PublishingPqKey(inner) =>
+                Self::PublishingPqKey { inner: Arc::new(PublishingPqKey(inner)) },
+            payjoin::receive::v2::InitialReceiver::Initialized(inner) =>
+                Self::Initialized { inner: Arc::new(inner.into()) },
+        }
+    }
+}
+
+/// A receiver session storing its post-quantum key message at the directory, which it must do
+/// before its Payjoin URI is shared.
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PublishingPqKey(payjoin::receive::v2::Receiver<payjoin::receive::v2::PublishingPqKey>);
+
+#[derive(uniffi::Object)]
+#[allow(clippy::type_complexity)]
+pub struct PublishingPqKeyTransition(
+    Arc<
+        RwLock<
+            Option<
+                payjoin::persist::MaybeTransientTransition<
+                    payjoin::receive::v2::SessionEvent,
+                    payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
+                    payjoin::receive::ProtocolError,
+                    payjoin::receive::v2::Receiver<payjoin::receive::v2::PublishingPqKey>,
+                >,
+            >,
+        >,
+    >,
+);
+
+#[uniffi::export]
+impl PublishingPqKeyTransition {
+    pub fn save(
+        &self,
+        persister: Arc<dyn JsonReceiverSessionPersister>,
+    ) -> Result<Initialized, ReceiverPersistedError> {
+        let adapter = CallbackPersisterAdapter::new(persister);
+        let mut inner = self.0.write().expect("Lock should not be poisoned");
+
+        let value = inner.take().expect("Already saved or moved");
+
+        let res = value.save(&adapter).map_err(ReceiverPersistedError::from)?;
+        Ok(res.into())
+    }
+
+    pub async fn save_async(
+        &self,
+        persister: Arc<dyn JsonReceiverSessionPersisterAsync>,
+    ) -> Result<Initialized, ReceiverPersistedError> {
+        let adapter = AsyncCallbackPersisterAdapter::new(persister);
+        let value = {
+            let mut inner = self.0.write().expect("Lock should not be poisoned");
+            inner.take().expect("Already saved or moved")
+        };
+
+        let res = value.save_async(&adapter).await.map_err(ReceiverPersistedError::from)?;
+        Ok(res.into())
+    }
+}
+
+#[uniffi::export]
+impl PublishingPqKey {
+    /// Construct the request that stores the session's post-quantum key message at the
+    /// directory.
+    pub fn create_pq_key_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestResponse, ReceiverCreateRequestError> {
+        self.0
+            .create_pq_key_request(ohttp_relay)
+            .map(|(req, ctx)| RequestResponse {
+                request: req.into(),
+                client_response: Arc::new(ctx.into()),
+            })
+            .map_err(Into::into)
+    }
+
+    /// Process the directory's response to the request from
+    /// [`PublishingPqKey::create_pq_key_request`].
+    ///
+    /// Saving the transition yields the [`Initialized`] session, whose Payjoin URI can be
+    /// shared. If the directory didn't store the key message, it fails with a transient error:
+    /// make another request.
+    pub fn process_response(&self, body: &[u8], ctx: &ClientResponse) -> PublishingPqKeyTransition {
+        PublishingPqKeyTransition(Arc::new(RwLock::new(Some(
+            self.0.clone().process_pq_key_response(body, ctx.into()),
+        ))))
     }
 }
 
@@ -681,14 +789,18 @@ impl ReceiverBuilder {
         let parsed_address = payjoin::bitcoin::Address::from_str(address.as_str())
             .map_err(BuildReceiverError::from)?
             .assume_checked();
-        Ok(Self(
-            payjoin::receive::v2::ReceiverBuilder::new(
-                parsed_address,
-                directory,
-                Arc::unwrap_or_clone(ohttp_keys).into(),
-            )
-            .map_err(BuildReceiverError::from)?,
-        ))
+        let ohttp_keys = Arc::unwrap_or_clone(ohttp_keys);
+        let pq_ohttp_keys = ohttp_keys.1.clone();
+        let builder = payjoin::receive::v2::ReceiverBuilder::new(
+            parsed_address,
+            directory,
+            ohttp_keys.into(),
+        )
+        .map_err(BuildReceiverError::from)?;
+        Ok(Self(match pq_ohttp_keys {
+            Some(pq_ohttp_keys) => builder.with_post_quantum(pq_ohttp_keys),
+            None => builder,
+        }))
     }
 
     pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {

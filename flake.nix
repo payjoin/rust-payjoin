@@ -120,6 +120,7 @@
             || (builtins.match ".*\\.html$" path != null)
             || (builtins.match ".*fuzz_targets/.*\\.jsonl$" path != null)
             || (builtins.match ".*payjoin/tests/vectors/bip77-pq-vectors\\.json$" path != null)
+            || (builtins.match ".*payjoin/tests/vectors/payjoin-1\\.3\\.0-sessions\\.json$" path != null)
             || (craneLibVersions.msrv.filterCargoSources path type);
           name = "source";
         };

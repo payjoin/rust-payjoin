@@ -24,6 +24,7 @@
   `Receiver<Initialized>` that offers `pj_uri`. Add a `PublishingPqKey`
   arm wherever you match `ReceiveSession`. A restored session resumes
   there until the key message is stored.
+- Session logs saved by payjoin 1.3.0 still replay.
 
 ### API Additions
 

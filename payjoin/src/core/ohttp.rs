@@ -278,7 +278,6 @@ pub(crate) fn process_post_res(
 ///
 /// A directory that predates post-quantum OHTTP answers with `404`, which reads as offering no
 /// post-quantum configuration, like a list that has none.
-#[allow(dead_code)]
 pub(crate) fn process_config_list_res(
     res: &[u8],
     ohttp_context: OhttpResponse,
@@ -447,6 +446,11 @@ impl OhttpKeys {
 }
 
 /// A directory's post-quantum OHTTP key configuration.
+///
+/// One RFC 9458 key configuration whose KEM is ML-KEM-768 (0x0041) and which offers
+/// HKDF-SHA256 with ChaCha20Poly1305. A receiver that passes it to
+/// [`ReceiverBuilder::with_post_quantum`](crate::receive::v2::ReceiverBuilder::with_post_quantum)
+/// commits its Payjoin URI to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqOhttpKeys(Vec<u8>);
 
@@ -465,7 +469,6 @@ impl PqOhttpKeys {
     ///
     /// Returns `None` when the bytes are not such a list or the list has no usable
     /// post-quantum configuration, which means the directory does not offer post-quantum OHTTP.
-    #[allow(dead_code)]
     pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
         Self::all_from_config_list(bytes).into_iter().next()
     }
@@ -485,7 +488,6 @@ impl PqOhttpKeys {
     }
 
     /// The RFC 9458 encoding of this key configuration.
-    #[allow(dead_code)]
     pub fn encode(&self) -> Vec<u8> { self.0.clone() }
 
     pub(crate) fn key_config(&self) -> Result<ohttp::KeyConfig, OhttpEncapsulationError> {

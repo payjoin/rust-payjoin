@@ -110,7 +110,6 @@ fn tweak(preimage: &[u8]) -> [u8; 32] {
 /// Fails with [`KeyMessageError::TweakMismatch`] in the negligible case that the tweak is not
 /// below the curve order or cancels the internal key. A fresh ML-KEM key then gives another
 /// tweak.
-#[allow(dead_code)]
 pub(crate) fn tweak_receiver_key(
     internal_key: &HpkeKeyPair,
     ek: &[u8; EK_BYTES],
@@ -128,7 +127,6 @@ fn key_message_prk(receiver_key: &HpkePublicKey) -> [u8; 32] {
 }
 
 /// The mailbox holding the key message of the session whose receiver key is `receiver_key`.
-#[allow(dead_code)]
 pub(crate) fn key_mailbox_id(receiver_key: &HpkePublicKey) -> crate::uri::ShortId {
     let mut id = [0u8; 8];
     hkdf_expand(&key_message_prk(receiver_key), INFO_KEY_ID, &mut id);
@@ -144,7 +142,6 @@ fn key_message_key(receiver_key: &HpkePublicKey) -> [u8; 32] {
 /// Seal the key message for an ML-KEM-768 key, zero-padded, under a key derived from the
 /// tweaked receiver key, so the directory holding it can't read it. Returns that receiver key
 /// and the message.
-#[allow(dead_code)]
 pub(crate) fn seal_key_message(
     internal_key: &HpkePublicKey,
     ek: &[u8; EK_BYTES],
@@ -270,7 +267,6 @@ pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
 pub(crate) struct MlKemSecretKey([u8; MLKEM_SEED_BYTES]);
 
 impl MlKemSecretKey {
-    #[allow(dead_code)]
     pub(crate) fn generate() -> Self {
         let mut seed = [0u8; MLKEM_SEED_BYTES];
         hpke::rand_core::OsRng.fill_bytes(&mut seed);
@@ -284,7 +280,6 @@ impl MlKemSecretKey {
         MlKemPrivateKey::from_bytes(&self.0).expect("every 64-byte seed is a valid private key")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn encapsulation_key(&self) -> [u8; EK_BYTES] {
         let pk = <MlKem768 as Kem>::sk_to_pk(&self.private_key());
         let mut ek = [0u8; EK_BYTES];

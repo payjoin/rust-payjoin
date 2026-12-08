@@ -60,7 +60,7 @@ use payjoin::bitcoin::{Address, Amount, FeeRate, Network};
 use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
 use payjoin::persist::{InMemoryPersister, OptionalTransitionOutcome};
 use payjoin::receive::v1::build_v1_pj_uri;
-use payjoin::receive::v2::{ReceiverBuilder, SessionEvent};
+use payjoin::receive::v2::{InitialReceiver, ReceiverBuilder, SessionEvent};
 use payjoin::send::v1::SenderBuilder as V1SenderBuilder;
 use payjoin::{HpkePublicKey, OhttpKeys, OutputSubstitution};
 
@@ -415,11 +415,15 @@ fn do_fuzz(data: &[u8]) -> Stage {
     let recv_persister = InMemoryPersister::<SessionEvent>::default();
     let mut directory = MockDirectory::default();
 
-    let session = ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys)
-        .expect("valid directory url")
-        .build()
-        .save(&recv_persister)
-        .expect("session creation persists");
+    let InitialReceiver::Initialized(session) =
+        ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys)
+            .expect("valid directory url")
+            .build()
+            .save(&recv_persister)
+            .expect("session creation persists")
+    else {
+        panic!("a classic receiver session can share its URI at once")
+    };
 
     // First poll hits the empty-mailbox stasis path (202, no results).
     let (req, ctx) = session.create_poll_request(RELAY).expect("poll request");

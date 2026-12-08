@@ -72,7 +72,7 @@ class PersistenceCallbackTests {
     fun receiverCloseFailurePropagates() {
         val p = ControlledPersister()
         receiverBuilder().use { builder ->
-            builder.build().use { it.save(p) }.use { receiver ->
+            builder.build().use { it.save(p).initialized() }.use { receiver ->
                 p.failure = "close"
                 receiver.cancel().use { transition ->
                     assertFailsWith<ReceiverPersistedException.Storage> {
@@ -183,7 +183,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
-                builder.build().use { it.saveAsync(p) }.use { receiver ->
+                builder.build().use { it.saveAsync(p).initialized() }.use { receiver ->
                     p.failure = "close"
                     receiver.cancel().use { transition ->
                         p.gated("close") {
@@ -230,7 +230,7 @@ class PersistenceCallbackTests {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
                 builder.build().use { transition ->
-                    p.gated("save") { transition.saveAsync(p) }
+                    p.gated("save") { transition.saveAsync(p) }.initialized()
                 }.use { receiver ->
                     val replay = p.gated("load") { replayReceiverEventLogAsync(p) }
                     replay.use { assertIs<ReceiveSession.Initialized>(it.state()) }
@@ -272,7 +272,7 @@ class PersistenceCallbackTests {
     fun receiverTransitionSaveFailurePropagates() {
         val p = ControlledPersister()
         receiverBuilder().use { builder ->
-            builder.build().use { it.save(p) }.use { receiver ->
+            builder.build().use { it.save(p).initialized() }.use { receiver ->
                 p.failure = "save"
                 val before = p.events.size
                 receiver.cancel().use { transition ->
@@ -307,7 +307,7 @@ class PersistenceCallbackTests {
         withTimeout(15_000) {
             val p = ControlledAsyncPersister()
             receiverBuilder().use { builder ->
-                builder.build().use { it.saveAsync(p) }.use { receiver ->
+                builder.build().use { it.saveAsync(p).initialized() }.use { receiver ->
                     p.failure = "save"
                     val before = p.events.size
                     receiver.cancel().use { transition ->
@@ -350,7 +350,7 @@ private fun receiverBuilder(): ReceiverBuilder = OhttpKeys.decode(ohttpKeysData)
 }
 
 private fun senderBuilder(): SenderBuilder = receiverBuilder().use { builder ->
-    builder.build().use { it.save(ControlledPersister()) }.use { receiver ->
+    builder.build().use { it.save(ControlledPersister()).initialized() }.use { receiver ->
         receiver.pjUri().use { SenderBuilder(originalPsbt(), it) }
     }
 }

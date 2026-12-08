@@ -136,7 +136,7 @@ class IntegrationTests {
         // **********************
         // Inside the Receiver:
         val session = ReceiverBuilder(receiverAddress, directory, ohttpKeys).use { builder ->
-            builder.build().use { it.save(recvPersister) }
+            builder.build().use { it.save(recvPersister).initialized() }
         }
         session.use {
             val firstPoll = pollReceiver(session, recvPersister, http, relay)

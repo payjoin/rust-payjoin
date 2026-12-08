@@ -32,6 +32,8 @@ _core = [
   "bitcoin/serde",
 ]
 directory = []
+#[doc = "Reads payjoin parameters off a `bitcoin_uri::Uri`. The `bitcoin_uri` types this exposes are not covered by this crate's semver until `bitcoin_uri` reaches 1.0."]
+bitcoin-uri = []
 v1 = ["_core"]
 v2 = ["_core", "hpke", "hkdf", "bhttp", "ohttp", "directory"]
 #[doc = "Functions to fetch OHTTP keys via CONNECT proxy using reqwest. Enables `v2` since only `v2` uses OHTTP."]

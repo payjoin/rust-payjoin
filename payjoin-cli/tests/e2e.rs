@@ -104,18 +104,27 @@ mod e2e {
         out
     }
 
-    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<(), BoxError> {
+    /// Run the sender until it has posted the Original PSBT and polled once.
+    ///
+    /// Returns whether it fetched the receiver's post-quantum keys first.
+    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<bool, BoxError> {
         let mut stdout = cli_sender.stdout.take().expect("failed to take stdout of child process");
+        let fetched_pq_keys = std::sync::atomic::AtomicBool::new(false);
         let timeout = tokio::time::Duration::from_secs(35);
         let res = tokio::time::timeout(
             timeout,
-            wait_for_stdout_match(&mut stdout, |line| line.contains("No response yet.")),
+            wait_for_stdout_match(&mut stdout, |line| {
+                if line.contains("Fetched the receiver's post-quantum keys.") {
+                    fetched_pq_keys.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                line.contains("No response yet.")
+            }),
         )
         .await?;
 
         terminate(cli_sender).await.expect("Failed to kill payjoin-cli initial sender");
         assert!(res.is_some(), "Fallback send was not detected");
-        Ok(())
+        Ok(fetched_pq_keys.into_inner())
     }
 
     #[cfg(feature = "v1")]
@@ -312,6 +321,7 @@ mod e2e {
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
             let bip21 = get_bip21_from_receiver(cli_receive_initiator).await;
+            assert!(bip21.contains("-PQ1"), "URI should offer the post-quantum layer: {bip21}");
             let cli_send_initiator = Command::new(payjoin_cli)
                 .arg("--root-certificate")
                 .arg(cert_path)
@@ -331,7 +341,8 @@ mod e2e {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
-            send_until_request_timeout(cli_send_initiator).await?;
+            let fetched_pq_keys = send_until_request_timeout(cli_send_initiator).await?;
+            assert!(fetched_pq_keys, "sender should fetch the receiver's post-quantum keys");
 
             let cli_receive_resumer = Command::new(payjoin_cli)
                 .arg("--root-certificate")
@@ -1576,14 +1587,34 @@ mod e2e {
             let cookie_file = &bitcoind.params.cookie_file;
             let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
             let directory = &services.directory_url();
-            // A relay that closes every connection unanswered, so every
-            // request to it fails. Holding the listener keeps another process
-            // from taking the port.
+            // A relay that forwards to a working relay until the receiver
+            // prints its URI, and then closes every connection, open or new,
+            // so the receiver's poll fails. The receiver reads the
+            // directory's key configuration list through a relay before its
+            // session exists, and stores its key message through one after
+            // saving the session, both before it prints its URI. Holding the
+            // listener keeps another process from taking the port.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let dead_relay = format!("http://{}", listener.local_addr()?);
-            let dead_relay_server = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    drop(stream);
+            let relay = format!("http://{}", listener.local_addr()?);
+            let upstream = services.ohttp_relay_url().trim_start_matches("http://").to_owned();
+            let (relay_open, relay_open_rx) = tokio::sync::watch::channel(true);
+            let relay_server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut open = relay_open_rx.clone();
+                    if !*open.borrow() {
+                        continue;
+                    }
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream).await
+                        else {
+                            return;
+                        };
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream) => {}
+                            _ = open.wait_for(|open| !open) => {}
+                        }
+                    });
                 }
             });
 
@@ -1597,7 +1628,7 @@ mod e2e {
                 .arg("--db-path")
                 .arg(&receiver_db_path)
                 .arg("--ohttp-relays")
-                .arg(&dead_relay)
+                .arg(&relay)
                 .arg("receive")
                 .arg(RECEIVE_SATS)
                 .arg("--pj-directories")
@@ -1608,13 +1639,25 @@ mod e2e {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("Failed to execute payjoin-cli receiver");
-            let mut receiver_stdout =
+            let receiver_stdout =
                 cli_receiver.stdout.take().expect("failed to take stdout of receiver");
             let timeout = tokio::time::Duration::from_secs(60);
-            let output =
-                tokio::time::timeout(timeout, read_all_stdout(&mut receiver_stdout)).await?;
+            let output = tokio::time::timeout(timeout, async {
+                let mut lines = BufReader::new(receiver_stdout).lines();
+                let mut out = String::new();
+                while let Some(line) = lines.next_line().await? {
+                    println!("{line}");
+                    if line.to_ascii_uppercase().starts_with("BITCOIN") {
+                        relay_open.send_replace(false);
+                    }
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                Ok::<_, std::io::Error>(out)
+            })
+            .await??;
             let status = cli_receiver.wait().await?;
-            dead_relay_server.abort();
+            relay_server.abort();
 
             assert!(status.success(), "a transient error should not fail the run: {status}");
             assert!(

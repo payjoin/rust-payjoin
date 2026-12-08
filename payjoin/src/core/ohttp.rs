@@ -31,7 +31,6 @@ pub(crate) enum Encapsulation<'a> {
     Classic(&'a OhttpKeys),
     /// An RFC 9458 request to the directory's ML-KEM-768 key configuration, carried as the
     /// content of a request to the gateway itself under the secp256k1 key configuration.
-    #[allow(dead_code)]
     Nested(&'a OhttpKeys, &'a PqOhttpKeys),
 }
 

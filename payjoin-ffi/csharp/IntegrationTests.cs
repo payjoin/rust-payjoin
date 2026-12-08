@@ -757,7 +757,8 @@ namespace Payjoin.Tests
             // receiver side persists its own.
             using var senderBuilder = new SenderBuilder(psbt, pjUri);
             using var senderTransition = senderBuilder.BuildRecommended(1000);
-            using var reqCtx = senderTransition.Save(senderPersister);
+            using var initialSender = senderTransition.Save(senderPersister);
+            var reqCtx = Assert.IsType<InitialSender.WithReplyKey>(initialSender).Inner;
 
             // Post the original PSBT to the receiver's directory mailbox, OHTTP
             // encapsulated like every other hop.

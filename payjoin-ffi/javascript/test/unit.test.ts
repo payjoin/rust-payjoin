@@ -271,9 +271,13 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersister();
-            const withReplyKey = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
+            const initialSender = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
                 .buildRecommended(BigInt(1000))
                 .save(senderPersister);
+            assert.ok(
+                initialSender instanceof payjoin.InitialSender.WithReplyKey,
+            );
+            const withReplyKey = initialSender.inner.inner;
 
             const cancelTransition = withReplyKey.cancel();
             const pendingFallback = cancelTransition.save(senderPersister);
@@ -319,12 +323,16 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             const uri = receiver.pjUri();
 
             const senderPersister = new InMemorySenderPersisterAsync();
-            const withReplyKey = await new payjoin.SenderBuilder(
+            const initialSender = await new payjoin.SenderBuilder(
                 ORIGINAL_PSBT,
                 uri,
             )
                 .buildRecommended(BigInt(1000))
                 .saveAsync(senderPersister);
+            assert.ok(
+                initialSender instanceof payjoin.InitialSender.WithReplyKey,
+            );
+            const withReplyKey = initialSender.inner.inner;
 
             const cancelTransition = withReplyKey.cancel();
             const pendingFallback =

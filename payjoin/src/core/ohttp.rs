@@ -1066,6 +1066,24 @@ pub(crate) mod test {
         (inner_request, response)
     }
 
+    /// Open a classic `request` at `server` and answer it with `status` and `body`. Returns the
+    /// BHTTP request and the encapsulated response.
+    pub(crate) fn answer_classic(
+        server: &ohttp::Server,
+        request: &[u8],
+        status: u16,
+        body: &[u8],
+    ) -> (bhttp::Message, Vec<u8>) {
+        assert_eq!(request.len(), ENCAPSULATED_MESSAGE_BYTES);
+        let (bhttp_request, server_response) = server.decapsulate(request).unwrap();
+        let bhttp_request =
+            bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&bhttp_request)).unwrap();
+        let response = bhttp_response(status, None, body, ENCAPSULATED_MESSAGE_BYTES - 32 - N_T);
+        let response = server_response.encapsulate(&response).unwrap();
+        assert_eq!(response.len(), ENCAPSULATED_MESSAGE_BYTES);
+        (bhttp_request, response)
+    }
+
     /// Encapsulate a nested GET of a mailbox and have the gateway answer it.
     fn nested_get(answer: NestedAnswer<'_>) -> (Vec<u8>, OhttpResponse) {
         let (server, ohttp_keys, pq_ohttp_keys) = nested_gateway();

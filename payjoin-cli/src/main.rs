@@ -18,6 +18,8 @@ compile_error!("At least one of the features ['v1', 'v2'] must be enabled");
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_crypto_provider()?;
+
     let env_filter =
         EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).from_env_lossy();
     tracing_subscriber::fmt().with_target(true).with_level(true).with_env_filter(env_filter).init();
@@ -62,6 +64,18 @@ async fn main() -> Result<()> {
     };
 
     Ok(())
+}
+
+/// Install aws-lc-rs as the process-wide rustls `CryptoProvider`.
+///
+/// aws-lc-rs offers the hybrid post-quantum X25519MLKEM768 key exchange.
+/// bitreq also enables ring, so rustls cannot pick a provider on its own.
+/// reqwest, bitreq and the v1 TLS server all use this process-wide default,
+/// and reqwest has no provider of its own to fall back to.
+fn install_crypto_provider() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a rustls CryptoProvider was already installed"))
 }
 
 /// Open the database without connecting to bitcoind.

@@ -61,12 +61,11 @@ impl RelayConfig {
 
     fn new(
         default_gateway: GatewayUri,
-        into_client: impl Into<HttpClient>,
+        client: HttpClient,
         sentinel_tag: SentinelTag,
         metrics: MetricsService,
         purposes: AllowedPurposes,
     ) -> Self {
-        let client = into_client.into();
         let prober = Prober::new_with_client(client.clone(), purposes);
         RelayConfig {
             default_gateway,
@@ -115,12 +114,13 @@ impl Service {
         default_gateway: Option<GatewayUri>,
         metrics: MetricsService,
         purposes: AllowedPurposes,
-    ) -> Self {
+    ) -> Result<Self, rustls::Error> {
         let gateway_origin = default_gateway
             .unwrap_or_else(|| GatewayUri::from_str(DEFAULT_GATEWAY).expect("valid gateway uri"));
-        let config = RelayConfig::new(gateway_origin, root_store, sentinel_tag, metrics, purposes);
+        let client = HttpClient::try_from(root_store)?;
+        let config = RelayConfig::new(gateway_origin, client, sentinel_tag, metrics, purposes);
         config.prober.assert_opt_in(&config.default_gateway).await;
-        Self { config: Arc::new(config) }
+        Ok(Self { config: Arc::new(config) })
     }
 }
 
@@ -169,18 +169,28 @@ impl From<HttpsConnectorBuilder<WantsSchemes>> for HttpClient {
 }
 
 impl Default for HttpClient {
-    fn default() -> Self { HttpsConnectorBuilder::new().with_webpki_roots().into() }
+    /// An HTTPS client trusting the webpki roots.
+    ///
+    /// `crate::crypto_provider` only returns a provider that supports
+    /// rustls's safe default protocol versions, falling back to aws-lc-rs
+    /// when an installed provider does not, so building the config cannot
+    /// fail.
+    fn default() -> Self {
+        let tls_config = crate::webpki_client_config()
+            .expect("crypto_provider returns a provider supporting the safe default versions");
+        HttpsConnectorBuilder::new().with_tls_config(tls_config).into()
+    }
 }
 
-impl From<rustls::RootCertStore> for HttpClient {
-    fn from(root_store: rustls::RootCertStore) -> Self {
-        HttpsConnectorBuilder::new()
-            .with_tls_config(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth(),
-            )
-            .into()
+impl TryFrom<rustls::RootCertStore> for HttpClient {
+    type Error = rustls::Error;
+
+    fn try_from(root_store: rustls::RootCertStore) -> Result<Self, Self::Error> {
+        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(HttpsConnectorBuilder::new().with_tls_config(tls_config).into())
     }
 }
 

@@ -251,7 +251,12 @@ impl App {
         )?;
         let certs = vec![CertificateDer::from(cert_der)];
 
-        let mut server_config = ServerConfig::builder()
+        let provider = tokio_rustls::rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no rustls CryptoProvider installed"))?;
+        let mut server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("TLS error: {}", e))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| anyhow::anyhow!("TLS error: {}", e))?;

@@ -426,6 +426,9 @@ mod tests {
     const HANG_GUARD: Duration = Duration::from_secs(20);
 
     fn manager(relays: &[&MockRelay], db_dir: &Path) -> (MailroomManager, Arc<Database>) {
+        // `main` is not run in unit tests, and reqwest has no fallback
+        // provider. Another test may have installed it already.
+        let _ = crate::install_crypto_provider();
         let relays = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(",");
         let cli = Cli::parse_from([
             "payjoin-cli",

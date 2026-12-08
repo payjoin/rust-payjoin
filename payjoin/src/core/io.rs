@@ -1,8 +1,30 @@
 //! IO-related types and functions. Specifically, fetching OHTTP keys from a payjoin directory.
+//!
+//! # TLS crypto provider
+//!
+//! The helpers here use the process-wide default rustls
+//! [`CryptoProvider`](rustls::crypto::CryptoProvider) if the application
+//! installed one, and otherwise aws-lc-rs, which prefers the hybrid
+//! post-quantum X25519MLKEM768 key exchange.
+//!
+//! You can choose your own provider. Depend on `rustls` with the feature for
+//! that provider, and install it with
+//! [`CryptoProvider::install_default`](rustls::crypto::CryptoProvider::install_default)
+//! at startup, before calling these helpers. A provider without ML-KEM gives
+//! up the hybrid post-quantum key exchange.
+//!
+//! # Root certificates
+//!
+//! With an installed provider, reqwest builds the TLS config and trusts its
+//! built-in roots: the webpki roots, plus the platform's roots if the
+//! application enables a reqwest native roots feature, such as
+//! `rustls-tls-native-roots-no-provider`. Without one, the helpers trust the
+//! webpki roots only, and log a warning the first time they do.
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::ACCEPT;
-use reqwest::{Client, Proxy};
+use reqwest::{Client, ClientBuilder, Proxy};
 
 use crate::into_url::IntoUrl;
 use crate::OhttpKeys;
@@ -15,6 +37,50 @@ use crate::OhttpKeys;
 /// larger response cannot decode and is rejected before being fully buffered
 /// to prevent memory exhaustion from a hostile payjoin directory.
 pub(crate) const MAX_OHTTP_KEYS_BODY_LEN: usize = 1 + 2 + 65 + 2 + u16::MAX as usize - 3;
+
+/// A reqwest client builder trusting `extra_root` besides the default roots.
+///
+/// With an installed process-wide rustls `CryptoProvider`, reqwest builds the
+/// TLS config itself, using that provider and its built-in roots, which
+/// include the platform's roots when the application enables them. Without
+/// one, reqwest would fall back to ring, so the config is built here with
+/// aws-lc-rs, which ranks the hybrid post-quantum X25519MLKEM768 key exchange
+/// first, and trusts the webpki roots.
+fn client_builder(extra_root: Option<&[u8]>) -> Result<ClientBuilder, Error> {
+    if rustls::crypto::CryptoProvider::get_default().is_some() {
+        let mut builder = Client::builder().use_rustls_tls();
+        if let Some(cert_der) = extra_root {
+            builder = builder.add_root_certificate(reqwest::tls::Certificate::from_der(cert_der)?);
+        }
+        return Ok(builder);
+    }
+
+    // payjoin cannot see at compile time whether the application enabled a
+    // reqwest native roots feature, so warn on every fallback, once per
+    // process, rather than drop the platform's roots silently.
+    static WARN_WEBPKI_ONLY: std::sync::Once = std::sync::Once::new();
+    WARN_WEBPKI_ONLY.call_once(|| {
+        tracing::warn!(
+            "No process-wide rustls CryptoProvider installed; fetching OHTTP keys with \
+             aws-lc-rs and the webpki roots only. Platform roots from reqwest native roots \
+             features are ignored. Install a default CryptoProvider to keep them."
+        );
+    });
+
+    let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    if let Some(cert_der) = extra_root {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+            .map_err(InternalErrorInner::Rustls)?;
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(InternalErrorInner::Rustls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Client::builder().use_preconfigured_tls(tls_config))
+}
 
 /// Fetch the ohttp keys from the specified payjoin directory via proxy.
 ///
@@ -30,7 +96,7 @@ pub async fn fetch_ohttp_keys(
 ) -> Result<OhttpKeys, Error> {
     let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
     let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
-    let client = Client::builder().proxy(proxy).http1_only().build()?;
+    let client = client_builder(None)?.proxy(proxy).http1_only().build()?;
     let res = client
         .get(ohttp_keys_url.as_str())
         .timeout(Duration::from_secs(10))
@@ -58,12 +124,7 @@ pub async fn fetch_ohttp_keys_with_cert(
 ) -> Result<OhttpKeys, Error> {
     let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
     let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
-    let client = Client::builder()
-        .use_rustls_tls()
-        .add_root_certificate(reqwest::tls::Certificate::from_der(cert_der)?)
-        .proxy(proxy)
-        .http1_only()
-        .build()?;
+    let client = client_builder(Some(cert_der))?.proxy(proxy).http1_only().build()?;
     let res = client
         .get(ohttp_keys_url.as_str())
         .timeout(Duration::from_secs(10))
@@ -119,7 +180,6 @@ enum InternalErrorInner {
     ParseUrl(crate::into_url::Error),
     Reqwest(reqwest::Error),
     Io(std::io::Error),
-    #[cfg(feature = "_manual-tls")]
     Rustls(rustls::Error),
     InvalidOhttpKeys(String),
 }
@@ -143,7 +203,6 @@ macro_rules! impl_from_error {
 impl_from_error!(crate::into_url::Error, ParseUrl);
 impl_from_error!(reqwest::Error, Reqwest);
 impl_from_error!(std::io::Error, Io);
-#[cfg(feature = "_manual-tls")]
 impl_from_error!(rustls::Error, Rustls);
 
 impl std::fmt::Display for Error {
@@ -172,7 +231,6 @@ impl std::fmt::Display for InternalErrorInner {
             InvalidOhttpKeys(e) => {
                 write!(f, "Invalid ohttp keys returned from payjoin directory: {e}")
             }
-            #[cfg(feature = "_manual-tls")]
             Rustls(_) => write!(f, "TLS error"),
         }
     }
@@ -197,7 +255,6 @@ impl std::error::Error for InternalErrorInner {
             ParseUrl(e) => Some(e),
             Io(e) => Some(e),
             InvalidOhttpKeys(_) => None,
-            #[cfg(feature = "_manual-tls")]
             Rustls(e) => Some(e),
         }
     }
@@ -244,14 +301,11 @@ mod tests {
         assert_eq!(error.to_string(), "URL parse failed");
         assert_eq!(format_chain(&error), "URL parse failed: URL scheme is not allowed");
 
-        #[cfg(feature = "_manual-tls")]
-        {
-            let error = Error::from(rustls::Error::General("bad certificate".into()));
-            let chain = format_chain(&error);
-            assert_eq!(error.to_string(), "TLS error");
-            assert!(chain.starts_with("TLS error: "));
-            assert_eq!(chain.matches("bad certificate").count(), 1);
-        }
+        let error = Error::from(rustls::Error::General("bad certificate".into()));
+        let chain = format_chain(&error);
+        assert_eq!(error.to_string(), "TLS error");
+        assert!(chain.starts_with("TLS error: "));
+        assert_eq!(chain.matches("bad certificate").count(), 1);
     }
 
     fn mock_response(status: StatusCode, body: Vec<u8>) -> Response {
@@ -388,6 +442,100 @@ mod tests {
                 Err(Error::Internal(InternalError(InternalErrorInner::InvalidOhttpKeys(_))))
             ),
             "streamed body of exactly MAX_OHTTP_KEYS_BODY_LEN must not be rejected as oversized"
+        );
+    }
+
+    /// Reads an HTTP request head up to and including the blank line.
+    #[cfg(feature = "_manual-tls")]
+    async fn read_request_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.expect("request head"));
+        }
+        String::from_utf8(head).expect("UTF-8 request head")
+    }
+
+    /// With no process-wide rustls `CryptoProvider` installed, the helper must
+    /// fall back to aws-lc-rs and negotiate the hybrid post-quantum key
+    /// exchange, rather than to reqwest's built-in classical-only provider.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn fetch_ohttp_keys_with_cert_negotiates_hybrid_post_quantum_key_exchange() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        // This only holds while there is no other provider. Will fail if another provider is
+        // added.
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "a process-wide default provider would mask the helper's fallback"
+        );
+
+        let cert = payjoin_test_utils::local_cert_key();
+        let cert_der = cert.cert.der().to_vec();
+        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        // Payjoin directory: serves the OHTTP keys over TLS and reports the
+        // key exchange group the handshake settled on.
+        let directory = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory_port = directory.local_addr().unwrap().port();
+        let ohttp_keys = payjoin_test_utils::ohttp_key_config_bytes();
+        let directory_task = tokio::spawn(async move {
+            let (tcp, _) = directory.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.expect("TLS handshake");
+            let group = tls.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+            read_request_head(&mut tls).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/ohttp-keys\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                ohttp_keys.len()
+            );
+            tls.write_all(head.as_bytes()).await.unwrap();
+            tls.write_all(&ohttp_keys).await.unwrap();
+            tls.shutdown().await.unwrap();
+            group
+        });
+
+        // OHTTP relay: a plain HTTP CONNECT proxy to the directory.
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = relay.accept().await.unwrap();
+            let head = read_request_head(&mut client).await;
+            let target = head
+                .strip_prefix("CONNECT ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .expect("CONNECT request")
+                .to_owned();
+            let mut upstream = TcpStream::connect(target).await.unwrap();
+            client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        fetch_ohttp_keys_with_cert(
+            format!("http://127.0.0.1:{relay_port}").as_str(),
+            format!("https://localhost:{directory_port}").as_str(),
+            &cert_der,
+        )
+        .await
+        .expect("fetch OHTTP keys");
+
+        assert_eq!(
+            directory_task.await.unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "the helper must negotiate the hybrid post-quantum key exchange"
         );
     }
 }

@@ -125,9 +125,12 @@ impl AcmeConfig {
         storage_dir: &Path,
     ) -> tokio_rustls_acme::AcmeConfig<std::io::Error, std::io::Error> {
         let cache_dir = storage_dir.join("acme");
-        let config = tokio_rustls_acme::AcmeConfig::new(self.domains)
-            .contact(self.contact)
-            .cache(tokio_rustls_acme::caches::DirCache::new(cache_dir));
+        let config = tokio_rustls_acme::AcmeConfig::new_with_crypto_provider(
+            self.domains,
+            crate::crypto_provider(),
+        )
+        .contact(self.contact)
+        .cache(tokio_rustls_acme::caches::DirCache::new(cache_dir));
         match self.directory_url {
             Some(url) => config.directory(url),
             None => config.directory_lets_encrypt(true),

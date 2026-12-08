@@ -4,7 +4,6 @@ use std::time::Duration;
 
 type RelayEntry = (u16, Option<JoinHandle<Result<(), BoxSendSyncError>>>);
 
-use axum_server::tls_rustls::RustlsConfig;
 use http::StatusCode;
 use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{KeyId, SymmetricSuite};
@@ -13,7 +12,7 @@ pub use payjoin::persist::{InMemoryPersister, SessionPersister};
 use payjoin::OhttpKeys;
 use rcgen::Certificate;
 use reqwest::{Client, ClientBuilder};
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::RootCertStore;
 use tempfile::tempdir;
 use tokio::task::JoinHandle;
@@ -134,7 +133,9 @@ pub async fn init_directory(
         Some(payjoin_mailroom::config::V1Config::default()),
     );
 
-    let tls_config = RustlsConfig::from_der(vec![local_cert_key.0], local_cert_key.1).await?;
+    let key = PrivateKeyDer::try_from(local_cert_key.1)?;
+    let tls_config =
+        payjoin_mailroom::tls_server_config(vec![CertificateDer::from(local_cert_key.0)], key)?;
 
     let (port, handle) =
         payjoin_mailroom::serve_manual_tls(config, Some(tls_config), root_store, None)
@@ -187,11 +188,23 @@ pub fn http_agent(cert_der: Vec<u8>) -> Result<Client, BoxSendSyncError> {
     Ok(http_agent_builder(cert_der).build()?)
 }
 
+/// A client trusting only `cert_der`. It uses the process-wide default rustls
+/// `CryptoProvider` if one is installed, and otherwise aws-lc-rs, which
+/// prefers the hybrid post-quantum X25519MLKEM768 key exchange.
 fn http_agent_builder(cert_der: Vec<u8>) -> ClientBuilder {
-    ClientBuilder::new().http1_only().use_rustls_tls().add_root_certificate(
-        reqwest::tls::Certificate::from_der(cert_der.as_slice())
-            .expect("cert_der should be a valid DER-encoded certificate"),
-    )
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert_der))
+        .expect("cert_der should be a valid DER-encoded certificate");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("crypto provider supports rustls's safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    ClientBuilder::new().http1_only().use_preconfigured_tls(tls_config)
 }
 
 const TESTS_TIMEOUT: Duration = Duration::from_secs(20);

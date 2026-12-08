@@ -39,14 +39,17 @@ pub(crate) fn export_resource(operator_domain: &OperatorDomain) -> Resource {
         .build()
 }
 
-/// Build an OTLP/HTTP `SdkMeterProvider` pinned to the mailroom's `ring`
-/// crypto provider.
+/// Build an OTLP/HTTP `SdkMeterProvider` pinned to the mailroom's
+/// `crate::crypto_provider`.
 ///
-/// `opentelemetry-otlp`'s `reqwest-rustls` feature pulls in `aws-lc-rs` (plus
-/// its native `cmake` build) via `reqwest` 0.13. We avoid that by enabling only
-/// the `hyper-client` feature and supplying our own `hyper_rustls`
-/// `HttpsConnector`, which reuses the `ring`-backed `rustls` 0.23 already in
-/// the dependency graph.
+/// Rather than `opentelemetry-otlp`'s `reqwest-rustls` feature, which pulls
+/// in a second `reqwest` (0.13) that falls back to rustls's process-wide
+/// default provider, we enable only the `hyper-client` feature and supply
+/// our own `hyper_rustls` `HttpsConnector` built from
+/// `crate::webpki_client_config`. The exporter therefore uses the same
+/// crypto provider as every other TLS client in the mailroom: an installed
+/// process-wide default, or else aws-lc-rs with its hybrid post-quantum key
+/// exchange.
 ///
 /// The caller is responsible for invoking
 /// `opentelemetry::global::set_meter_provider` and installing any tracing
@@ -68,8 +71,10 @@ pub fn build_otlp_meter_provider(
     let headers: std::collections::HashMap<String, String> =
         [("Authorization".to_string(), format!("Basic {auth_token}"))].into();
 
+    let tls_config = crate::webpki_client_config()
+        .expect("crypto_provider returns a provider supporting the safe default versions");
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
@@ -178,9 +183,9 @@ mod tests {
     ///    Basic-auth header, proving the encoding + auth path survived the
     ///    version bump.
     ///
-    /// If crypto-provider overlap ever returns (e.g. `aws-lc-rs` sneaks back
-    /// in alongside `ring`), the existing compile-time / link-time tests that
-    /// guard the rustls provider selection catch that; this test does not.
+    /// This test does not check which crypto provider or key exchange the
+    /// exporter negotiates; the connector takes `crate::webpki_client_config`,
+    /// whose provider is covered by the post-quantum tests in `lib.rs`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn otlp_exporter_posts_metrics_over_http() {
         let mut server = mockito::Server::new_async().await;

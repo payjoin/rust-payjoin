@@ -1731,10 +1731,14 @@ mod e2e {
         let cert = local_cert_key();
         let cert_path = temp_dir.path().join("localhost.crt");
         std::fs::write(&cert_path, cert.cert.der())?;
-        let tls_config = ServerConfig::builder().with_no_client_auth().with_single_cert(
-            vec![CertificateDer::from(cert.cert.der().to_vec())],
-            PrivateKeyDer::try_from(cert.signing_key.serialize_der())?,
-        )?;
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let tls_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.cert.der().to_vec())],
+                PrivateKeyDer::try_from(cert.signing_key.serialize_der())?,
+            )?;
         let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

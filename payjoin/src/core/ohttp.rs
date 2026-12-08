@@ -31,7 +31,6 @@ pub(crate) enum Encapsulation<'a> {
     Classic(&'a OhttpKeys),
     /// An RFC 9458 request to the directory's ML-KEM-768 key configuration, carried as the
     /// content of a request to the gateway itself under the secp256k1 key configuration.
-    #[allow(dead_code)]
     Nested(&'a OhttpKeys, &'a PqOhttpKeys),
 }
 
@@ -549,13 +548,13 @@ const MIN_CONFIG_BYTES: usize = CONFIG_KEM_ID_END + 2 + 4;
 
 impl serde::Serialize for PqOhttpKeys {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        crate::pq::hex_bytes::serialize(&self.0, serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for PqOhttpKeys {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes: Vec<u8> = crate::pq::hex_bytes::deserialize(deserializer)?;
         PqOhttpKeys::decode(&bytes).map_err(serde::de::Error::custom)
     }
 }
@@ -983,6 +982,31 @@ pub(crate) mod test {
         let ohttp_keys = OhttpKeys(Box::new(classic.clone()));
         let pq_ohttp_keys = PqOhttpKeys::decode(&pq.encode().unwrap()).unwrap();
         (ohttp::Server::new_with_configs(vec![classic, pq]).unwrap(), ohttp_keys, pq_ohttp_keys)
+    }
+
+    /// A post-quantum key configuration is stored as hex in JSON and as its bytes in a binary
+    /// format, and a stored form that isn't hex is refused.
+    #[test]
+    fn pq_ohttp_keys_serde() {
+        let (_, _, pq_ohttp_keys) = nested_gateway();
+        let encoded = pq_ohttp_keys.encode();
+        let json = serde_json::to_value(&pq_ohttp_keys).unwrap();
+        assert_eq!(json.as_str().map(str::len), Some(2 * encoded.len()));
+        assert_eq!(serde_json::from_value::<PqOhttpKeys>(json).unwrap(), pq_ohttp_keys);
+
+        let stored = crate::pq::hex_bytes::binary::to_bytes(&pq_ohttp_keys).unwrap();
+        assert_eq!(stored, encoded);
+        assert_eq!(
+            crate::pq::hex_bytes::binary::from_bytes::<PqOhttpKeys>(&stored).unwrap(),
+            pq_ohttp_keys
+        );
+
+        let hex = serde_json::to_string(&pq_ohttp_keys).unwrap();
+        let odd = format!("{}\"", &hex[..hex.len() - 2]);
+        let not_hex = format!("\"zz{}", &hex[3..]);
+        for json in [odd, not_hex] {
+            assert!(serde_json::from_str::<PqOhttpKeys>(&json).is_err());
+        }
     }
 
     /// A known-length BHTTP response, zero-padded to `padded_len`.

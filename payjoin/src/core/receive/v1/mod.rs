@@ -59,7 +59,7 @@ impl UncheckedOriginalPayload {
         let (psbt, params) = crate::receive::parse_payload(base64, query, SUPPORTED_VERSIONS)
             .map_err(ProtocolError::OriginalPayload)?;
 
-        Ok(Self { original: OriginalPayload { psbt, params } })
+        Ok(Self { original: OriginalPayload::new(psbt, params) })
     }
 }
 
@@ -547,16 +547,14 @@ mod tests {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::One])
             .expect("Could not parse params from query str");
         UncheckedOriginalPayload {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
+            original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params),
         }
     }
 
     fn maybe_inputs_owned_from_test_vector() -> MaybeInputsOwned {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::One])
             .expect("Could not parse params from query str");
-        MaybeInputsOwned {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
-        }
+        MaybeInputsOwned { original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params) }
     }
 
     fn wants_outputs_from_test_vector(proposal: UncheckedOriginalPayload) -> WantsOutputs {

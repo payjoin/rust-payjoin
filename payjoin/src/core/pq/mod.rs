@@ -301,13 +301,13 @@ impl fmt::Debug for MlKemSecretKey {
 
 impl Serialize for MlKemSecretKey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
+        hex_bytes::serialize(&self.0, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for MlKemSecretKey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes: Vec<u8> = hex_bytes::deserialize(deserializer)?;
         bytes
             .try_into()
             .map(Self)
@@ -318,7 +318,7 @@ impl<'de> Deserialize<'de> for MlKemSecretKey {
 /// The PSK of every reply in a session whose Message A was post-quantum, exported from the
 /// inner Message A context. Both parties keep only this secret, not the context.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ReplySecret([u8; SECRET_BYTES]);
+pub(crate) struct ReplySecret(#[serde(with = "hex_bytes")] [u8; SECRET_BYTES]);
 
 impl fmt::Debug for ReplySecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -348,7 +348,6 @@ pub(crate) fn message_a_body(psbt: &[u8], query: &str) -> Result<Vec<u8>, HpkeEr
 /// string. A query string has no zero byte, so it ends where the zero padding starts.
 ///
 /// Returns `None` if the PSBT length runs past the end of the plaintext.
-#[allow(dead_code)]
 pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = body.split_first_chunk::<LEN_PREFIX_BYTES>()?;
     let (psbt, rest) = rest.split_at_checked(u16::from_be_bytes(*len) as usize)?;
@@ -393,7 +392,6 @@ where
 ///
 /// The post-quantum form is tried first. A message whose post-quantum outer layer opens but
 /// whose inner layer does not is rejected, never retried as classic.
-#[allow(dead_code)]
 pub(crate) fn decrypt_message_a(
     message_a: &[u8],
     receiver_sk: &HpkeSecretKey,
@@ -425,7 +423,6 @@ pub(crate) fn decrypt_message_a(
 }
 
 /// Encrypt a post-quantum Message B, the form every reply to a post-quantum Message A takes.
-#[allow(dead_code)]
 pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
     mut body: Vec<u8>,
     reply_secret: &ReplySecret,
@@ -586,6 +583,8 @@ impl fmt::Display for KeyMessageError {
 
 impl std::error::Error for KeyMessageError {}
 
+pub(crate) mod hex_bytes;
+
 #[cfg(test)]
 mod bip77_vectors;
 
@@ -693,6 +692,39 @@ mod tests {
         for suites in [1, 2, 1185] {
             let keys = PqOhttpKeys::decode(&config_with_suites(suites)).unwrap();
             assert!(keys.key_config().is_ok(), "{suites}");
+        }
+    }
+
+    /// The receiver's ML-KEM seed and the reply secret are stored as hex in JSON and as their
+    /// bytes in a binary format, and a stored form that isn't hex of their length is refused.
+    #[test]
+    fn secrets_serde() {
+        use super::hex_bytes::binary;
+
+        let mlkem_key = MlKemSecretKey::from_seed([0xa5; MLKEM_SEED_BYTES]);
+        let json = serde_json::to_value(&mlkem_key).unwrap();
+        assert_eq!(json.as_str().map(str::len), Some(2 * MLKEM_SEED_BYTES));
+        assert_eq!(serde_json::from_value::<MlKemSecretKey>(json).unwrap(), mlkem_key);
+        let stored = binary::to_bytes(&mlkem_key).unwrap();
+        assert_eq!(stored, [0xa5; MLKEM_SEED_BYTES]);
+        assert_eq!(binary::from_bytes::<MlKemSecretKey>(&stored).unwrap(), mlkem_key);
+
+        let reply_secret = ReplySecret([0x5a; SECRET_BYTES]);
+        let json = serde_json::to_value(&reply_secret).unwrap();
+        assert_eq!(json.as_str().map(str::len), Some(2 * SECRET_BYTES));
+        assert_eq!(serde_json::from_value::<ReplySecret>(json).unwrap(), reply_secret);
+        let stored = binary::to_bytes(&reply_secret).unwrap();
+        assert_eq!(stored, [0x5a; SECRET_BYTES]);
+        assert_eq!(binary::from_bytes::<ReplySecret>(&stored).unwrap(), reply_secret);
+
+        for len in [MLKEM_SEED_BYTES, SECRET_BYTES] {
+            let odd = format!("\"{}\"", "0".repeat(2 * len - 1));
+            let not_hex = format!("\"zz{}\"", "0".repeat(2 * len - 2));
+            let short = format!("\"{}\"", "0".repeat(2 * len - 2));
+            for json in [odd, not_hex, short] {
+                assert!(serde_json::from_str::<MlKemSecretKey>(&json).is_err(), "{json}");
+                assert!(serde_json::from_str::<ReplySecret>(&json).is_err(), "{json}");
+            }
         }
     }
 }

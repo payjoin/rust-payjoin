@@ -45,14 +45,14 @@ use self::sealed::FallbackTx;
 use super::error::{Error, InputContributionError};
 use super::{
     common, CoinSelectionError, InternalPayloadError, JsonReply, OutputSubstitutionError,
-    ProtocolError,
+    PayloadError, ProtocolError,
 };
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
     ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpEncapsulationError,
-    OhttpKeys, OhttpResponse,
+    OhttpKeys, OhttpResponse, PqOhttpKeys,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -60,9 +60,11 @@ use crate::persist::{
     MaybeTerminalSuccessTransition, MaybeTerminalTransition, MaybeTransientTransition,
     NextStateTransition, TerminalTransition,
 };
+use crate::pq::{MlKemSecretKey, ReplySecret};
+use crate::receive::optional_parameters::Params;
 use crate::receive::{
-    mark_checklist, parse_payload, ChecklistItem, InputOwnership, InputPair, InputSeenBefore,
-    MarkedChecklistItem, OriginalPayload, OutputOwnership, PsbtContext,
+    check_payload, mark_checklist, parse_payload, ChecklistItem, InputOwnership, InputPair,
+    InputSeenBefore, MarkedChecklistItem, OriginalPayload, OutputOwnership, PsbtContext,
 };
 use crate::time::Time;
 use crate::uri::ShortId;
@@ -86,6 +88,20 @@ pub struct SessionContext {
     receiver_key: HpkeKeyPair,
     reply_key: Option<HpkePublicKey>,
     max_fee_rate: FeeRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<ReceiverPq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_reply: Option<ReplySecret>,
+}
+
+/// The post-quantum keys a receiver's key is tweaked to commit to, and the internal key it
+/// tweaked. The session's receiver key holds the tweaked secret, so only `P` is kept here, for
+/// the key message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReceiverPq {
+    mlkem_key: MlKemSecretKey,
+    ohttp_keys: PqOhttpKeys,
+    internal_key: HpkePublicKey,
 }
 
 impl SessionContext {
@@ -113,6 +129,34 @@ impl SessionContext {
     // typestate machinery
     pub(crate) fn reply_mailbox_id(&self) -> ShortId {
         ShortId::from(self.reply_key.as_ref().unwrap_or(self.receiver_key.public_key()))
+    }
+
+    /// The key configurations every request of this session is encapsulated to: nested inside
+    /// the directory's post-quantum configuration when the session offers the post-quantum layer.
+    fn encapsulation(&self) -> Encapsulation<'_> {
+        match &self.pq {
+            Some(pq) => Encapsulation::Nested(&self.ohttp_keys, &pq.ohttp_keys),
+            None => Encapsulation::Classic(&self.ohttp_keys),
+        }
+    }
+
+    /// Encrypt a reply to the sender's reply key, in the post-quantum form when the sender's
+    /// Message A was post-quantum.
+    fn encrypt_reply(
+        &self,
+        body: Vec<u8>,
+        reply_key: &HpkePublicKey,
+    ) -> Result<Vec<u8>, crate::hpke::HpkeError> {
+        match &self.pq_reply {
+            Some(pq_reply) => crate::pq::encrypt_message_b(
+                body,
+                pq_reply,
+                &self.receiver_key,
+                reply_key,
+                &mut hpke::rand_core::OsRng,
+            ),
+            None => encrypt_message_b(body, &self.receiver_key, reply_key),
+        }
     }
 }
 
@@ -836,6 +880,8 @@ impl ReceiverBuilder {
             amount: None,
             reply_key: None,
             max_fee_rate: FeeRate::BROADCAST_MIN,
+            pq: None,
+            pq_reply: None,
         };
         Ok(Self(session_context))
     }
@@ -939,8 +985,12 @@ impl Receiver<Initialized> {
                     reply_key: reply_key.clone(),
                 },
                 Receiver {
+                    session_context: SessionContext {
+                        reply_key,
+                        pq_reply: proposal.pq_reply.clone(),
+                        ..current_state.session_context
+                    },
                     state: UncheckedOriginalPayload { original: proposal },
-                    session_context: SessionContext { reply_key, ..current_state.session_context },
                 },
             )
         } else {
@@ -977,7 +1027,7 @@ impl Receiver<Initialized> {
             &self.session_context.proposal_mailbox_id(),
         );
         ohttp_encapsulate(
-            Encapsulation::Classic(&self.session_context.ohttp_keys),
+            self.session_context.encapsulation(),
             "GET",
             fallback_target.as_str(),
             None,
@@ -992,20 +1042,35 @@ impl Receiver<Initialized> {
         self,
         response: Vec<u8>,
     ) -> Result<(OriginalPayload, HpkePublicKey), ProtocolError> {
-        let (payload_bytes, reply_key) =
-            decrypt_message_a(&response, self.session_context.receiver_key.secret_key())
-                .map_err(|e| ProtocolError::V2(InternalSessionError::Hpke(e).into()))?;
-        let payload = std::str::from_utf8(&payload_bytes)
-            .map_err(|e| ProtocolError::OriginalPayload(InternalPayloadError::Utf8(e).into()))?;
-        self.unchecked_from_payload(payload).map(|p| (p, reply_key))
+        let receiver_sk = self.session_context.receiver_key.secret_key();
+        let (payload_bytes, reply_key, pq_reply) = match &self.session_context.pq {
+            Some(pq) => crate::pq::decrypt_message_a(&response, receiver_sk, &pq.mlkem_key),
+            None => decrypt_message_a(&response, receiver_sk).map(|(body, key)| (body, key, None)),
+        }
+        .map_err(|e| ProtocolError::V2(InternalSessionError::Hpke(e).into()))?;
+        let original = if pq_reply.is_some() {
+            self.unchecked_from_parsed(parse_pq_payload(&payload_bytes))
+        } else {
+            let payload = std::str::from_utf8(&payload_bytes).map_err(|e| {
+                ProtocolError::OriginalPayload(InternalPayloadError::Utf8(e).into())
+            })?;
+            self.unchecked_from_payload(payload)
+        };
+        original.map(|original| (OriginalPayload { pq_reply, ..original }, reply_key))
     }
 
     fn unchecked_from_payload(self, payload: &str) -> Result<OriginalPayload, ProtocolError> {
         let (base64, padded_query) = payload.split_once('\n').unwrap_or_default();
         let query = padded_query.trim_matches('\0');
         tracing::trace!("Received query: {query}, base64: {base64}"); // my guess is no \n so default is wrong
-        let (psbt, mut params) = parse_payload(base64, query, SUPPORTED_VERSIONS)
-            .map_err(ProtocolError::OriginalPayload)?;
+        self.unchecked_from_parsed(parse_payload(base64, query, SUPPORTED_VERSIONS))
+    }
+
+    fn unchecked_from_parsed(
+        self,
+        parsed: Result<(Psbt, Params), PayloadError>,
+    ) -> Result<OriginalPayload, ProtocolError> {
+        let (psbt, mut params) = parsed.map_err(ProtocolError::OriginalPayload)?;
 
         // Output substitution must be disabled for V1 sessions in V2 contexts.
         //
@@ -1019,7 +1084,7 @@ impl Receiver<Initialized> {
             params.output_substitution = OutputSubstitution::Disabled;
         }
 
-        let inner = OriginalPayload { psbt, params };
+        let inner = OriginalPayload::new(psbt, params);
         Ok(inner)
     }
 
@@ -1034,8 +1099,12 @@ impl Receiver<Initialized> {
         reply_key: Option<HpkePublicKey>,
     ) -> ReceiveSession {
         let new_state = Receiver {
+            session_context: SessionContext {
+                reply_key,
+                pq_reply: event.pq_reply.clone(),
+                ..self.session_context
+            },
             state: UncheckedOriginalPayload { original: event },
-            session_context: SessionContext { reply_key, ..self.session_context },
         };
 
         ReceiveSession::UncheckedOriginalPayload(new_state)
@@ -1920,7 +1989,7 @@ impl Receiver<PayjoinProposal> {
             let payjoin_bytes = self.psbt().serialize();
             let sender_mailbox = ShortId::from(e);
             target_resource = mailbox_endpoint(&self.session_context.directory, &sender_mailbox);
-            body = encrypt_message_b(payjoin_bytes, &self.session_context.receiver_key, e)?;
+            body = self.session_context.encrypt_reply(payjoin_bytes, e)?;
             method = "POST";
         } else {
             // Prepare v2 wrapped and backwards-compatible v1 payload
@@ -1931,7 +2000,7 @@ impl Receiver<PayjoinProposal> {
         }
         tracing::trace!("Payjoin PSBT target: {}", target_resource.as_str());
         let (body, ctx) = ohttp_encapsulate(
-            Encapsulation::Classic(&self.session_context.ohttp_keys),
+            self.session_context.encapsulation(),
             method,
             target_resource.as_str(),
             Some(&body),
@@ -2038,11 +2107,8 @@ impl Receiver<HasReplyableError> {
             mailbox_endpoint(&session_context.directory, &session_context.reply_mailbox_id());
         let body = {
             if let Some(reply_key) = &session_context.reply_key {
-                encrypt_message_b(
-                    self.error_reply.to_json().to_string().into_bytes(),
-                    &session_context.receiver_key,
-                    reply_key,
-                )?
+                session_context
+                    .encrypt_reply(self.error_reply.to_json().to_string().into_bytes(), reply_key)?
             } else {
                 // Post a generic unavailable error message in the case where we don't have a reply key
                 let err =
@@ -2051,7 +2117,7 @@ impl Receiver<HasReplyableError> {
             }
         };
         let (body, ohttp_ctx) = ohttp_encapsulate(
-            Encapsulation::Classic(&session_context.ohttp_keys),
+            session_context.encapsulation(),
             "POST",
             mailbox.as_str(),
             Some(&body),
@@ -2211,6 +2277,18 @@ fn mailbox_endpoint(directory: &Url, id: &ShortId) -> Url {
     url
 }
 
+/// Parse and validate the plaintext of a post-quantum Message A, which carries the Original PSBT
+/// in binary form.
+fn parse_pq_payload(payload: &[u8]) -> Result<(Psbt, Params), PayloadError> {
+    use bitcoin::psbt::{Error as PsbtError, PsbtParseError};
+    let encoding = |e| InternalPayloadError::ParsePsbt(PsbtParseError::PsbtEncoding(e));
+    let (psbt, query) = crate::pq::split_message_a_body(payload)
+        .ok_or_else(|| encoding(PsbtError::Io(bitcoin::io::ErrorKind::UnexpectedEof.into())))?;
+    let unchecked_psbt = Psbt::deserialize(psbt).map_err(encoding)?;
+    let query = std::str::from_utf8(query).map_err(InternalPayloadError::Utf8)?;
+    check_payload(unchecked_psbt, query, SUPPORTED_VERSIONS)
+}
+
 /// Gets the Payjoin URI from a session context
 pub(crate) fn pj_uri(
     session_context: &SessionContext,
@@ -2265,22 +2343,22 @@ pub mod test {
         reply_key: None,
         amount: None,
         max_fee_rate: FeeRate::BROADCAST_MIN,
+        pq: None,
+        pq_reply: None,
     });
 
     pub(crate) fn unchecked_proposal_v2_from_test_vector() -> UncheckedOriginalPayload {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::Two])
             .expect("Test utils query params should not fail");
         UncheckedOriginalPayload {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
+            original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params),
         }
     }
 
     pub(crate) fn maybe_inputs_owned_v2_from_test_vector() -> MaybeInputsOwned {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::Two])
             .expect("Test utils query params should not fail");
-        MaybeInputsOwned {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
-        }
+        MaybeInputsOwned { original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params) }
     }
 
     pub(crate) fn mock_err() -> JsonReply {
@@ -3676,8 +3754,7 @@ pub mod test {
 
     #[test]
     fn cancel_unchecked_original_payload_closes_session() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let persister = InMemoryPersister::<SessionEvent>::default();
         receiver(UncheckedOriginalPayload { original })
             .cancel()
@@ -3689,8 +3766,7 @@ pub mod test {
 
     #[test]
     fn cancel_has_fallback_enters_pending_fallback() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let expected_tx = PARSED_ORIGINAL_PSBT.clone().extract_tx_unchecked_fee_rate();
         let persister = InMemoryPersister::<SessionEvent>::default();
         let pending_fallback = receiver(MaybeInputsOwned { original })
@@ -3734,8 +3810,7 @@ pub mod test {
 
     #[test]
     fn replaying_cancel_event_sequences_reaches_expected_states() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let expected_tx = PARSED_ORIGINAL_PSBT.clone().extract_tx_unchecked_fee_rate();
         let replyable_error = mock_err();
 

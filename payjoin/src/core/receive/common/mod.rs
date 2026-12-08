@@ -971,7 +971,7 @@ mod tests {
         assert_eq!(original.psbt_fee_rate().unwrap().to_sat_per_vb_floor(), 2);
         // Specify excessive fee rate in sender params
         original_params.min_fee_rate = FeeRate::from_sat_per_vb_u32(1000);
-        let updated_original = OriginalPayload { psbt: original.psbt, params: original_params };
+        let updated_original = OriginalPayload { params: original_params, ..original };
 
         let proposal_psbt = Psbt::from_str(RECEIVER_INPUT_CONTRIBUTION).unwrap();
         let input = InputPair::new(

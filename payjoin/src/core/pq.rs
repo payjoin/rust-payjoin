@@ -348,7 +348,6 @@ pub(crate) fn message_a_body(psbt: &[u8], query: &str) -> Result<Vec<u8>, HpkeEr
 /// string. A query string has no zero byte, so it ends where the zero padding starts.
 ///
 /// Returns `None` if the PSBT length runs past the end of the plaintext.
-#[allow(dead_code)]
 pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = body.split_first_chunk::<LEN_PREFIX_BYTES>()?;
     let (psbt, rest) = rest.split_at_checked(u16::from_be_bytes(*len) as usize)?;
@@ -393,7 +392,6 @@ where
 ///
 /// The post-quantum form is tried first. A message whose post-quantum outer layer opens but
 /// whose inner layer does not is rejected, never retried as classic.
-#[allow(dead_code)]
 pub(crate) fn decrypt_message_a(
     message_a: &[u8],
     receiver_sk: &HpkeSecretKey,
@@ -425,7 +423,6 @@ pub(crate) fn decrypt_message_a(
 }
 
 /// Encrypt a post-quantum Message B, the form every reply to a post-quantum Message A takes.
-#[allow(dead_code)]
 pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
     mut body: Vec<u8>,
     reply_secret: &ReplySecret,

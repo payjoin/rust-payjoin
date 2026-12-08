@@ -1,5 +1,11 @@
 //! BIP 77's post-quantum layer.
 //!
+//! Message A keeps its secp256k1 HPKE encryption as the outer layer. Inside it, an HPKE
+//! Base-mode encryption to the receiver's ML-KEM-768 key (draft-ietf-hpke-pq, KEM 0x0041,
+//! HKDF-SHA256, ChaCha20Poly1305) carries the reply key and the Original PSBT. Every reply is a
+//! single secp256k1 HPKE AuthPSK encryption whose PSK is exported from that inner context. A
+//! payload stays confidential while either secp256k1 or ML-KEM-768 holds.
+//!
 //! The receiver's 1184-byte encapsulation key is too large for a URI. Instead the receiver key
 //! `RK` in the URI is tweaked, as BIP 341 tweaks a taproot output key, to commit to it:
 //! `RK = P + t·G` with `t = TaggedHash("PjV2PqTweak", P || kem_id || u16be(len(ek)) || ek ||
@@ -14,24 +20,43 @@
 use std::fmt;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
+use hpke::aead::ChaCha20Poly1305;
+use hpke::kdf::HkdfSha256;
 use hpke::kem::MlKem768;
-use hpke::rand_core::RngCore;
-use hpke::{Deserializable, Kem, Serializable};
+use hpke::rand_core::{CryptoRng, RngCore};
+use hpke::{Deserializable, Kem, OpModeR, OpModeS, PskBundle, Serializable};
 use serde::{Deserialize, Serialize};
 
-use crate::hpke::{HpkeKeyPair, HpkePublicKey, PADDED_MESSAGE_BYTES, POLY1305_TAG_SIZE};
+use crate::hpke::{
+    open_auth_psk, open_base, pad_plaintext, seal_auth_psk, seal_base, HpkeError, HpkeKeyPair,
+    HpkePublicKey, HpkeSecretKey, PADDED_MESSAGE_BYTES, PADDED_PLAINTEXT_A_LENGTH,
+    PADDED_PLAINTEXT_B_LENGTH, POLY1305_TAG_SIZE,
+};
 use crate::ohttp::PqOhttpKeys;
 
 /// ML-KEM-768 encapsulation key size (FIPS 203).
 pub(crate) const EK_BYTES: usize = 1184;
+/// ML-KEM-768 ciphertext size, which is the HPKE `enc` (FIPS 203).
+pub(crate) const MLKEM_CT_BYTES: usize = 1088;
 /// ML-KEM-768 private key size, the seed `d || z` (draft-ietf-hpke-pq).
 pub(crate) const MLKEM_SEED_BYTES: usize = 64;
+const SECRET_BYTES: usize = 32;
 const COMPRESSED_KEY_BYTES: usize = 33;
 const LEN_PREFIX_BYTES: usize = 2;
 const KEM_ID_BYTES: usize = 2;
 
+/// Room for the Original PSBT and the query string in a post-quantum Message A: the classic
+/// body minus the ML-KEM ciphertext and the inner AEAD tag. The reply key, which a classic
+/// Message A carries in its outer layer, moves into the inner one at no cost.
+pub(crate) const PQ_PLAINTEXT_A_LENGTH: usize =
+    PADDED_PLAINTEXT_A_LENGTH - MLKEM_CT_BYTES - POLY1305_TAG_SIZE;
 const KEY_MESSAGE_PLAINTEXT_BYTES: usize = PADDED_MESSAGE_BYTES - POLY1305_TAG_SIZE;
 
+pub(crate) const INFO_A_PQ: &[u8] = b"PjV2PqMsgA";
+pub(crate) const INFO_B_PQ: &[u8] = b"PjV2PqMsgB";
+const INFO_INNER_A: &[u8] = b"PjV2PqInnerA";
+/// The exporter context of the reply PSK, which is also its `psk_id`.
+const EXPORT_INNER_B: &[u8] = b"PjV2PqInnerB";
 const INFO_KEY_ID: &[u8] = b"PjV2PqKeyId";
 const INFO_KEY_MESSAGE: &[u8] = b"PjV2PqKey";
 const TWEAK_TAG: &[u8] = b"PjV2PqTweak";
@@ -47,6 +72,7 @@ const SUITE_HKDF_SHA256_CHACHA20POLY1305: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 
 type MlKemPublicKey = <MlKem768 as Kem>::PublicKey;
 type MlKemPrivateKey = <MlKem768 as Kem>::PrivateKey;
+type MlKemEncappedKey = <MlKem768 as Kem>::EncappedKey;
 
 /// The key message preimage `P || kem_id || u16be(len(ek)) || ek || u16be(len(config)) ||
 /// config`. Its tagged hash is the tweak, and zero-padded it is the key message plaintext.
@@ -251,6 +277,9 @@ impl MlKemSecretKey {
         Self(seed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_seed(seed: [u8; MLKEM_SEED_BYTES]) -> Self { Self(seed) }
+
     fn private_key(&self) -> MlKemPrivateKey {
         MlKemPrivateKey::from_bytes(&self.0).expect("every 64-byte seed is a valid private key")
     }
@@ -285,6 +314,196 @@ impl<'de> Deserialize<'de> for MlKemSecretKey {
             .map_err(|_| serde::de::Error::custom("ML-KEM seed must be 64 bytes"))
     }
 }
+
+/// The PSK of every reply in a session whose Message A was post-quantum, exported from the
+/// inner Message A context. Both parties keep only this secret, not the context.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReplySecret([u8; SECRET_BYTES]);
+
+impl fmt::Debug for ReplySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReplySecret([REDACTED])")
+    }
+}
+
+impl ReplySecret {
+    fn psk(&self) -> PskBundle<'_> { PskBundle { psk: &self.0, psk_id: EXPORT_INNER_B } }
+}
+
+/// The plaintext of a post-quantum Message A, `u16be(len(psbt)) || psbt || query`, where `psbt`
+/// is the Original PSBT in BIP 174 binary form and `query` the sender's parameters.
+#[allow(dead_code)]
+pub(crate) fn message_a_body(psbt: &[u8], query: &str) -> Result<Vec<u8>, HpkeError> {
+    let len = u16::try_from(psbt.len()).map_err(|_| HpkeError::PayloadTooLarge {
+        actual: psbt.len(),
+        max: PQ_PLAINTEXT_A_LENGTH,
+    })?;
+    let mut body = len.to_be_bytes().to_vec();
+    body.extend_from_slice(psbt);
+    body.extend_from_slice(query.as_bytes());
+    Ok(body)
+}
+
+/// Split the plaintext of a post-quantum Message A into the binary Original PSBT and the query
+/// string. A query string has no zero byte, so it ends where the zero padding starts.
+///
+/// Returns `None` if the PSBT length runs past the end of the plaintext.
+#[allow(dead_code)]
+pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = body.split_first_chunk::<LEN_PREFIX_BYTES>()?;
+    let (psbt, rest) = rest.split_at_checked(u16::from_be_bytes(*len) as usize)?;
+    let query_len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    Some((psbt, &rest[..query_len]))
+}
+
+/// Encrypt a post-quantum Message A. `inner_rng` supplies the ML-KEM encapsulation randomness
+/// and `outer_rng` the secp256k1 ephemeral key.
+#[allow(dead_code)]
+pub(crate) fn encrypt_message_a<R1, R2>(
+    mut body: Vec<u8>,
+    reply_pk: &HpkePublicKey,
+    receiver_pk: &HpkePublicKey,
+    ek: &[u8; EK_BYTES],
+    outer_rng: &mut R1,
+    inner_rng: &mut R2,
+) -> Result<(Vec<u8>, ReplySecret), HpkeError>
+where
+    R1: CryptoRng + RngCore,
+    R2: CryptoRng + RngCore,
+{
+    pad_plaintext(&mut body, PQ_PLAINTEXT_A_LENGTH)?;
+    let mut plaintext = reply_pk.to_compressed_bytes().to_vec();
+    plaintext.extend(body);
+    let ek = MlKemPublicKey::from_bytes(ek)?;
+    let (mlkem_ct, mut inner_ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, MlKem768, _>(
+        &OpModeS::Base,
+        &ek,
+        INFO_INNER_A,
+        inner_rng,
+    )?;
+    let mut inner = mlkem_ct.to_bytes().to_vec();
+    inner.extend(inner_ctx.seal(&plaintext, &[])?);
+    let mut secret = [0u8; SECRET_BYTES];
+    inner_ctx.export(EXPORT_INNER_B, &mut secret)?;
+    let message_a = seal_base(&inner, receiver_pk, INFO_A_PQ, outer_rng)?;
+    Ok((message_a, ReplySecret(secret)))
+}
+
+/// Open a Message A as a receiver that offered the post-quantum layer.
+///
+/// The post-quantum form is tried first. A message whose post-quantum outer layer opens but
+/// whose inner layer does not is rejected, never retried as classic.
+#[allow(dead_code)]
+pub(crate) fn decrypt_message_a(
+    message_a: &[u8],
+    receiver_sk: &HpkeSecretKey,
+    mlkem_sk: &MlKemSecretKey,
+) -> Result<(Vec<u8>, HpkePublicKey, Option<ReplySecret>), HpkeError> {
+    let inner = match open_base(message_a, receiver_sk, INFO_A_PQ) {
+        Ok(inner) => inner,
+        Err(_) => {
+            let (body, reply_pk) = crate::hpke::decrypt_message_a(message_a, receiver_sk)?;
+            return Ok((body, reply_pk, None));
+        }
+    };
+    let (mlkem_ct, ciphertext) =
+        inner.split_at_checked(MLKEM_CT_BYTES).ok_or(HpkeError::PayloadTooShort)?;
+    let enc = MlKemEncappedKey::from_bytes(mlkem_ct)?;
+    let mut inner_ctx = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, MlKem768>(
+        &OpModeR::Base,
+        &mlkem_sk.private_key(),
+        &enc,
+        INFO_INNER_A,
+    )?;
+    let plaintext = inner_ctx.open(ciphertext, &[])?;
+    let (reply_pk, body) =
+        plaintext.split_at_checked(COMPRESSED_KEY_BYTES).ok_or(HpkeError::PayloadTooShort)?;
+    let reply_pk = HpkePublicKey::from_compressed_bytes(reply_pk)?;
+    let mut secret = [0u8; SECRET_BYTES];
+    inner_ctx.export(EXPORT_INNER_B, &mut secret)?;
+    Ok((body.to_vec(), reply_pk, Some(ReplySecret(secret))))
+}
+
+/// Encrypt a post-quantum Message B, the form every reply to a post-quantum Message A takes.
+#[allow(dead_code)]
+pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
+    mut body: Vec<u8>,
+    reply_secret: &ReplySecret,
+    receiver_keypair: &HpkeKeyPair,
+    reply_pk: &HpkePublicKey,
+    rng: &mut R,
+) -> Result<Vec<u8>, HpkeError> {
+    pad_plaintext(&mut body, PADDED_PLAINTEXT_B_LENGTH)?;
+    seal_auth_psk(&body, receiver_keypair, reply_pk, INFO_B_PQ, reply_secret.psk(), rng)
+}
+
+/// Open a post-quantum Message B. A classic Message B never opens here, so a sender that sent a
+/// post-quantum Message A rejects it.
+#[allow(dead_code)]
+pub(crate) fn decrypt_message_b(
+    message_b: &[u8],
+    reply_secret: &ReplySecret,
+    receiver_pk: &HpkePublicKey,
+    reply_sk: &HpkeSecretKey,
+) -> Result<Vec<u8>, HpkeError> {
+    open_auth_psk(message_b, receiver_pk, reply_sk, INFO_B_PQ, reply_secret.psk())
+}
+
+/// A deterministic RNG over a 32-byte seed: block `i` is `SHA256(seed || u64be(i))`.
+///
+/// A sender draws the ML-KEM randomness of its Message A from a seed stored with the session,
+/// so a resumed or retried request produces the same inner ciphertext and the reply key still
+/// matches whichever copy the receiver read. The plaintext is the same each time, so equal
+/// ciphertexts reveal nothing.
+pub(crate) struct SeededRng {
+    seed: [u8; 32],
+    counter: u64,
+    block: [u8; 32],
+    used: usize,
+}
+
+impl SeededRng {
+    #[allow(dead_code)]
+    pub(crate) fn new(seed: [u8; 32]) -> Self {
+        Self { seed, counter: 0, block: [0u8; 32], used: 32 }
+    }
+}
+
+impl RngCore for SeededRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for byte in dest {
+            if self.used == self.block.len() {
+                let mut engine = sha256::Hash::engine();
+                engine.input(&self.seed);
+                engine.input(&self.counter.to_be_bytes());
+                self.block = sha256::Hash::from_engine(engine).to_byte_array();
+                self.counter += 1;
+                self.used = 0;
+            }
+            *byte = self.block[self.used];
+            self.used += 1;
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), hpke::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for SeededRng {}
 
 /// HKDF-Extract with SHA-256 (RFC 5869 §2.2). An empty salt is the same HMAC key as 32 zeros.
 fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
@@ -366,6 +585,9 @@ impl fmt::Display for KeyMessageError {
 }
 
 impl std::error::Error for KeyMessageError {}
+
+#[cfg(test)]
+mod vectors;
 
 #[cfg(test)]
 mod tests {

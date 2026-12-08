@@ -82,6 +82,36 @@ fn ellswift_bytes_from_encapped_key(
 #[derive(Clone, PartialEq, Eq)]
 pub struct HpkeSecretKey(SecretKey);
 
+impl HpkeSecretKey {
+    /// `self + tweak` mod n, or `None` if `tweak` is not below the curve order or the sum is
+    /// zero.
+    fn add_tweak(&self, tweak: &[u8; 32]) -> Option<Self> {
+        let scalar = secp256k1::Scalar::from_be_bytes(*tweak).ok()?;
+        let sk = secp256k1::SecretKey::from_slice(&self.0.to_bytes()).ok()?;
+        let tweaked = sk.add_tweak(&scalar).ok()?;
+        Some(Self(SecretKey::from_bytes(&tweaked.secret_bytes()).ok()?))
+    }
+}
+
+impl HpkeKeyPair {
+    /// The key pair with secret `p + t` and public key `P + t·G`, where `t` is `tweak` read as a
+    /// big-endian integer. `None` if `t` is not below the curve order or `p + t` is zero.
+    pub(crate) fn add_tweak(&self, tweak: &[u8; 32]) -> Option<Self> {
+        Some(Self::from_secret_key(&self.0.add_tweak(tweak)?))
+    }
+}
+
+impl HpkePublicKey {
+    /// `P + t·G`, where `t` is `tweak` read as a big-endian integer. `None` if `t` is not below
+    /// the curve order or the sum is the point at infinity.
+    pub(crate) fn add_tweak(&self, tweak: &[u8; 32]) -> Option<Self> {
+        let scalar = secp256k1::Scalar::from_be_bytes(*tweak).ok()?;
+        let pk = secp256k1::PublicKey::from_slice(&self.0.to_bytes()).ok()?;
+        let tweaked = pk.add_exp_tweak(&secp256k1::Secp256k1::verification_only(), &scalar).ok()?;
+        pubkey_from_compressed_bytes(&tweaked.serialize()).ok()
+    }
+}
+
 impl fmt::Debug for HpkeSecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SecpHpkeSecretKey([REDACTED])")

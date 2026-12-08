@@ -3,6 +3,7 @@ use std::{error, fmt};
 use bitcoin::bech32::{self, EncodeError};
 use bitcoin::key::constants::UNCOMPRESSED_PUBLIC_KEY_SIZE;
 use hpke::rand_core::{OsRng, RngCore};
+use hpke::Deserializable;
 
 use crate::directory::ENCAPSULATED_MESSAGE_BYTES;
 
@@ -298,6 +299,121 @@ impl OhttpKeys {
     }
 }
 
+/// A directory's post-quantum OHTTP key configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqOhttpKeys(Vec<u8>);
+
+impl PqOhttpKeys {
+    /// Decode one RFC 9458 key configuration, which must be ML-KEM-768 with HKDF-SHA256 and
+    /// ChaCha20Poly1305.
+    pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
+        crate::pq::validate_pq_config(bytes)
+            .map(|()| Self(bytes.to_vec()))
+            .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
+    }
+
+    /// Select the first usable post-quantum configuration from an RFC 9458 §3.2 key
+    /// configuration list (`application/ohttp-keys`), as a directory serves it for
+    /// `/.well-known/ohttp-gateway?config_list`.
+    ///
+    /// Returns `None` when the bytes are not such a list or the list has no usable
+    /// post-quantum configuration, which means the directory does not offer post-quantum OHTTP.
+    #[allow(dead_code)]
+    pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
+        Self::all_from_config_list(bytes).into_iter().next()
+    }
+
+    /// Every usable post-quantum configuration in a key configuration list, in list order. A
+    /// directory lists each one it still accepts, the one for new sessions first.
+    ///
+    /// A list with an incorrectly encoded entry yields none (RFC 9458 §3.2). A correctly encoded
+    /// entry that this client cannot use, such as one for another KEM or without HKDF-SHA256 and
+    /// ChaCha20Poly1305, is skipped.
+    pub(crate) fn all_from_config_list(bytes: &[u8]) -> Vec<Self> {
+        config_list_entries(bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|config| Self::decode(config).ok())
+            .collect()
+    }
+
+    /// The RFC 9458 encoding of this key configuration.
+    #[allow(dead_code)]
+    pub fn encode(&self) -> Vec<u8> { self.0.clone() }
+
+    #[allow(dead_code)]
+    pub(crate) fn key_config(&self) -> Result<ohttp::KeyConfig, OhttpEncapsulationError> {
+        Ok(ohttp::KeyConfig::decode(&self.0)?)
+    }
+}
+
+/// The entries of an RFC 9458 §3.2 key configuration list, or `None` if `bytes` is not one or
+/// any entry in it is incorrectly encoded, since a client discards such a list whole.
+fn config_list_entries(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut configs = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_at_checked(2)?;
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        let (config, tail) = tail.split_at_checked(len)?;
+        if !is_correctly_encoded_config(config) {
+            return None;
+        }
+        configs.push(config);
+        rest = tail;
+    }
+    Some(configs)
+}
+
+/// Whether `config` is a correctly encoded RFC 9458 key configuration, `key_id(1) || kem_id(2)
+/// || public_key || u16be(len(suites)) || suites`, with whole suites and a public key that
+/// decodes.
+///
+/// The length of the public key depends on the KEM, so a configuration for a KEM this client
+/// does not know can be read no further than its KEM ID. It counts as correctly encoded if it
+/// is at least [`MIN_CONFIG_BYTES`] long, and the client skips it as one it cannot use.
+fn is_correctly_encoded_config(config: &[u8]) -> bool {
+    let Some(kem_id) = config.get(1..CONFIG_KEM_ID_END) else { return false };
+    let kem_id = u16::from_be_bytes([kem_id[0], kem_id[1]]);
+    let pk_len = match kem_id {
+        KEM_ID_SECP256K1 => UNCOMPRESSED_PUBLIC_KEY_SIZE,
+        crate::pq::KEM_ML_KEM_768 => crate::pq::EK_BYTES,
+        _ => return config.len() >= MIN_CONFIG_BYTES,
+    };
+    let Some((pk, rest)) = config[CONFIG_KEM_ID_END..].split_at_checked(pk_len) else {
+        return false;
+    };
+    let Some((suites_len, suites)) = rest.split_first_chunk::<2>() else { return false };
+    let suites_len = u16::from_be_bytes(*suites_len) as usize;
+    if suites_len == 0 || suites_len % 4 != 0 || suites.len() != suites_len {
+        return false;
+    }
+    match kem_id {
+        KEM_ID_SECP256K1 => bitcoin::secp256k1::PublicKey::from_slice(pk).is_ok(),
+        _ => <hpke::kem::MlKem768 as hpke::Kem>::PublicKey::from_bytes(pk).is_ok(),
+    }
+}
+
+/// The end of `key_id(1) || kem_id(2)` at the start of a key configuration.
+const CONFIG_KEM_ID_END: usize = 3;
+
+/// The shortest a key configuration can be whatever its KEM (RFC 9458 §3.1): its key ID and KEM
+/// ID, the length of its suites and one suite.
+const MIN_CONFIG_BYTES: usize = CONFIG_KEM_ID_END + 2 + 4;
+
+impl serde::Serialize for PqOhttpKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PqOhttpKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        PqOhttpKeys::decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// An opaque OHTTP client context.
 ///
 /// Returned alongside the [`Request`](crate::Request) by a `create_*_request`
@@ -313,6 +429,7 @@ impl OhttpResponse {
 }
 
 const KEM_ID: &[u8] = b"\x00\x16"; // DHKEM(secp256k1, HKDF-SHA256)
+const KEM_ID_SECP256K1: u16 = 0x0016;
 const SYMMETRIC_LEN: &[u8] = b"\x00\x04"; // 4 bytes
 const SYMMETRIC_KDF_AEAD: &[u8] = b"\x00\x01\x00\x03"; // KDF(HKDF-SHA256), AEAD(ChaCha20Poly1305)
 
@@ -606,5 +723,100 @@ mod test {
         let (req, ctx) = request();
         let res = ohttp_gateway_status_response(&req, 202);
         assert_eq!(process_get_res(&res, ctx).expect("202 should be accepted"), None);
+    }
+
+    /// An `application/ohttp-keys` list of `configs`, each prefixed by its 2-byte length.
+    fn config_list(configs: &[&[u8]]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for config in configs {
+            list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+            list.extend_from_slice(config);
+        }
+        list
+    }
+
+    fn encoded_config(kem: ohttp::hpke::Kem, suites: &[ohttp::SymmetricSuite]) -> Vec<u8> {
+        ohttp::KeyConfig::new(KEY_ID, kem, suites.to_vec()).unwrap().encode().unwrap()
+    }
+
+    /// RFC 9458 §3.2: a client discards a key configuration list with any incorrectly encoded
+    /// entry, so a usable post-quantum entry beside it, before or after, is not used.
+    #[test]
+    fn config_list_with_incorrectly_encoded_entry_yields_nothing() {
+        let pq = encoded_config(ohttp::hpke::Kem::MlKem768, SYMMETRIC);
+        let classic = encoded_config(KEM, SYMMETRIC);
+        let pq_keys = PqOhttpKeys::decode(&pq).unwrap();
+        assert_eq!(PqOhttpKeys::all_from_config_list(&config_list(&[&pq])), vec![pq_keys]);
+
+        let suites_at = 3 + crate::pq::EK_BYTES;
+        let with_suites = |config: &[u8], suites: &[u8]| {
+            let mut config = config[..suites_at].to_vec();
+            config.extend_from_slice(suites);
+            config
+        };
+        let mut bad_ek = pq.clone();
+        // FIPS 203 §7.2: a first 12-bit coefficient of 0xFFF is not below q = 3329.
+        bad_ek[3] = 0xFF;
+        bad_ek[4] |= 0x0F;
+        let mut classic_not_a_point = classic.clone();
+        // 0x05 is no SEC 1 point prefix.
+        classic_not_a_point[3] = 0x05;
+        let mut trailing = pq.clone();
+        trailing.push(0);
+        let malformed: [(&str, Vec<u8>); 14] = [
+            ("empty", vec![]),
+            ("no KEM ID", vec![KEY_ID, 0x00]),
+            ("unknown KEM, header only", vec![KEY_ID, 0xff, 0xf0]),
+            ("unknown KEM, one byte short of a suite", vec![KEY_ID, 0xff, 0xf0, 0, 4, 0, 1, 0]),
+            ("pq key cut short", pq[..100].to_vec()),
+            ("pq without suites length", pq[..suites_at].to_vec()),
+            ("pq suites length cut short", pq[..suites_at + 1].to_vec()),
+            ("pq without suites", with_suites(&pq, &[0, 0])),
+            ("pq suites not whole", with_suites(&pq, &[0, 6, 0, 1, 0, 3, 0, 1])),
+            ("pq suites cut short", pq[..pq.len() - 1].to_vec()),
+            ("pq trailing byte", trailing),
+            ("pq key fails modulus check", bad_ek),
+            ("classic key cut short", classic[..classic.len() - 1].to_vec()),
+            ("classic key not a point", classic_not_a_point),
+        ];
+        for (name, entry) in &malformed {
+            for list in [config_list(&[entry, &pq]), config_list(&[&pq, entry])] {
+                assert_eq!(PqOhttpKeys::all_from_config_list(&list), vec![], "{name}");
+                assert_eq!(PqOhttpKeys::from_config_list(&list), None, "{name}");
+            }
+        }
+
+        let list = config_list(&[&pq, &classic]);
+        assert_eq!(PqOhttpKeys::all_from_config_list(&list[..list.len() - 1]), vec![]);
+    }
+
+    /// A correctly encoded entry that this client cannot use is skipped, and the usable
+    /// post-quantum entries of the list are kept.
+    #[test]
+    fn config_list_skips_unusable_entries() {
+        let pq = encoded_config(ohttp::hpke::Kem::MlKem768, SYMMETRIC);
+        let pq_keys = PqOhttpKeys::decode(&pq).unwrap();
+        let classic = encoded_config(KEM, SYMMETRIC);
+        let mut aes_only = pq.clone();
+        let n = aes_only.len();
+        aes_only[n - 4..].copy_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        // Too long for a key message, with every suite usable.
+        let suite = SYMMETRIC[0];
+        let too_long = encoded_config(ohttp::hpke::Kem::MlKem768, &[suite; 1300]);
+        let unusable: [(&str, Vec<u8>); 5] = [
+            ("unknown KEM, no key and one suite", vec![KEY_ID, 0xff, 0xf0, 0, 4, 0, 1, 0, 3]),
+            (
+                "unknown KEM with a key",
+                [&[KEY_ID, 0xff, 0xf0][..], &[7; 100], &[0, 4, 0, 1, 0, 3]].concat(),
+            ),
+            ("classic", classic),
+            ("pq without ChaCha20Poly1305", aes_only),
+            ("pq too long for a key message", too_long),
+        ];
+        for (name, entry) in &unusable {
+            assert!(PqOhttpKeys::decode(entry).is_err(), "{name}");
+            let list = config_list(&[entry, &pq, entry]);
+            assert_eq!(PqOhttpKeys::all_from_config_list(&list), vec![pq_keys.clone()], "{name}");
+        }
     }
 }

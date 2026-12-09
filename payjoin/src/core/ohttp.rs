@@ -261,10 +261,19 @@ pub struct OhttpKeys(Box<ohttp::KeyConfig>);
 
 impl OhttpKeys {
     /// Decode an OHTTP KeyConfig
+    ///
+    /// The configuration's KEM must be DHKEM(secp256k1, HKDF-SHA256), the only one payjoin
+    /// encodes these keys for.
     pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
-        ohttp::KeyConfig::decode(bytes)
-            .map(|config| Self(Box::new(config)))
-            .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
+        let config =
+            ohttp::KeyConfig::decode(bytes).map_err(|e| OhttpKeysError::Decode(Box::new(e)))?;
+        // A key configuration starts with a one byte key ID and the two byte KEM ID.
+        match bytes.get(1..3) {
+            Some(kem) if kem == KEM_ID => Ok(Self(Box::new(config))),
+            kem => Err(OhttpKeysError::UnsupportedKem(
+                kem.map_or(0, |kem| u16::from_be_bytes([kem[0], kem[1]])),
+            )),
+        }
     }
 
     /// Encode the OHTTP KeyConfig, decodable via [`OhttpKeys::decode`].
@@ -411,6 +420,8 @@ pub enum OhttpKeysError {
     Decode(Box<dyn std::error::Error + Send + Sync>),
     /// The OHTTP key config could not be encoded.
     Encode(Box<dyn std::error::Error + Send + Sync>),
+    /// The OHTTP key config uses a KEM other than DHKEM(secp256k1, HKDF-SHA256), with this ID.
+    UnsupportedKem(u16),
     #[cfg(test)]
     InvalidFormat,
 }
@@ -423,6 +434,8 @@ impl std::fmt::Display for OhttpKeysError {
             InvalidPublicKey => write!(f, "Invalid public key"),
             Decode(e) => write!(f, "Failed to decode OHTTP keys: {e}"),
             Encode(e) => write!(f, "Failed to encode OHTTP keys: {e}"),
+            UnsupportedKem(kem) =>
+                write!(f, "Unsupported OHTTP KEM 0x{kem:04x}, expected secp256k1 (0x0016)"),
             #[cfg(test)]
             InvalidFormat => write!(f, "Invalid format"),
         }
@@ -434,7 +447,7 @@ impl std::error::Error for OhttpKeysError {
         use OhttpKeysError::*;
         match self {
             Decode(e) | Encode(e) => Some(e.as_ref()),
-            IncorrectLength(_) | InvalidPublicKey => None,
+            IncorrectLength(_) | InvalidPublicKey | UnsupportedKem(_) => None,
             #[cfg(test)]
             InvalidFormat => None,
         }
@@ -456,6 +469,19 @@ mod test {
         let serialized = keys.to_bytes().unwrap();
         let deserialized = OhttpKeys::try_from(&serialized[..]).unwrap();
         assert!(keys.eq(&deserialized));
+    }
+
+    /// A key configuration the `ohttp` crate decodes but whose KEM is not secp256k1, such as
+    /// ML-KEM-768 once the `mlkem` feature is on, is refused rather than decoded into keys that
+    /// `to_bytes` and `Display` cannot encode.
+    #[test]
+    fn test_ohttp_keys_decode_refuses_other_kems() {
+        let config =
+            ohttp::KeyConfig::new(KEY_ID, ohttp::hpke::Kem::MlKem768, Vec::from(SYMMETRIC))
+                .expect("ML-KEM-768 should be enabled in tests")
+                .encode()
+                .unwrap();
+        assert!(matches!(OhttpKeys::decode(&config), Err(OhttpKeysError::UnsupportedKem(0x0041))));
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub struct PjParam {
     pub(crate) expiration: Time,
     ohttp_keys: OhttpKeys,
     receiver_pubkey: HpkePublicKey,
+    /// The `PQ1…` fragment parameter as it appeared in the URI. It is checked only by a sender
+    /// that implements the post-quantum layer; any other sender ignores it, malformed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<String>,
 }
 
 impl PjParam {
@@ -103,8 +107,12 @@ impl PjParam {
         ohttp_keys: OhttpKeys,
         receiver_pubkey: HpkePublicKey,
     ) -> Self {
-        Self { directory, id, expiration, ohttp_keys, receiver_pubkey }
+        Self { directory, id, expiration, ohttp_keys, receiver_pubkey, pq: None }
     }
+
+    /// Offer the post-quantum layer, whose keys the receiver key is tweaked to commit to.
+    #[allow(dead_code)]
+    pub(crate) fn with_pq(self) -> Self { Self { pq: Some(PQ_FLAG.to_owned()), ..self } }
 
     pub(super) fn parse(url: Url) -> Result<Self, PjParseError> {
         let path_segments: Vec<&str> = url.path_segments().map(|c| c.collect()).unwrap_or_default();
@@ -127,8 +135,16 @@ impl PjParam {
         let rk = receiver_pubkey(&url).map_err(PjParseError::InvalidReceiverPubkey)?;
         let oh = ohttp(&url).map_err(PjParseError::InvalidOhttpKeys)?;
         let ex = expiration(&url).map_err(PjParseError::InvalidExp)?;
+        let pq = get_param(&url, "PQ1").ok().flatten().map(str::to_owned);
 
-        Ok(Self::new(url, id, ex, oh, rk))
+        Ok(Self { pq, ..Self::new(url, id, ex, oh, rk) })
+    }
+
+    /// Whether the URI offers the post-quantum layer: `None` without a `PQ` parameter, and an
+    /// error if the parameter has a value, since the flag has none.
+    #[allow(dead_code)]
+    pub(crate) fn pq(&self) -> Option<Result<(), InvalidPqParam>> {
+        self.pq.as_deref().map(|raw| if raw == PQ_FLAG { Ok(()) } else { Err(InvalidPqParam) })
     }
 
     /// The receiver's ephemeral public key. This field is accessible outside of
@@ -145,9 +161,27 @@ impl PjParam {
         set_receiver_pubkey(&mut endpoint, &self.receiver_pubkey);
         set_ohttp(&mut endpoint, &self.ohttp_keys);
         set_expiration(&mut endpoint, &self.expiration);
+        if let Some(pq) = &self.pq {
+            set_param(&mut endpoint, pq);
+        }
         endpoint
     }
 }
+
+/// The `PQ` fragment parameter: the HRP and separator with an empty value.
+const PQ_FLAG: &str = "PQ1";
+
+/// The `PQ` fragment parameter has a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidPqParam;
+
+impl std::fmt::Display for InvalidPqParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the PQ fragment parameter must have no value")
+    }
+}
+
+impl std::error::Error for InvalidPqParam {}
 
 #[derive(Debug)]
 pub(crate) enum ParseFragmentError {
@@ -684,5 +718,55 @@ mod tests {
         // Missing multiple parameters (only RK1 present) - tests last part of OR condition
         let url_only_rk1 = Url::parse("https://example.com/TXJCGKTKXLUUZ#RK1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC").unwrap();
         assert!(matches!(PjParam::parse(url_only_rk1), Err(PjParseError::NotV2)));
+    }
+
+    #[test]
+    fn test_pq_param_round_trip() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI offering PQ should parse");
+        assert_eq!(pj_param.pq(), Some(Ok(())));
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
+
+        let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=0.01\
+                   &pjos=0&pj=HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   %23EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let pjuri = Uri::try_from(uri).unwrap().assume_checked().check_pj_supported().unwrap();
+        assert_eq!(
+            pjuri.extras().pj_param().to_string(),
+            format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")
+        );
+    }
+
+    #[test]
+    fn test_pq_param_absent() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI without PQ should parse");
+        assert_eq!(pj_param.pq(), None);
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
+    }
+
+    #[test]
+    fn test_with_pq() {
+        let url = Url::parse("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   #EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
+        .unwrap();
+        let pj_param = PjParam::parse(url).expect("a URI without PQ should parse").with_pq();
+        assert_eq!(pj_param.pq(), Some(Ok(())));
+        assert_eq!(
+            pj_param.endpoint().fragment(),
+            Some("EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
+        );
+    }
+
+    #[test]
+    fn test_pq_param_with_value() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-PQ1QQQQ-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+        let pj_param =
+            PjParam::parse(url).expect("a PQ parameter with a value should not fail parsing");
+        assert_eq!(pj_param.pq(), Some(Err(InvalidPqParam)));
+        assert_eq!(pj_param.endpoint().fragment(), Some(fragment));
     }
 }

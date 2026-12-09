@@ -196,18 +196,12 @@ impl SenderBuilder {
     /// returning the appropriate state transition.
     ///
     /// A sender that implements BIP 77's post-quantum layer uses it whenever the URI offers it,
-    /// so a URI with a `PQ` parameter starts the session by fetching the receiver's keys. Fails
-    /// if the URI's `PQ` parameter has a value.
+    /// so a URI with a `PQ` parameter starts the session by fetching the receiver's keys.
     fn v2_transition_from_psbt_ctx(
         pj_param: PjParam,
         psbt_ctx: PsbtContext,
     ) -> Result<NextStateTransition<SessionEvent, InitialSender>, BuildSenderError> {
-        let pq = match pj_param.pq() {
-            None => None,
-            Some(Err(e)) =>
-                return Err(crate::send::InternalBuildSenderError::InvalidPqParam(e).into()),
-            Some(Ok(())) => Some(SenderPq::new()),
-        };
+        let pq = pj_param.pq().then(SenderPq::new);
         let session_context =
             SessionContext { pj_param, psbt_ctx, reply_key: HpkeKeyPair::gen_keypair().0, pq };
         let event = SessionEvent::Created(Box::new(session_context.clone()));

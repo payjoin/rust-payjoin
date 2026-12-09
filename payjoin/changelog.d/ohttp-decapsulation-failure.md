@@ -12,6 +12,5 @@
   `send::ResponseError`, `send::ValidationError` and
   `receive::ProtocolError`. It returns `true`
   when the directory's response failed OHTTP decapsulation or was not the
-  size of an encapsulated response. Such a response did not come from the
-  directory, so an application can try another OHTTP relay right away and
-  hold the error against the relay that returned it.
+  size of an encapsulated response. The OHTTP relay may have produced such
+  a response, so an application can try another OHTTP relay right away.

@@ -80,8 +80,7 @@ impl DirectoryResponseError {
     }
 
     /// Whether the response failed OHTTP decapsulation or was not the size of
-    /// an encapsulated response. Such a response did not come from the
-    /// directory's OHTTP gateway, so the relay may have caused it.
+    /// an encapsulated response. The relay may have produced such a response.
     pub(crate) fn is_ohttp_decapsulation_failure(&self) -> bool {
         matches!(
             self,

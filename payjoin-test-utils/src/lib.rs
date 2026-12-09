@@ -9,6 +9,8 @@ use tracing::Level;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 #[cfg(feature = "v2")]
+pub mod rfc9458;
+#[cfg(feature = "v2")]
 pub mod v2;
 #[cfg(feature = "v2")]
 pub use v2::*;

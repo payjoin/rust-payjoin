@@ -6,8 +6,8 @@ use std::cmp::{max, min};
 use std::collections::HashSet;
 
 use bitcoin::psbt::Psbt;
+use bitcoin::secp256k1::rand;
 use bitcoin::secp256k1::rand::seq::SliceRandom;
-use bitcoin::secp256k1::rand::{self, Rng};
 use bitcoin::{Amount, FeeRate, Script, TxIn, TxOut, Weight};
 use serde::{Deserialize, Serialize};
 
@@ -384,6 +384,16 @@ impl WantsInputs {
         self,
         inputs: impl IntoIterator<Item = InputPair>,
     ) -> Result<WantsInputs, InputContributionError> {
+        self.contribute_inputs_with_rng(inputs, &mut rand::thread_rng())
+    }
+
+    /// [`contribute_inputs`](Self::contribute_inputs) with the insertion `rng`
+    /// injected, so tests can seed it.
+    pub(crate) fn contribute_inputs_with_rng<R: rand::Rng>(
+        self,
+        inputs: impl IntoIterator<Item = InputPair>,
+        rng: &mut R,
+    ) -> Result<WantsInputs, InputContributionError> {
         let mut payjoin_psbt = self.proposal.payjoin_psbt.clone();
         // The payjoin proposal must not introduce mixed input sequence numbers
         let original_sequence = self
@@ -415,11 +425,12 @@ impl WantsInputs {
         }
 
         // Insert contributions at random indices for privacy
-        let mut rng = rand::thread_rng();
         let receiver_input_amount =
             checked_sum(inputs.iter().map(|input_pair| input_pair.previous_txout().value))?;
         for input_pair in inputs.clone() {
-            let index = rng.gen_range(0..=self.proposal.payjoin_psbt.unsigned_tx.input.len());
+            // Draw from the growing PSBT, or later contributions could only
+            // land among the first inputs.
+            let index = rng.gen_range(0..=payjoin_psbt.unsigned_tx.input.len());
             payjoin_psbt.inputs.insert(index, input_pair.psbtin);
             // A scriptSig or witness on the TxIn only informs the weight estimate.
             // An unsigned transaction carries neither, or the PSBT stops parsing.
@@ -909,6 +920,23 @@ mod tests {
     }
 
     fn output_sum(psbt: &Psbt) -> Amount { psbt.unsigned_tx.output.iter().map(|o| o.value).sum() }
+
+    #[test]
+    fn contributed_inputs_can_land_after_earlier_contributions() {
+        let original = original_from_test_vector();
+        let last_lands_last = (0..64).any(|seed| {
+            let wants_inputs = WantsOutputs::new(original.clone(), vec![1]).commit_outputs();
+            let inputs: Vec<_> =
+                (0..3).map(|vout| p2wpkh_input(vout, Amount::from_sat(100_000))).collect();
+            let last = inputs[2].txin.previous_output;
+            let contributed = wants_inputs
+                .contribute_inputs_with_rng(inputs, &mut StdRng::seed_from_u64(seed))
+                .expect("contribution should succeed");
+            let txins = &contributed.proposal.payjoin_psbt.unsigned_tx.input;
+            txins.last().map(|txin| txin.previous_output) == Some(last)
+        });
+        assert!(last_lands_last, "the last contribution never landed at the end");
+    }
 
     #[test]
     fn every_contribution_is_credited_to_change() {

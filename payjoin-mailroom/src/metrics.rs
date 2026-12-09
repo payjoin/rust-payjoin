@@ -271,12 +271,13 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[derive(Clone)]
 pub struct MetricsService {
     /// Total number of HTTP requests that ran to completion, by endpoint
-    /// type, method, and status code. Recorded after the handler returns, so
-    /// requests that did not complete are absent. The gap from
-    /// `http_requests_started_total` is therefore an upper bound on dropped
-    /// requests -- client cancellation before the handler returned, requests
-    /// still in flight at scrape time, or a handler panic -- not a precise
-    /// cancellation count.
+    /// type, method, and status code. An encapsulated OHTTP gateway response
+    /// records the status inside it, not its outer `200`. Recorded after the
+    /// handler returns, so requests that did not complete are absent. The
+    /// gap from `http_requests_started_total` is therefore an upper bound on
+    /// dropped requests -- client cancellation before the handler returned,
+    /// requests still in flight at scrape time, or a handler panic -- not a
+    /// precise cancellation count.
     http_requests_total: Counter<u64>,
     /// Total number of HTTP requests started (counted before the handler runs)
     http_requests_started_total: Counter<u64>,

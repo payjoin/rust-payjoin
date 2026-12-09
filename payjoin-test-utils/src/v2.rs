@@ -257,3 +257,29 @@ pub fn ohttp_key_config_bytes() -> Vec<u8> {
 pub fn ohttp_server() -> ohttp::Server {
     ohttp::Server::new(test_key_config()).expect("valid ohttp server")
 }
+
+/// Answer the encapsulated OHTTP request `req` the way the directory's OHTTP
+/// gateway does: encapsulate `bhttp`, zero-padded, into a response exactly
+/// `ENCAPSULATED_MESSAGE_BYTES` long. `req` must use the keys from
+/// [`ohttp_key_config_bytes`].
+pub fn ohttp_gateway_response(req: &[u8], bhttp: &[u8]) -> Vec<u8> {
+    let server = ohttp_server();
+    // Each decapsulation gives a response context that encapsulates once, so
+    // the first measures the encapsulation overhead and the second answers.
+    let (_, probe) = server.decapsulate(req).expect("request should decapsulate");
+    let overhead = probe.encapsulate(&[]).expect("probe should encapsulate").len();
+    let (_, response) = server.decapsulate(req).expect("request should decapsulate");
+    let mut padded = vec![0u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES - overhead];
+    padded[..bhttp.len()].copy_from_slice(bhttp);
+    response.encapsulate(&padded).expect("response should encapsulate")
+}
+
+/// [`ohttp_gateway_response`] for a bhttp response with `status` and no
+/// headers or content.
+pub fn ohttp_gateway_status_response(req: &[u8], status: u16) -> Vec<u8> {
+    // A known-length bhttp response (RFC 9292) is framing indicator 1, the
+    // status as a varint (two bytes for any status code), and then empty
+    // header, content and trailer sections, each a zero length.
+    let bhttp = [0x01, 0x40 | (status >> 8) as u8, status as u8, 0, 0, 0];
+    ohttp_gateway_response(req, &bhttp)
+}

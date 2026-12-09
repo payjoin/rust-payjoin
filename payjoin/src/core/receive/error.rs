@@ -122,6 +122,19 @@ impl JsonReply {
     }
 }
 
+impl ProtocolError {
+    /// Returns `true` if the directory's response failed OHTTP decapsulation,
+    /// or was not the size of an encapsulated response.
+    ///
+    /// Such a response did not come from the directory's OHTTP gateway, so the
+    /// OHTTP relay may have caused it, and the error is always transient. Any
+    /// other error, including every v1 error, returns `false`.
+    #[cfg(feature = "v2")]
+    pub fn is_ohttp_decapsulation_failure(&self) -> bool {
+        matches!(self, Self::V2(e) if e.is_ohttp_decapsulation_failure())
+    }
+}
+
 impl From<&ProtocolError> for JsonReply {
     fn from(e: &ProtocolError) -> Self {
         use ProtocolError::*;

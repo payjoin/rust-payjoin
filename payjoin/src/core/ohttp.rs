@@ -52,22 +52,43 @@ pub(crate) fn ohttp_encapsulate(
     Ok((buffer, ohttp_ctx))
 }
 
+/// Error processing the directory's response to an OHTTP request.
+///
+/// The OHTTP relay can return any bytes, so only a response that passes OHTTP
+/// decapsulation is known to come from the directory's OHTTP gateway.
 #[derive(Debug)]
 pub enum DirectoryResponseError {
+    /// The response is not the size of an encapsulated response.
     InvalidSize(usize),
-    OhttpDecapsulation(OhttpEncapsulationError),
+    /// The response failed OHTTP decapsulation.
+    OhttpDecapsulation(ohttp::Error),
+    /// The decapsulated response is not a valid bhttp response.
+    InvalidBhttp(InvalidBhttpResponse),
+    /// The decapsulated response has a status the request does not expect.
     UnexpectedStatusCode(http::StatusCode),
 }
 
 impl DirectoryResponseError {
+    /// Only an error in a response that passed OHTTP decapsulation can be
+    /// fatal, since the relay may have caused any other.
     pub(crate) fn is_fatal(&self) -> bool {
         use DirectoryResponseError::*;
 
         match self {
-            OhttpDecapsulation(_) => true,
-            InvalidSize(_) => false,
+            InvalidSize(_) | OhttpDecapsulation(_) => false,
+            InvalidBhttp(_) => true,
             UnexpectedStatusCode(status_code) => status_code.is_client_error(),
         }
+    }
+
+    /// Whether the response failed OHTTP decapsulation or was not the size of
+    /// an encapsulated response. Such a response did not come from the
+    /// directory's OHTTP gateway, so the relay may have caused it.
+    pub(crate) fn is_ohttp_decapsulation_failure(&self) -> bool {
+        matches!(
+            self,
+            DirectoryResponseError::InvalidSize(_) | DirectoryResponseError::OhttpDecapsulation(_)
+        )
     }
 }
 
@@ -77,6 +98,7 @@ impl fmt::Display for DirectoryResponseError {
 
         match self {
             OhttpDecapsulation(e) => write!(f, "OHTTP Decapsulation Error: {e}"),
+            InvalidBhttp(e) => write!(f, "Invalid bhttp response: {e}"),
             InvalidSize(size) => write!(
                 f,
                 "Unexpected response size {}, expected {} bytes",
@@ -94,8 +116,44 @@ impl error::Error for DirectoryResponseError {
 
         match self {
             OhttpDecapsulation(e) => Some(e),
+            InvalidBhttp(e) => Some(e),
             InvalidSize(_) => None,
             UnexpectedStatusCode(_) => None,
+        }
+    }
+}
+
+/// A decapsulated directory response that is not a valid bhttp response.
+#[derive(Debug)]
+pub enum InvalidBhttpResponse {
+    /// The message is not valid bhttp or has no valid response status.
+    Bhttp(bhttp::Error),
+    /// The message has a header that is not valid HTTP.
+    Http(http::Error),
+}
+
+impl From<bhttp::Error> for InvalidBhttpResponse {
+    fn from(value: bhttp::Error) -> Self { Self::Bhttp(value) }
+}
+
+impl From<http::Error> for InvalidBhttpResponse {
+    fn from(value: http::Error) -> Self { Self::Http(value) }
+}
+
+impl fmt::Display for InvalidBhttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Bhttp(e) => e.fmt(f),
+            Self::Http(e) => e.fmt(f),
+        }
+    }
+}
+
+impl error::Error for InvalidBhttpResponse {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Bhttp(e) => Some(e),
+            Self::Http(e) => Some(e),
         }
     }
 }
@@ -130,44 +188,37 @@ fn process_ohttp_res(
     let response_array: &[u8; crate::directory::ENCAPSULATED_MESSAGE_BYTES] =
         res.try_into().map_err(|_| DirectoryResponseError::InvalidSize(res.len()))?;
     tracing::trace!("decapsulating directory response");
-    let res = ohttp_decapsulate(ohttp_context, response_array)
+    let bhttp_body = ohttp_context
+        .decapsulate(response_array)
         .map_err(DirectoryResponseError::OhttpDecapsulation)?;
-    Ok(res)
+    parse_bhttp_response(bhttp_body).map_err(DirectoryResponseError::InvalidBhttp)
 }
 
-/// decapsulate ohttp, bhttp response and return http response body and status code
-pub(crate) fn ohttp_decapsulate(
-    res_ctx: ohttp::ClientResponse,
-    ohttp_body: &[u8; ENCAPSULATED_MESSAGE_BYTES],
-) -> Result<http::Response<Vec<u8>>, OhttpEncapsulationError> {
-    let bhttp_body = res_ctx.decapsulate(ohttp_body)?;
+/// Parse a decapsulated bhttp response into an http response.
+fn parse_bhttp_response(
+    bhttp_body: Vec<u8>,
+) -> Result<http::Response<Vec<u8>>, InvalidBhttpResponse> {
     let mut r = std::io::Cursor::new(bhttp_body);
     let m: bhttp::Message = bhttp::Message::read_bhttp(&mut r)?;
     let mut builder = http::Response::builder();
     for field in m.header().iter() {
         builder = builder.header(field.name(), field.value());
     }
-    builder
+    Ok(builder
         .status({
             let code = m.control().status().ok_or(bhttp::Error::InvalidStatus)?;
 
             http::StatusCode::from_u16(code.code()).map_err(|_| bhttp::Error::InvalidStatus)?
         })
-        .body(m.content().to_vec())
-        .map_err(OhttpEncapsulationError::Http)
+        .body(m.content().to_vec())?)
 }
 
-/// Error from de/encapsulating an Oblivious HTTP request or response.
+/// Error from encapsulating an Oblivious HTTP request.
 #[derive(Debug)]
 pub enum OhttpEncapsulationError {
-    Http(http::Error),
     Ohttp(ohttp::Error),
     Bhttp(bhttp::Error),
     ParseUrl(crate::core::UrlParseError),
-}
-
-impl From<http::Error> for OhttpEncapsulationError {
-    fn from(value: http::Error) -> Self { Self::Http(value) }
 }
 
 impl From<ohttp::Error> for OhttpEncapsulationError {
@@ -187,7 +238,6 @@ impl fmt::Display for OhttpEncapsulationError {
         use OhttpEncapsulationError::*;
 
         match &self {
-            Http(e) => e.fmt(f),
             Ohttp(e) => e.fmt(f),
             Bhttp(e) => e.fmt(f),
             ParseUrl(e) => e.fmt(f),
@@ -200,7 +250,6 @@ impl error::Error for OhttpEncapsulationError {
         use OhttpEncapsulationError::*;
 
         match &self {
-            Http(e) => Some(e),
             Ohttp(e) => Some(e),
             Bhttp(e) => Some(e),
             ParseUrl(e) => Some(e),
@@ -391,7 +440,9 @@ impl std::error::Error for OhttpKeysError {
 
 #[cfg(test)]
 mod test {
-    use payjoin_test_utils::{KEM, KEY_ID, SYMMETRIC};
+    use payjoin_test_utils::{
+        ohttp_gateway_response, ohttp_gateway_status_response, KEM, KEY_ID, SYMMETRIC,
+    };
 
     use super::*;
 
@@ -421,5 +472,96 @@ mod test {
         assert!(keys_two.eq(&deserialized_two));
         assert!(!keys_one.eq(&deserialized_two));
         assert!(!keys_two.eq(&deserialized_one));
+    }
+
+    /// An encapsulated request to the test directory and its response context.
+    fn request() -> ([u8; ENCAPSULATED_MESSAGE_BYTES], ohttp::ClientResponse) {
+        let keys = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("test key config should decode");
+        ohttp_encapsulate(&keys, "GET", "https://directory.example/mailbox", None)
+            .expect("request should encapsulate")
+    }
+
+    /// A bhttp response with `status` and the given headers.
+    fn bhttp_response(status: u16, headers: &[(&str, &str)]) -> Vec<u8> {
+        let mut message =
+            bhttp::Message::response(bhttp::StatusCode::try_from(status).expect("valid status"));
+        for (name, value) in headers {
+            message.put_header(*name, *value);
+        }
+        let mut bytes = Vec::new();
+        message.write_bhttp(bhttp::Mode::KnownLength, &mut bytes).expect("bhttp should encode");
+        bytes
+    }
+
+    fn get_res_error(res: &[u8], ctx: ohttp::ClientResponse) -> DirectoryResponseError {
+        process_get_res(res, ctx).expect_err("response should be rejected")
+    }
+
+    #[test]
+    fn response_of_wrong_size_is_a_transient_decapsulation_failure() {
+        let (_, ctx) = request();
+        let err = get_res_error(&[0u8; 1], ctx);
+        assert!(matches!(err, DirectoryResponseError::InvalidSize(1)), "{err:?}");
+        assert!(!err.is_fatal());
+        assert!(err.is_ohttp_decapsulation_failure());
+    }
+
+    #[test]
+    fn response_that_fails_decapsulation_is_a_transient_decapsulation_failure() {
+        let (_, ctx) = request();
+        let err = get_res_error(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx);
+        assert!(matches!(err, DirectoryResponseError::OhttpDecapsulation(_)), "{err:?}");
+        assert!(!err.is_fatal());
+        assert!(err.is_ohttp_decapsulation_failure());
+    }
+
+    #[test]
+    fn decapsulated_response_that_is_not_bhttp_is_fatal() {
+        let (req, ctx) = request();
+        // All zeros parse as a bhttp request, which has no response status.
+        let res = ohttp_gateway_response(&req, &[]);
+        let err = get_res_error(&res, ctx);
+        assert!(
+            matches!(err, DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::Bhttp(_))),
+            "{err:?}"
+        );
+        assert!(err.is_fatal());
+        assert!(!err.is_ohttp_decapsulation_failure());
+    }
+
+    #[test]
+    fn decapsulated_response_with_invalid_header_is_fatal() {
+        let (req, ctx) = request();
+        let res = ohttp_gateway_response(&req, &bhttp_response(200, &[("bad name", "value")]));
+        let err = get_res_error(&res, ctx);
+        assert!(
+            matches!(err, DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::Http(_))),
+            "{err:?}"
+        );
+        assert!(err.is_fatal());
+        assert!(!err.is_ohttp_decapsulation_failure());
+    }
+
+    #[test]
+    fn decapsulated_response_status_decides_fatality() {
+        for (status, fatal) in [(404, true), (500, false), (503, false), (302, false)] {
+            let (req, ctx) = request();
+            let res = ohttp_gateway_status_response(&req, status);
+            let err = get_res_error(&res, ctx);
+            assert!(
+                matches!(err, DirectoryResponseError::UnexpectedStatusCode(s) if s.as_u16() == status),
+                "{status}: {err:?}"
+            );
+            assert_eq!(err.is_fatal(), fatal, "{status}");
+            assert!(!err.is_ohttp_decapsulation_failure(), "{status}");
+        }
+    }
+
+    #[test]
+    fn decapsulated_response_with_expected_status_is_accepted() {
+        let (req, ctx) = request();
+        let res = ohttp_gateway_status_response(&req, 202);
+        assert_eq!(process_get_res(&res, ctx).expect("202 should be accepted"), None);
     }
 }

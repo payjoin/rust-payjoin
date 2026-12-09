@@ -90,13 +90,20 @@ fn client_builder(extra_root: Option<&[u8]>) -> Result<ClientBuilder, Error> {
 ///
 /// * `payjoin_directory`: The payjoin directory from which to fetch the ohttp keys.  This
 ///   directory stores and forwards payjoin client payloads.
+///
+/// An `https` directory may redirect the request, but only to another
+/// `https` URL.
 pub async fn fetch_ohttp_keys(
     ohttp_relay: impl IntoUrl,
     payjoin_directory: impl IntoUrl,
 ) -> Result<OhttpKeys, Error> {
     let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
     let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
-    let client = client_builder(None)?.proxy(proxy).http1_only().build()?;
+    let client = client_builder(None)?
+        .proxy(proxy)
+        .http1_only()
+        .https_only(ohttp_keys_url.scheme() == "https")
+        .build()?;
     let res = client
         .get(ohttp_keys_url.as_str())
         .timeout(Duration::from_secs(10))
@@ -116,6 +123,9 @@ pub async fn fetch_ohttp_keys(
 ///   directory stores and forwards payjoin client payloads.
 ///
 /// * `cert_der`: The DER-encoded certificate to use for local HTTPS connections.
+///
+/// An `https` directory may redirect the request, but only to another
+/// `https` URL.
 #[cfg(feature = "_manual-tls")]
 pub async fn fetch_ohttp_keys_with_cert(
     ohttp_relay: impl IntoUrl,
@@ -124,7 +134,11 @@ pub async fn fetch_ohttp_keys_with_cert(
 ) -> Result<OhttpKeys, Error> {
     let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
     let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
-    let client = client_builder(Some(cert_der))?.proxy(proxy).http1_only().build()?;
+    let client = client_builder(Some(cert_der))?
+        .proxy(proxy)
+        .http1_only()
+        .https_only(ohttp_keys_url.scheme() == "https")
+        .build()?;
     let res = client
         .get(ohttp_keys_url.as_str())
         .timeout(Duration::from_secs(10))
@@ -170,6 +184,27 @@ pub enum Error {
     /// Internal errors that should not be pattern matched by users
     #[doc(hidden)]
     Internal(InternalError),
+}
+
+impl Error {
+    /// Returns `true` if the payjoin directory answered, but not with a usable
+    /// OHTTP key configuration: the status code was not a success, the body
+    /// was too large, or the keys did not decode.
+    ///
+    /// For an `https` directory the request goes through the OHTTP relay in a
+    /// TLS tunnel to the directory, so the relay cannot change the response
+    /// and the directory sent it. The request does not follow a redirect from
+    /// an `https` directory to an `http` URL, so this holds after redirects.
+    /// For an `http` directory the relay forwards the request in the clear
+    /// and may have changed the response.
+    pub fn is_directory_response_error(&self) -> bool {
+        matches!(
+            self,
+            Self::UnexpectedStatusCode(_)
+                | Self::OhttpKeysBodyTooLarge(_)
+                | Self::Internal(InternalError(InternalErrorInner::InvalidOhttpKeys(_)))
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -446,7 +481,6 @@ mod tests {
     }
 
     /// Reads an HTTP request head up to and including the blank line.
-    #[cfg(feature = "_manual-tls")]
     async fn read_request_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
         use tokio::io::AsyncReadExt;
 
@@ -537,5 +571,150 @@ mod tests {
             Some(rustls::NamedGroup::X25519MLKEM768),
             "the helper must negotiate the hybrid post-quantum key exchange"
         );
+    }
+
+    #[tokio::test]
+    async fn test_directory_response_errors() {
+        let responses = [
+            mock_response(StatusCode::SERVICE_UNAVAILABLE, vec![]),
+            mock_response(StatusCode::OK, vec![1, 2, 3, 4]),
+            mock_response(StatusCode::OK, vec![0u8; MAX_OHTTP_KEYS_BODY_LEN + 1]),
+        ];
+        for response in responses {
+            let err = parse_ohttp_keys_response(response).await.expect_err("response is invalid");
+            assert!(err.is_directory_response_error(), "{err:?}");
+        }
+
+        let connection_error = Error::from(std::io::Error::other("connection reset"));
+        assert!(!connection_error.is_directory_response_error());
+    }
+
+    /// Start an OHTTP relay that tunnels CONNECT requests to their target and
+    /// answers any plain HTTP request with the OHTTP test keys, as an `http`
+    /// directory would through it. Returns the relay's URL and the number of
+    /// plain requests it has answered.
+    async fn relay_with_http_directory() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let plain_requests = Arc::new(AtomicUsize::new(0));
+        let counter = plain_requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = relay.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let head = read_request_head(&mut client).await;
+                    if let Some(rest) = head.strip_prefix("CONNECT ") {
+                        let target = rest.split_whitespace().next().expect("CONNECT target");
+                        let mut upstream = TcpStream::connect(target).await.unwrap();
+                        client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await
+                            .unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        return;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let ohttp_keys = payjoin_test_utils::ohttp_key_config_bytes();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/ohttp-keys\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        ohttp_keys.len()
+                    );
+                    client.write_all(head.as_bytes()).await.unwrap();
+                    client.write_all(&ohttp_keys).await.unwrap();
+                    client.shutdown().await.unwrap();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{relay_port}"), plain_requests)
+    }
+
+    /// Keys from an `http` directory come in a plain request through the
+    /// relay, since only an `https` directory is limited to `https`.
+    #[tokio::test]
+    async fn fetch_ohttp_keys_from_an_http_directory() {
+        let (relay, plain_requests) = relay_with_http_directory().await;
+
+        let keys = fetch_ohttp_keys(relay.as_str(), "http://directory.invalid")
+            .await
+            .expect("keys from an http directory should be fetched");
+
+        let expected = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes()).unwrap();
+        assert!(keys == expected);
+        assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// As [`fetch_ohttp_keys_from_an_http_directory`], with an extra root.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn fetch_ohttp_keys_with_cert_from_an_http_directory() {
+        let (relay, plain_requests) = relay_with_http_directory().await;
+        let cert_der = payjoin_test_utils::local_cert_key().cert.der().to_vec();
+
+        let keys =
+            fetch_ohttp_keys_with_cert(relay.as_str(), "http://directory.invalid", &cert_der)
+                .await
+                .expect("keys from an http directory should be fetched");
+
+        let expected = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes()).unwrap();
+        assert!(keys == expected);
+        assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// An `https` directory that redirects to an `http` URL is refused, so the
+    /// request never reaches the relay in the clear, where the relay could
+    /// answer in the directory's place.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn https_directory_redirect_to_http_is_refused() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let cert = payjoin_test_utils::local_cert_key();
+        let cert_der = cert.cert.der().to_vec();
+        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        // Payjoin directory: redirects the keys request to an http URL.
+        let directory = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory_port = directory.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = directory.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.expect("TLS handshake");
+            read_request_head(&mut tls).await;
+            tls.write_all(
+                b"HTTP/1.1 302 Found\r\n\
+                  Location: http://directory.invalid/.well-known/ohttp-gateway\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tls.shutdown().await.unwrap();
+        });
+        let (relay, plain_requests) = relay_with_http_directory().await;
+
+        fetch_ohttp_keys_with_cert(
+            relay.as_str(),
+            format!("https://localhost:{directory_port}").as_str(),
+            &cert_der,
+        )
+        .await
+        .expect_err("a redirect to http should be refused");
+
+        assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

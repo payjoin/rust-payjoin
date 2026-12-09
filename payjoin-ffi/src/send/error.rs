@@ -77,11 +77,29 @@ impl CreateRequestError {
 #[error(transparent)]
 pub struct DecapsulationError(#[from] send::v2::DecapsulationError);
 
+#[uniffi::export]
+impl DecapsulationError {
+    /// Returns `true` if the directory's response failed OHTTP decapsulation,
+    /// or was not the size of an encapsulated response. Such a response did not
+    /// come from the directory, so the OHTTP relay may have caused it, and the
+    /// error is always transient.
+    pub fn is_ohttp_decapsulation_failure(&self) -> bool { self.0.is_ohttp_decapsulation_failure() }
+}
+
 /// Error that may occur when the response from receiver is malformed.
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
 #[error(transparent)]
 pub struct ValidationError(#[from] send::ValidationError);
+
+#[uniffi::export]
+impl ValidationError {
+    /// Returns `true` if the directory's response failed OHTTP decapsulation,
+    /// or was not the size of an encapsulated response. Such a response did not
+    /// come from the directory, so the OHTTP relay may have caused it, and the
+    /// error is always transient.
+    pub fn is_ohttp_decapsulation_failure(&self) -> bool { self.0.is_ohttp_decapsulation_failure() }
+}
 
 /// Represent an error returned by Payjoin receiver.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -291,5 +309,13 @@ mod tests {
 
         // The accessor is exposed on the binding's WellKnownError.
         let _: fn(&WellKnownError) -> ErrorCode = WellKnownError::code;
+    }
+
+    #[test]
+    fn decapsulation_errors_expose_ohttp_decapsulation_failure() {
+        // The accessor is exposed on both errors a failed decapsulation can
+        // arrive in: posting the original PSBT and polling for the proposal.
+        let _: fn(&DecapsulationError) -> bool = DecapsulationError::is_ohttp_decapsulation_failure;
+        let _: fn(&ValidationError) -> bool = ValidationError::is_ohttp_decapsulation_failure;
     }
 }

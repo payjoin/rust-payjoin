@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
@@ -37,10 +38,6 @@ mod relay_exchange;
 const W_ID: usize = 36;
 const W_ROLE: usize = 15;
 const W_STATUS: usize = 15;
-
-/// Delay before retrying a transiently failed state transition, so a
-/// misbehaving directory or relay is not hammered in a tight loop.
-const TRANSIENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Confirmations required before a receiver session is closed.
 const CLOSE_CONFIRMATIONS: i64 = 1;
@@ -152,19 +149,30 @@ fn print_session(role: Role, id: &SessionId, msg: impl fmt::Display) {
 /// Session-scoped printing: the persister carries the role and session id
 /// that every user-facing message must be attributed to.
 trait SessionPrint {
+    fn id(&self) -> SessionId;
+
     fn print(&self, msg: impl fmt::Display);
+
+    /// Print that the session stopped on a transient error, and how to
+    /// resume or cancel it.
+    fn print_paused(&self, reason: impl fmt::Display) {
+        let id = self.id();
+        self.print(format_args!(
+            "Session paused: {reason}. Run `payjoin-cli resume --session-id {id}` to try again later, or `payjoin-cli cancel {id}` to cancel and broadcast the original transaction, if there is one."
+        ));
+    }
 }
 
 impl SessionPrint for SenderPersister {
-    fn print(&self, msg: impl fmt::Display) {
-        print_session(Role::Sender, &self.session_id(), msg);
-    }
+    fn id(&self) -> SessionId { self.session_id() }
+
+    fn print(&self, msg: impl fmt::Display) { print_session(Role::Sender, &self.id(), msg); }
 }
 
 impl SessionPrint for ReceiverPersister {
-    fn print(&self, msg: impl fmt::Display) {
-        print_session(Role::Receiver, &self.session_id(), msg);
-    }
+    fn id(&self) -> SessionId { self.session_id() }
+
+    fn print(&self, msg: impl fmt::Display) { print_session(Role::Receiver, &self.id(), msg); }
 }
 
 struct SessionHistoryRow<Status> {
@@ -528,7 +536,7 @@ impl AppTrait for App {
                 tokio::select! {
                     res = self.process_sender_session(sender_state, &persister) => {
                         match res {
-                            Ok(()) => return Ok(()),
+                            Ok(_) => return Ok(()),
                             Err(err) => {
                                 let cancellable = matches!(
                                     replay_sender_event_log(&persister),
@@ -676,10 +684,7 @@ impl AppTrait for App {
                     tasks.push((
                         (Role::Sender, session_id),
                         tokio::spawn(async move {
-                            self_clone
-                                .process_sender_session(sender_state, &sender_persister)
-                                .await
-                                .map(|()| true)
+                            self_clone.process_sender_session(sender_state, &sender_persister).await
                         }),
                     ));
                 }
@@ -958,18 +963,26 @@ impl App {
     /// Drive the sender state machine until the session terminates. Each
     /// step function performs one state transition and returns the next
     /// state; the driver stops on the terminal `Closed` and
-    /// `PendingFallback` states.
+    /// `PendingFallback` states, and when a step stops on a transient error.
+    ///
+    /// Returns `false` if the session stopped on a transient error.
     async fn process_sender_session(
         &self,
         mut session: SendSession,
         persister: &SenderPersister,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         loop {
             session = match session {
                 SendSession::WithReplyKey(context) =>
-                    self.post_original_proposal(context, persister).await?,
+                    match self.post_original_proposal(context, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 SendSession::PollingForProposal(context) =>
-                    self.get_proposed_payjoin_psbt(context, persister).await?,
+                    match self.get_proposed_payjoin_psbt(context, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 SendSession::Closed(SenderSessionOutcome::Success(proposal)) => {
                     let (_, history) = replay_sender_event_log(persister)
                         .map_err(|e| anyhow!("Failed to replay sender event log: {:?}", e))?;
@@ -985,15 +998,15 @@ impl App {
                         }
                     };
                     persister.print(format_args!("Payjoin sent. TXID: {txid}"));
-                    return Ok(());
+                    return Ok(true);
                 }
-                SendSession::Closed(SenderSessionOutcome::Aborted) => return Ok(()),
+                SendSession::Closed(SenderSessionOutcome::Aborted) => return Ok(true),
                 SendSession::PendingFallback(_) => {
                     let id = persister.session_id();
                     persister.print(format_args!(
                         "Session was cancelled. Run `payjoin-cli cancel {id}` to broadcast the fallback transaction and close the session, or `payjoin-cli cancel {id} --no-broadcast` to close it without broadcasting."
                     ));
-                    return Ok(());
+                    return Ok(true);
                 }
             };
         }
@@ -1003,20 +1016,19 @@ impl App {
         &self,
         sender: Sender<WithReplyKey>,
         persister: &SenderPersister,
-    ) -> Result<SendSession> {
+    ) -> Result<ControlFlow<(), SendSession>> {
         match self.mailroom_manager.post_via_relay(sender, persister).await? {
             RelayOutcome::Done(sender) => {
                 persister.print("Posted Original PSBT...");
-                Ok(SendSession::PollingForProposal(sender))
+                Ok(ControlFlow::Continue(SendSession::PollingForProposal(sender)))
             }
-            RelayOutcome::Transient(sender) => {
-                tracing::debug!("Transient error posting original proposal, retrying");
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                Ok(SendSession::WithReplyKey(sender))
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
             }
             RelayOutcome::Expired => {
                 self.cancel_sender_session(persister.session_id(), true)?;
-                Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
+                Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(e) => Err(e.into()),
         }
@@ -1026,24 +1038,23 @@ impl App {
         &self,
         sender: Sender<PollingForProposal>,
         persister: &SenderPersister,
-    ) -> Result<SendSession> {
+    ) -> Result<ControlFlow<(), SendSession>> {
         match self.mailroom_manager.post_via_relay(sender, persister).await? {
             RelayOutcome::Done(OptionalTransitionOutcome::Progress(psbt)) => {
                 persister.print("Proposal received. Processing...");
-                Ok(SendSession::Closed(SenderSessionOutcome::Success(psbt)))
+                Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Success(psbt))))
             }
             RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) => {
                 persister.print("No response yet.");
-                Ok(SendSession::PollingForProposal(current_state))
+                Ok(ControlFlow::Continue(SendSession::PollingForProposal(current_state)))
             }
-            RelayOutcome::Transient(sender) => {
-                tracing::debug!("Transient error polling for proposal, retrying");
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                Ok(SendSession::PollingForProposal(sender))
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
             }
             RelayOutcome::Expired => {
                 self.cancel_sender_session(persister.session_id(), true)?;
-                Ok(SendSession::Closed(SenderSessionOutcome::Aborted))
+                Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(re) => {
                 persister.print(&re);
@@ -1056,9 +1067,11 @@ impl App {
     /// Drive the receiver state machine until the session terminates or awaits
     /// settlement. Each step function performs one state transition and
     /// returns the next state; the driver stops on the terminal `Closed` and
-    /// `PendingFallback` states, and on `Monitor`.
+    /// `PendingFallback` states, on `Monitor`, and when a step stops on a
+    /// transient error.
     ///
-    /// Returns `false` if the session stopped on `Monitor`.
+    /// Returns `false` if the session stopped on `Monitor` or a transient
+    /// error.
     async fn process_receiver_session(
         &self,
         mut session: ReceiveSession,
@@ -1067,7 +1080,10 @@ impl App {
         loop {
             session = match session {
                 ReceiveSession::Initialized(proposal) =>
-                    self.read_from_directory(proposal, persister).await?,
+                    match self.read_from_directory(proposal, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 ReceiveSession::UncheckedOriginalPayload(proposal) =>
                     self.check_proposal(proposal, persister)?,
                 ReceiveSession::MaybeInputsOwned(proposal) =>
@@ -1085,9 +1101,15 @@ impl App {
                 ReceiveSession::ProvisionalProposal(proposal) =>
                     self.finalize_proposal(proposal, persister)?,
                 ReceiveSession::PayjoinProposal(proposal) =>
-                    self.send_payjoin_proposal(proposal, persister).await?,
+                    match self.send_payjoin_proposal(proposal, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 ReceiveSession::HasReplyableError(error) =>
-                    self.handle_error(error, persister).await?,
+                    match self.handle_error(error, persister).await? {
+                        ControlFlow::Continue(session) => session,
+                        ControlFlow::Break(()) => return Ok(false),
+                    },
                 ReceiveSession::Monitor(_) => {
                     persister.print(
                         "Awaiting settlement. Run `payjoin-cli resume` to check the wallet again.",
@@ -1111,24 +1133,23 @@ impl App {
         &self,
         session: Receiver<Initialized>,
         persister: &ReceiverPersister,
-    ) -> Result<ReceiveSession> {
+    ) -> Result<ControlFlow<(), ReceiveSession>> {
         persister.print("Polling receive request...");
         match self.mailroom_manager.post_via_relay(session, persister).await? {
             RelayOutcome::Done(OptionalTransitionOutcome::Progress(next_state)) => {
                 persister
                     .print("Got a request from the sender. Responding with a Payjoin proposal.");
-                Ok(ReceiveSession::UncheckedOriginalPayload(next_state))
+                Ok(ControlFlow::Continue(ReceiveSession::UncheckedOriginalPayload(next_state)))
             }
             RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) =>
-                Ok(ReceiveSession::Initialized(current_state)),
-            RelayOutcome::Transient(session) => {
-                tracing::debug!("Transient error polling for request, retrying");
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                Ok(ReceiveSession::Initialized(session))
+                Ok(ControlFlow::Continue(ReceiveSession::Initialized(current_state))),
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
             }
             RelayOutcome::Expired => {
                 self.cancel_receiver_session(persister.session_id(), true)?;
-                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+                Ok(ControlFlow::Continue(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(e) => Err(e.into()),
         }
@@ -1255,20 +1276,19 @@ impl App {
         &self,
         proposal: Receiver<PayjoinProposal>,
         persister: &ReceiverPersister,
-    ) -> Result<ReceiveSession> {
+    ) -> Result<ControlFlow<(), ReceiveSession>> {
         match self.mailroom_manager.post_via_relay(proposal, persister).await? {
             RelayOutcome::Done(session) => {
                 persister.print("Response successful.");
-                Ok(ReceiveSession::Monitor(session))
+                Ok(ControlFlow::Continue(ReceiveSession::Monitor(session)))
             }
-            RelayOutcome::Transient(proposal) => {
-                tracing::debug!("Transient error sending payjoin proposal, retrying");
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                Ok(ReceiveSession::PayjoinProposal(proposal))
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
             }
             RelayOutcome::Expired => {
                 self.cancel_receiver_session(persister.session_id(), true)?;
-                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+                Ok(ControlFlow::Continue(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(e) => Err(e.into()),
         }
@@ -1355,24 +1375,24 @@ impl App {
         &self,
         session: Receiver<HasReplyableError>,
         persister: &ReceiverPersister,
-    ) -> Result<ReceiveSession> {
+    ) -> Result<ControlFlow<(), ReceiveSession>> {
         match self.mailroom_manager.post_via_relay(session, persister).await? {
             RelayOutcome::Done(Some(pending)) => {
                 persister.print(
                     "Session delivered error reply. Broadcast the fallback transaction manually:",
                 );
                 println!("{}", serialize_hex(pending.fallback_tx()));
-                Ok(ReceiveSession::PendingFallback(pending))
+                Ok(ControlFlow::Continue(ReceiveSession::PendingFallback(pending)))
             }
-            RelayOutcome::Done(None) => Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)),
-            RelayOutcome::Transient(session) => {
-                tracing::debug!("Transient error posting error response, retrying");
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                Ok(ReceiveSession::HasReplyableError(session))
+            RelayOutcome::Done(None) =>
+                Ok(ControlFlow::Continue(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))),
+            RelayOutcome::Transient(_, reason) => {
+                persister.print_paused(reason);
+                Ok(ControlFlow::Break(()))
             }
             RelayOutcome::Expired => {
                 self.cancel_receiver_session(persister.session_id(), true)?;
-                Ok(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted))
+                Ok(ControlFlow::Continue(ReceiveSession::Closed(ReceiverSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(e) => {
                 if let Some(api_err) = e.api_error_ref() {
@@ -1384,7 +1404,7 @@ impl App {
                             "Session failed to deliver error reply. Broadcast the fallback transaction manually:",
                         );
                         println!("{}", serialize_hex(pending.fallback_tx()));
-                        Ok(ReceiveSession::PendingFallback(pending))
+                        Ok(ControlFlow::Continue(ReceiveSession::PendingFallback(pending)))
                     }
                     None => Err(anyhow!("Failed to process error response")),
                 }

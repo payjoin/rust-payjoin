@@ -1048,4 +1048,73 @@ mod tests {
             "actual short ID value must not appear in metrics"
         );
     }
+
+    /// The gateway sends its errors inside a `200`, so the metric records
+    /// the status inside the encapsulated response.
+    #[tokio::test]
+    async fn metrics_record_the_gateway_inner_status() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use tower::ServiceExt;
+
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone()).build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let tempdir = tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        let sentinel_tag = generate_sentinel_tag();
+        let metrics = MetricsService::new(Some(provider.clone()));
+        let services = Services {
+            directory: init_directory(&config, sentinel_tag, &metrics).await.unwrap(),
+            relay: crate::ohttp_relay::Service::new(sentinel_tag, metrics.clone()).await,
+            metrics,
+            #[cfg(feature = "access-control")]
+            geoip: None,
+        };
+        let app = build_app(services);
+
+        let keys_req = Request::builder().uri("/ohttp-keys").body(Body::empty()).unwrap();
+        let keys = ServiceExt::<Request<Body>>::oneshot(app.clone(), keys_req).await.unwrap();
+        let keys = keys.into_body().collect().await.unwrap().to_bytes();
+        let key_config = ohttp::KeyConfig::decode(&keys).expect("decode key config");
+        // Not bhttp, so the gateway decapsulates it and answers 400 inside.
+        let (encapsulated, _) = ohttp::ClientRequest::from_config(&key_config)
+            .expect("client context")
+            .encapsulate(&[0xFF; directory::BHTTP_REQ_BYTES])
+            .expect("encapsulate request");
+        let gateway_req = Request::builder()
+            .method("POST")
+            .uri("/.well-known/ohttp-gateway")
+            .body(Body::from(encapsulated))
+            .unwrap();
+        let res = ServiceExt::<Request<Body>>::oneshot(app, gateway_req).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+
+        provider.force_flush().expect("flush failed");
+        let finished = exporter.get_finished_metrics().expect("metrics");
+        let gateway_statuses: Vec<String> = finished
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .filter(|m| m.name() == HTTP_REQUESTS_TOTAL)
+            .flat_map(|m| match m.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
+                    .data_points()
+                    .filter(|dp| {
+                        dp.attributes().any(|kv| {
+                            kv.key.as_str() == "endpoint"
+                                && kv.value.as_str() == "/.well-known/ohttp-gateway"
+                        })
+                    })
+                    .flat_map(|dp| dp.attributes())
+                    .filter(|kv| kv.key.as_str() == "status_code")
+                    .map(|kv| kv.value.to_string())
+                    .collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(gateway_statuses, vec!["400".to_string()]);
+    }
 }

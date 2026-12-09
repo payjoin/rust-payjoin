@@ -5,7 +5,7 @@
 //! the directory. `MailroomManager::post_via_relay` drives it through the
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
-//! a transient rejection so the next relay can be tried.
+//! a transient rejection so the request can be retried.
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
@@ -35,6 +35,25 @@ impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
     fn expired(&self) -> bool { self.is_expired() }
 }
 
+/// An error from processing a directory response that can report whether
+/// the response failed OHTTP decapsulation. Such a response did not come from
+/// the directory, so the relay may have caused it.
+pub(crate) trait ResponseDecapsulation {
+    fn decapsulation_failed(&self) -> bool;
+}
+
+impl ResponseDecapsulation for payjoin::send::v2::DecapsulationError {
+    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
+}
+
+impl ResponseDecapsulation for payjoin::send::ResponseError {
+    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
+}
+
+impl ResponseDecapsulation for payjoin::receive::ProtocolError {
+    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
+}
+
 /// An HTTP POST to send through an OHTTP relay.
 pub(crate) struct RelayRequest {
     pub(crate) url: String,
@@ -52,7 +71,11 @@ impl From<payjoin::Request> for RelayRequest {
 pub(crate) enum Processed<S, T, E> {
     /// The session accepted the response.
     Done(T),
-    /// The session rejected the response but can be retried from `S`.
+    /// The response failed OHTTP decapsulation, so it did not come from the
+    /// directory. The session can be retried from `S` through another relay.
+    DecapsulationFailure(S, String),
+    /// The session rejected the directory's response but can be retried from
+    /// `S` later.
     Transient(S, String),
     /// The session rejected the response and persisted a fatal outcome.
     Fatal(E),
@@ -63,7 +86,7 @@ pub(crate) enum Processed<S, T, E> {
 impl<S, T, A, St, Es> From<Result<T, PersistedError<A, St, Es, S>>>
     for Processed<S, T, PersistedError<A, St, Es, S>>
 where
-    A: std::error::Error,
+    A: std::error::Error + ResponseDecapsulation,
     St: std::error::Error,
     Es: fmt::Debug,
     S: fmt::Debug,
@@ -73,8 +96,14 @@ where
             Ok(output) => Processed::Done(output),
             Err(e) if e.is_transient() => {
                 let message = e.to_string();
+                let decapsulation_failed =
+                    e.api_error_ref().is_some_and(ResponseDecapsulation::decapsulation_failed);
                 let state = e.transient_state().expect("transient error carries current state");
-                Processed::Transient(state, message)
+                if decapsulation_failed {
+                    Processed::DecapsulationFailure(state, message)
+                } else {
+                    Processed::Transient(state, message)
+                }
             }
             Err(e) if e.is_fatal() => Processed::Fatal(e),
             Err(e) => Processed::Storage(e),
@@ -106,9 +135,9 @@ pub(crate) trait RelayExchange: Sized {
 pub(crate) enum RelayOutcome<S: RelayExchange> {
     /// The session accepted a response.
     Done(S::Output),
-    /// No relay produced a response the session accepted, and at least one
-    /// rejection was transient. Retry later from this state.
-    Transient(S),
+    /// The session rejected the directory's response transiently, or every
+    /// relay failed. Retry later from this state. The message says why.
+    Transient(S, String),
     /// The session expired before a request could be built.
     Expired,
     /// The session failed fatally, or persisting its outcome failed.

@@ -196,15 +196,11 @@ impl SenderBuilder {
     /// returning the appropriate state transition.
     ///
     /// A sender that implements BIP 77's post-quantum layer uses it whenever the URI offers it,
-    /// so a URI with a `PQ` parameter starts the session by fetching the receiver's keys. Fails
-    /// if the URI's `PQ` parameter has a value.
+    /// so a URI with a `PQ` parameter starts the session by fetching the receiver's keys.
     fn v2_transition_from_psbt_ctx(
         pj_param: PjParam,
         psbt_ctx: PsbtContext,
     ) -> Result<NextStateTransition<SessionEvent, InitialSender>, BuildSenderError> {
-        if let Some(Err(e)) = pj_param.pq() {
-            return Err(crate::send::InternalBuildSenderError::InvalidPqParam(e).into());
-        }
         let session_context = SessionContext {
             pj_param,
             psbt_ctx,
@@ -212,7 +208,7 @@ impl SenderBuilder {
             pq: None,
         };
         let event = SessionEvent::Created(Box::new(session_context.clone()));
-        let sender = if session_context.pj_param.pq().is_some() {
+        let sender = if session_context.pj_param.pq() {
             InitialSender::FetchingPqKeys(Sender { state: FetchingPqKeys, session_context })
         } else {
             InitialSender::WithReplyKey(Sender { state: WithReplyKey, session_context })
@@ -411,7 +407,7 @@ impl SendSession {
     /// The state a session starts in, which the URI decides: the receiver's post-quantum keys
     /// reach the session with a later event, never with the context it was created with.
     fn new(session_context: SessionContext) -> Self {
-        if session_context.pj_param.pq().is_some() {
+        if session_context.pj_param.pq() {
             SendSession::FetchingPqKeys(Sender { state: FetchingPqKeys, session_context })
         } else {
             SendSession::WithReplyKey(Sender { state: WithReplyKey, session_context })

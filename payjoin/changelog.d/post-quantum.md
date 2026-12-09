@@ -3,7 +3,7 @@
 - A sender uses BIP 77's post-quantum layer whenever the receiver's URI
   offers it. `SenderBuilder`'s build methods now return a transition to
   `InitialSender`: `FetchingPqKeys` when the URI has a `PQ` parameter,
-  `WithReplyKey` otherwise. They fail if the `PQ` parameter has a value.
+  `WithReplyKey` otherwise.
   `SendSession` gains `FetchingPqKeys`, and `SessionEvent` gains
   `FetchedPqKeys`.
   Migration: match on the `InitialSender` that `save` returns. A

@@ -326,13 +326,17 @@ impl WantsInputs {
             return Err(InternalCoinSelectionError::UnsupportedOutputLength.into());
         }
 
+        // The receiver output grows by the candidate's value, so only the
+        // other output keeps its current value after the contribution.
         let min_out_sats = self
             .proposal
             .payjoin_psbt
             .unsigned_tx
             .output
             .iter()
-            .map(|output| output.value)
+            .enumerate()
+            .filter(|(vout, _)| *vout != self.proposal.change_vout)
+            .map(|(_, output)| output.value)
             .min()
             .unwrap_or(Amount::MAX_MONEY);
 
@@ -790,6 +794,20 @@ mod tests {
         let candidate = candidate_input_from_test_vector(Amount::from_sat(3_000_000));
         let result = wants_inputs.avoid_uih(std::slice::from_ref(&candidate));
         assert_eq!(result.unwrap(), candidate);
+    }
+
+    #[test]
+    fn avoid_uih_counts_the_receiver_output_after_contribution() {
+        let original = original_from_test_vector();
+        // Output 1 pays the receiver 2_000_000 sats and is the smaller output.
+        let wants_inputs = WantsOutputs::new(original, vec![1]).commit_outputs();
+        let outputs = &wants_inputs.proposal.payjoin_psbt.unsigned_tx.output;
+        assert!(outputs[1].value < outputs[0].value);
+        // Contributing it raises the receiver output to 4_000_001 sats, above
+        // the candidate, so the smallest input stays below the smallest output.
+        let candidate = candidate_input_from_test_vector(Amount::from_sat(2_000_001));
+        let result = wants_inputs.avoid_uih(std::slice::from_ref(&candidate));
+        assert_eq!(result, Err(InternalCoinSelectionError::NotFound.into()));
     }
 
     #[test]

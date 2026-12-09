@@ -775,7 +775,15 @@ fn expected_privacy_pick(
     if committed.len() != 2 {
         return 0;
     }
-    let min_out = committed.iter().map(|o| o.value).min().unwrap_or(Amount::MAX_MONEY);
+    // The change output grows by the candidate, so only the other output
+    // keeps its committed value.
+    let min_out = committed
+        .iter()
+        .enumerate()
+        .filter(|(vout, _)| *vout != change_vout)
+        .map(|(_, o)| o.value)
+        .min()
+        .unwrap_or(Amount::MAX_MONEY);
     let min_in = original.input_values.iter().copied().min().unwrap_or(Amount::MAX_MONEY);
     let prior = committed[change_vout].value;
     for (i, candidate) in candidates.iter().enumerate() {

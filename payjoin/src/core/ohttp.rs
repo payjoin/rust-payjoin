@@ -19,9 +19,7 @@ pub(crate) fn ohttp_encapsulate(
     body: Option<&[u8]>,
 ) -> Result<([u8; ENCAPSULATED_MESSAGE_BYTES], ohttp::ClientResponse), OhttpEncapsulationError> {
     use std::fmt::Write;
-    let ohttp_keys = ohttp_keys.0.clone();
-
-    let ctx = ohttp::ClientRequest::from_config(&ohttp_keys)?;
+    let ctx = ohttp::ClientRequest::from_config(&ohttp_keys.0)?;
     let url = crate::core::Url::parse(target_resource)?;
     let authority_bytes = {
         let mut authority = url.host_str();
@@ -257,13 +255,16 @@ impl error::Error for OhttpEncapsulationError {
     }
 }
 
+// Boxed because a key configuration can hold an ML-KEM-768 key, several kilobytes inline.
 #[derive(Debug, Clone)]
-pub struct OhttpKeys(ohttp::KeyConfig);
+pub struct OhttpKeys(Box<ohttp::KeyConfig>);
 
 impl OhttpKeys {
     /// Decode an OHTTP KeyConfig
     pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
-        ohttp::KeyConfig::decode(bytes).map(Self).map_err(|e| OhttpKeysError::Decode(Box::new(e)))
+        ohttp::KeyConfig::decode(bytes)
+            .map(|config| Self(Box::new(config)))
+            .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
     }
 
     /// Encode the OHTTP KeyConfig, decodable via [`OhttpKeys::decode`].
@@ -339,7 +340,9 @@ impl TryFrom<&[u8]> for OhttpKeys {
         buf.extend_from_slice(SYMMETRIC_LEN);
         buf.extend_from_slice(SYMMETRIC_KDF_AEAD);
 
-        ohttp::KeyConfig::decode(&buf).map(Self).map_err(|e| OhttpKeysError::Decode(Box::new(e)))
+        ohttp::KeyConfig::decode(&buf)
+            .map(|config| Self(Box::new(config)))
+            .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
     }
 }
 
@@ -448,7 +451,8 @@ mod test {
 
     #[test]
     fn test_ohttp_keys_roundtrip() {
-        let keys = OhttpKeys(ohttp::KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap());
+        let keys =
+            OhttpKeys(Box::new(ohttp::KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap()));
         let serialized = keys.to_bytes().unwrap();
         let deserialized = OhttpKeys::try_from(&serialized[..]).unwrap();
         assert!(keys.eq(&deserialized));
@@ -458,14 +462,16 @@ mod test {
     fn test_ohttp_keys_equality() {
         use ohttp::KeyId;
         const KEY_ID_ONE: KeyId = 1;
-        let keys_one =
-            OhttpKeys(ohttp::KeyConfig::new(KEY_ID_ONE, KEM, Vec::from(SYMMETRIC)).unwrap());
+        let keys_one = OhttpKeys(Box::new(
+            ohttp::KeyConfig::new(KEY_ID_ONE, KEM, Vec::from(SYMMETRIC)).unwrap(),
+        ));
         let serialized_one = &keys_one.to_bytes().unwrap();
         let deserialized_one = OhttpKeys::try_from(&serialized_one[..]).unwrap();
 
         const KEY_ID_TWO: KeyId = 2;
-        let keys_two =
-            OhttpKeys(ohttp::KeyConfig::new(KEY_ID_TWO, KEM, Vec::from(SYMMETRIC)).unwrap());
+        let keys_two = OhttpKeys(Box::new(
+            ohttp::KeyConfig::new(KEY_ID_TWO, KEM, Vec::from(SYMMETRIC)).unwrap(),
+        ));
         let serialized_two = &keys_two.to_bytes().unwrap();
         let deserialized_two = OhttpKeys::try_from(&serialized_two[..]).unwrap();
         assert!(keys_one.eq(&deserialized_one));

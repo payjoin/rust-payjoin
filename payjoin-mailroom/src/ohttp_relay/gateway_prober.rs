@@ -1,5 +1,5 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::io::{ErrorKind, Read};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use super::gateway_uri::GatewayUri;
 const MAGIC_BIP77_PURPOSE: &[u8] = b"BIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e";
 const ALLOWED_PURPOSES_CONTENT_TYPE: &str = "application/x-ohttp-allowed-purposes";
 const DEFAULT_CAPACITY: usize = 1000;
+const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 /// Upper bound on a single probe, including reading the response body. A
 /// gateway that does not answer in time is treated like a TCP timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,11 +101,30 @@ pub(crate) struct Prober {
     purposes: AllowedPurposes,
 }
 
+/// Cached gateway policies.
+///
+/// Probe results are bounded by `capacity` and evicted when it is reached, so
+/// arbitrary gateway names cannot stop the relay from probing new gateways.
+/// Results that are not opted in are evicted first, earliest expiry first,
+/// then opted-in results the same way. An evicted gateway is probed again on
+/// its next request.
+///
+/// In-flight probes are bounded separately by `max_in_flight`, the only limit
+/// that makes the relay refuse a request. Pinned gateways (see
+/// [`Self::insert_pinned`]) never expire, are never evicted, and do not count
+/// against either limit.
 #[derive(Debug)]
 struct KnownGateways {
+    /// Maximum number of cached probe results.
     capacity: usize,
+    /// Maximum number of concurrent probes.
+    max_in_flight: usize,
     by_url: HashMap<GatewayUri, Status>,
-    by_expiry: BinaryHeap<HeapEntry>,
+    /// Expiry of every cached opted-in result, one entry per key.
+    opted_in_by_expiry: BinaryHeap<HeapEntry>,
+    /// Expiry of every cached result that is not opted in, one entry per key.
+    opted_out_by_expiry: BinaryHeap<HeapEntry>,
+    pinned: HashSet<GatewayUri>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -126,63 +146,59 @@ impl Default for KnownGateways {
     fn default() -> Self {
         Self {
             capacity: DEFAULT_CAPACITY,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             by_url: HashMap::default(),
-            by_expiry: BinaryHeap::default(),
+            opted_in_by_expiry: BinaryHeap::default(),
+            opted_out_by_expiry: BinaryHeap::default(),
+            pinned: HashSet::default(),
         }
     }
 }
 
 impl KnownGateways {
     fn get(&mut self, url: &GatewayUri) -> Option<&Status> {
-        // eager pruning because the borrow checker gets upset by the commented
-        // out lazy version below
         self.prune();
-
-        let status = self.by_url.get(url);
-
-        // if let Some(GatewayStatus::Known(policy)) = status {
-        //    status = None; // does not appease borrow checker
-        //    if !policy.expires.elapsed().is_zero() {
-        //        self.prune();
-        //        return None;
-        //    }
-        // }
-
-        status
+        self.by_url.get(url)
     }
 
     fn prune(&mut self) {
-        debug_assert!(self.by_expiry.len() <= self.by_url.len());
-        while let Some(entry) = self.by_expiry.peek() {
-            if entry.expires.elapsed().is_zero() {
-                break;
-            }
+        for heap in [&mut self.opted_in_by_expiry, &mut self.opted_out_by_expiry] {
+            while let Some(entry) = heap.peek() {
+                if entry.expires.elapsed().is_zero() {
+                    break;
+                }
 
-            self.by_url.remove(&entry.key);
-            self.by_expiry.pop();
+                self.by_url.remove(&entry.key);
+                heap.pop();
+            }
         }
-        debug_assert!(self.by_expiry.len() <= self.by_url.len());
+        self.debug_check();
     }
 
+    /// Number of cached probe results, excluding pinned gateways.
+    fn known_len(&self) -> usize { self.opted_in_by_expiry.len() + self.opted_out_by_expiry.len() }
+
+    fn in_flight_len(&self) -> usize { self.by_url.len() - self.known_len() - self.pinned.len() }
+
+    fn debug_check(&self) {
+        debug_assert!(self.known_len() + self.pinned.len() <= self.by_url.len());
+    }
+
+    /// Whether another probe may start.
     fn has_capacity(&mut self) -> bool {
         self.prune();
-
-        self.by_url.len() < self.capacity
+        self.in_flight_len() < self.max_in_flight
     }
 
+    /// How long a client should wait before a probe may start, zero if one may
+    /// start now.
     fn no_capacity_for(&mut self) -> Duration {
         if self.has_capacity() {
             return Duration::ZERO;
         }
 
-        // With no known entries the map is full of in-flight probes, which
-        // resolve within PROBE_TIMEOUT. Never advertise zero while full, as
-        // clients would retry immediately.
-        self.by_expiry
-            .peek()
-            .map(|e| e.expires.saturating_duration_since(Instant::now()))
-            .unwrap_or(PROBE_TIMEOUT)
-            .max(Duration::from_secs(1))
+        // In-flight probes resolve within PROBE_TIMEOUT.
+        PROBE_TIMEOUT
     }
 
     /// Remove `url` if it is an in-flight entry whose probe ended without
@@ -210,31 +226,76 @@ impl KnownGateways {
         Some(sender)
     }
 
+    /// Evict one cached result, preferring results that are not opted in.
+    /// Returns false if there was nothing to evict.
+    fn evict_one(&mut self) -> bool {
+        for heap in [&mut self.opted_out_by_expiry, &mut self.opted_in_by_expiry] {
+            if let Some(entry) = heap.pop() {
+                self.by_url.remove(&entry.key);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove `url` if it is an in-flight entry.
+    fn remove_in_flight(&mut self, url: &GatewayUri) {
+        if let Some(Status::InFlight(_)) = self.by_url.get(url) {
+            self.by_url.remove(url);
+        }
+    }
+
+    /// Cache a probe result, replacing an in-flight entry for `url` and
+    /// evicting other results if at capacity. Fails if `url` already has a
+    /// cached result, or if `policy` has already expired, in which case any
+    /// in-flight entry for `url` is removed.
     fn insert(&mut self, url: &GatewayUri, policy: Policy) -> Option<()> {
-        // could use try_insert()? but that's an unstable feature
-        // we want to avoid duplicate insertions because updating TTL requires
-        // scanning the heap, or having multiple heap entries per key, which
-        // complicates things unnecessarily.
-        // however if the existing entry is inflight, that can and should be
-        // overwritten exactly once.
+        // Duplicate known entries are refused because updating a TTL would
+        // require scanning the heap or keeping several heap entries per key.
+        // An in-flight entry is overwritten exactly once, by its probe.
         if let Some(Status::Known(_)) = self.by_url.get(url) {
             return None;
         }
 
-        debug_assert!(self.by_expiry.len() <= self.by_url.len());
+        // A result that is already expired, such as a timeout with a zero
+        // TTL, would be pruned at once, so caching it would only evict a live
+        // entry from a full cache.
+        if policy.expires <= Instant::now() {
+            self.remove_in_flight(url);
+            return None;
+        }
 
-        // a more robust approach might be to keep the sender in the map as
-        // well, send() to it here, and ensure that it is the right interface,
-        // this should be possible since oneshot does not require the sender to
-        // be async so that should be possible, but still requires using this
-        // method externally.
-        // making the entries some kind of atomic pointer implementing the
-        // equivalent of a haskell LVar can ensure that the state machine per
-        // entry is always inflight -> inserted, but that seems much more
-        // complex, so instead we just overwrite any existing entry and tolerate
-        // inflight ones not being in the map for simplicity.
+        self.prune();
+        while self.known_len() >= self.capacity {
+            if !self.evict_one() {
+                // Zero capacity: nothing can be cached.
+                self.remove_in_flight(url);
+                return None;
+            }
+        }
+
         _ = self.by_url.insert(url.clone(), Status::Known(policy));
-        self.by_expiry.push(HeapEntry { expires: policy.expires, key: url.clone() });
+        let entry = HeapEntry { expires: policy.expires, key: url.clone() };
+        if policy.opted_in {
+            self.opted_in_by_expiry.push(entry);
+        } else {
+            self.opted_out_by_expiry.push(entry);
+        }
+        self.debug_check();
+
+        Some(())
+    }
+
+    /// Permanently cache a policy for `url`. Fails if `url` already has a
+    /// cached result.
+    fn insert_pinned(&mut self, url: &GatewayUri, policy: Policy) -> Option<()> {
+        if let Some(Status::Known(_)) = self.by_url.get(url) {
+            return None;
+        }
+
+        _ = self.by_url.insert(url.clone(), Status::Known(policy));
+        self.pinned.insert(url.clone());
+        self.debug_check();
 
         Some(())
     }
@@ -248,14 +309,14 @@ impl Prober {
     /// Permanently mark a gateway authority as allowed.
     pub(crate) async fn assert_opt_in(&self, url: &GatewayUri) -> Option<()> {
         let mut locked_map = self.gateways.write().await;
-        locked_map.insert(url, Policy::always(true))
+        locked_map.insert_pinned(url, Policy::always(true))
     }
 
     /// Check whether a gateway is allowed. If the policy is not known,
     /// the gateway will be probed.
     ///
-    /// Returns `None` if the map is at capacity, or if the probe repeatedly
-    /// ended without a result.
+    /// Returns `None` if too many probes are in flight, or if the probe
+    /// repeatedly ended without a result.
     pub(crate) async fn check_opt_in(&self, url: &GatewayUri) -> Option<Policy> {
         for _ in 0..MAX_PROBE_ATTEMPTS {
             let inflight = {
@@ -266,7 +327,7 @@ impl Prober {
                     Some(Status::InFlight(receiver)) => Ok(receiver.clone()),
                     None => {
                         // Only actually query the url if this is the first
-                        // lookup and the map is not over capacity
+                        // lookup and few enough probes are in flight
                         let sender = locked_map.allocate_in_flight(url)?;
                         Err(sender)
                     }
@@ -544,10 +605,6 @@ mod tests {
 
         let policy = Policy { opted_in: true, expires: Instant::now() + TIMESTEP };
 
-        // see comment in implementation of insert(), arguably this should not
-        // be allowed as the state machine should start with inflight, but this
-        // behavior is simpler and given that's what's implemented it should be
-        // tested.
         assert!(db.insert(&url, policy).is_some(), "insertion of gateway policy should succeed");
         if let Some(Status::Known(got)) = db.get(&url) {
             assert_eq!(*got, policy, "initially inserted policy should be retrievable");
@@ -571,32 +628,22 @@ mod tests {
             panic!("initially inserted policy should be retrievable");
         }
 
+        // A full cache still allows probing
+        assert!(db.has_capacity(), "a full cache should not stop new probes");
+
         // Pruning
-        assert!(!db.has_capacity(), "known gateway set should be at capacity");
-        assert!(
-            !db.no_capacity_for().is_zero(),
-            "next capacity availability should be in the future"
-        );
         advance(TIMESTEP + EPSILON).await;
-        assert!(db.has_capacity(), "after waiting for expiry capacity should be available");
-        assert!(db.no_capacity_for().is_zero(), "capacity should be available right now",);
+        assert!(db.get(&url).is_none(), "expired entry should be pruned");
+        assert_eq!(db.known_len(), 0, "expired entry should not be counted");
 
-        // Insert expired
+        // Expired results are not cached
         assert!(
-            db.insert(&url, Policy { opted_in: false, expires: Instant::now() }).is_some(),
-            "inserting an expired entry should not fail"
+            db.insert(&url, Policy { opted_in: false, expires: Instant::now() }).is_none(),
+            "inserting an expired entry should be refused"
         );
-        assert!(
-            db.get(&url).is_some(),
-            "inserted expired entry should be retrievable in same instant"
-        );
-        advance(EPSILON).await;
-        assert!(db.get(&url).is_none(), "inserted expired entry should not be retrievable");
-        assert!(
-            db.has_capacity(),
-            "after inserting expired entry capacity should still be available"
-        );
+        assert!(db.get(&url).is_none(), "an expired entry should not be cached");
 
+        // In-flight entries resolve to known ones
         let inflight =
             db.allocate_in_flight(&url).expect("allocating inflight entry should succeed");
 
@@ -612,64 +659,142 @@ mod tests {
         } else {
             panic!("inflight entry should be retrievable");
         }
-
-        // Upgrade in-flight to known entry... this too kind of violates encapsulation
-        assert!(
-            !db.has_capacity(),
-            "with an inflight entry, known gateway set should be at capacity"
-        );
         assert!(
             db.insert(&url, Policy { opted_in: true, expires: Instant::now() + TIMESTEP })
                 .is_some(),
-            "inserting known entry to overwrite inflight one should succeed even at capacity"
+            "inserting known entry to overwrite inflight one should succeed"
         );
+        assert_eq!(db.in_flight_len(), 0, "the inflight entry should have been replaced");
+    }
 
-        // Test heap behavior
-        assert!(!db.has_capacity(), "after inserting known entry set should still be at capacity");
-        assert!(
-            !db.no_capacity_for().is_zero(),
-            "and next capacity availability should be in the future"
-        );
-        db.capacity = 2;
-        assert!(db.has_capacity(), "after raising limit, set should no longer be at capacity");
-        assert!(db.no_capacity_for().is_zero(), "capacity should be available right now",);
+    #[tokio::test(start_paused = true)]
+    async fn test_eviction_prefers_entries_not_opted_in() {
+        let mut db = KnownGateways { capacity: 2, ..Default::default() };
+        let later = |n: u32| Instant::now() + n * TIMESTEP;
 
-        let url_2 = GatewayUri::from_static("https://payspl.it");
+        let opted_in = GatewayUri::from_static("https://opted-in.example");
+        let opted_out_a = GatewayUri::from_static("https://a.example");
+        let opted_out_b = GatewayUri::from_static("https://b.example");
+        let opted_out_c = GatewayUri::from_static("https://c.example");
 
-        assert!(db.get(&url).is_some(), "previously inserted entry should still be in the set");
-        assert!(db.get(&url_2).is_none(), "unknown entry should not be in the set");
+        // Expires first, but is opted in, so is evicted last
+        db.insert(&opted_in, Policy { opted_in: true, expires: later(1) }).unwrap();
+        db.insert(&opted_out_a, Policy { opted_in: false, expires: later(3) }).unwrap();
+        db.insert(&opted_out_b, Policy { opted_in: false, expires: later(2) }).unwrap();
+        assert!(db.get(&opted_in).is_some(), "an opted-in entry should outlast opted-out ones");
+        assert!(db.get(&opted_out_b).is_some(), "the newest entry should be cached");
+        assert!(db.get(&opted_out_a).is_none(), "an opted-out entry should have been evicted");
 
-        assert!(
-            db.insert(&url_2, Policy { opted_in: false, expires: Instant::now() + (2 * TIMESTEP) })
-                .is_some(),
-            "inserting second entry should succeed"
-        );
-        assert!(!db.has_capacity(), "after insertion gateway set should be at capacity");
+        db.insert(&opted_out_c, Policy { opted_in: false, expires: later(3) }).unwrap();
+        assert!(db.get(&opted_in).is_some(), "an opted-in entry should outlast opted-out ones");
+        assert!(db.get(&opted_out_b).is_none(), "the earliest expiring entry should be evicted");
+        assert!(db.get(&opted_out_c).is_some());
 
-        assert!(db.get(&url).is_some(), "retrieving initially inserted entry should succeed");
-        assert!(db.get(&url_2).is_some(), "retrieving second inserted entry should succeed");
+        // With only opted-in entries left, those are evicted too
+        let opted_in_2 = GatewayUri::from_static("https://opted-in-2.example");
+        let opted_in_3 = GatewayUri::from_static("https://opted-in-3.example");
+        db.insert(&opted_in_2, Policy { opted_in: true, expires: later(5) }).unwrap();
+        assert!(db.get(&opted_out_c).is_none());
+        db.insert(&opted_in_3, Policy { opted_in: true, expires: later(5) }).unwrap();
+        assert!(db.get(&opted_in).is_none(), "the earliest expiring opt-in should be evicted");
+        assert!(db.get(&opted_in_2).is_some());
+        assert!(db.get(&opted_in_3).is_some());
+        assert_eq!(db.known_len(), 2);
+    }
 
-        advance(TIMESTEP + EPSILON).await;
+    /// A result that expires at once, such as a timeout, must not evict a live
+    /// entry from a full cache.
+    #[tokio::test(start_paused = true)]
+    async fn test_expired_result_does_not_evict() {
+        let mut db = KnownGateways { capacity: 1, ..Default::default() };
+        let cached = GatewayUri::from_static("https://cached.example");
+        let timed_out = GatewayUri::from_static("https://timed-out.example");
 
-        assert!(db.get(&url).is_none(), "after delay initially inserted entry should have expired");
-        assert!(db.get(&url_2).is_some(), "second inserted entry should still be retrievable");
+        db.insert(&cached, Policy { opted_in: true, expires: Instant::now() + TIMESTEP }).unwrap();
+        let _sender = db.allocate_in_flight(&timed_out).expect("probe should start");
 
-        assert!(db.has_capacity(), "after expiry, capacity should be available");
-        db.capacity = 1;
-        assert!(
-            !db.has_capacity(),
-            "after reducing the limit capacity should no longer be available"
-        );
+        assert!(db
+            .insert(&timed_out, Policy { opted_in: false, expires: Instant::now() })
+            .is_none());
+        assert!(db.get(&cached).is_some(), "the cached entry should not be evicted");
+        assert!(db.get(&timed_out).is_none(), "the expired result should not be cached");
+        assert_eq!(db.in_flight_len(), 0, "the in-flight entry should be removed");
+    }
 
-        advance(TIMESTEP + EPSILON).await;
-        assert!(
-            db.has_capacity(),
-            "after waiting for 2nd entry to expire, capacity should be available again"
-        );
-        assert!(db.no_capacity_for().is_zero(), "capacity should be available right now");
+    #[tokio::test(start_paused = true)]
+    async fn test_pinned_gateways_are_never_evicted() {
+        let mut db = KnownGateways { capacity: 1, ..Default::default() };
+        let pinned = GatewayUri::from_static("https://payjo.in");
+        db.insert_pinned(&pinned, Policy::always(true)).unwrap();
+        assert!(db.insert_pinned(&pinned, Policy::always(true)).is_none());
 
-        assert!(db.get(&url).is_none(), "initial entry should have expired");
-        assert!(db.get(&url_2).is_none(), "second entry should have expired");
+        for host in ["https://a.example", "https://b.example", "https://c.example"] {
+            let url = GatewayUri::from_str(host).unwrap();
+            db.insert(&url, Policy { opted_in: true, expires: Instant::now() + TIMESTEP }).unwrap();
+            assert!(db.get(&url).is_some(), "pinned entries should not use up capacity");
+        }
+        assert!(db.get(&pinned).is_some(), "pinned entry should never be evicted");
+        assert_eq!(db.in_flight_len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_in_flight_limit() {
+        let mut db = KnownGateways { max_in_flight: 2, ..Default::default() };
+        let a = GatewayUri::from_static("https://a.example");
+        let b = GatewayUri::from_static("https://b.example");
+        let c = GatewayUri::from_static("https://c.example");
+
+        let sender_a = db.allocate_in_flight(&a).expect("first probe should start");
+        let _sender_b = db.allocate_in_flight(&b).expect("second probe should start");
+        assert!(db.allocate_in_flight(&c).is_none(), "third probe should be refused");
+        assert!(!db.has_capacity());
+        assert_eq!(db.no_capacity_for(), PROBE_TIMEOUT);
+
+        let policy = Policy { opted_in: false, expires: Instant::now() + TIMESTEP };
+        _ = sender_a.send(policy);
+        db.insert(&a, policy).unwrap();
+        assert!(db.has_capacity(), "a finished probe should free a slot");
+        assert!(db.allocate_in_flight(&c).is_some(), "third probe should now start");
+    }
+
+    /// Filling the cache with gateways that are not opted in must not stop the
+    /// relay from probing a new gateway.
+    #[tokio::test]
+    async fn test_full_cache_still_probes_new_gateways() {
+        let mut junk_server = Server::new_async().await;
+        let _junk = junk_server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_status(404)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let prober = Prober::default();
+        prober.gateways.write().await.capacity = 3;
+
+        // Distinct gateways resolving to the same server, as with wildcard DNS
+        let junk_port = junk_server.socket_address().port();
+        for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "127.0.0.2", "127.1"] {
+            let url = GatewayUri::from_str(&format!("http://{host}:{junk_port}")).unwrap();
+            let status = prober.check_opt_in(&url).await.expect("junk probe must not be refused");
+            assert!(!status.opted_in);
+        }
+        assert_eq!(prober.gateways.read().await.known_len(), 3, "cache should be bounded");
+
+        let mut server = Server::new_async().await;
+        let url = GatewayUri::from_str(&server.url()).unwrap();
+        let mock_opt_in = server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_header(hyper::header::CONTENT_TYPE.as_str(), ALLOWED_PURPOSES_CONTENT_TYPE)
+            .with_body(BIP77_OPT_IN_RESPONSE)
+            .create_async()
+            .await;
+
+        let status = prober.check_opt_in(&url).await.expect("a full cache must not refuse probes");
+        assert!(status.opted_in);
+        mock_opt_in.assert_async().await;
     }
 
     #[tokio::test]
@@ -1014,9 +1139,44 @@ mod tests {
         );
     }
 
+    /// Probes that time out must not empty a full cache, as they would if
+    /// each one evicted an entry before expiring itself.
+    #[tokio::test(start_paused = true)]
+    async fn test_timed_out_probes_do_not_evict() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let prober = Prober::default();
+        let cached = GatewayUri::from_static("https://cached.example");
+        {
+            let mut gateways = prober.gateways.write().await;
+            gateways.capacity = 1;
+            gateways
+                .insert(
+                    &cached,
+                    Policy { opted_in: true, expires: Instant::now() + 2 * PROBE_TIMEOUT },
+                )
+                .unwrap();
+        }
+
+        let url = GatewayUri::from_str(&format!("http://{addr}")).unwrap();
+        let status = prober.check_opt_in(&url).await.expect("probing must return a policy");
+        assert!(!status.opted_in);
+
+        let mut gateways = prober.gateways.write().await;
+        assert!(gateways.get(&cached).is_some(), "a timed out probe should not evict");
+        assert_eq!(gateways.in_flight_len(), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_full_of_in_flight_entries_advertises_nonzero_retry() {
-        let mut db = KnownGateways { capacity: 1, ..Default::default() };
+        let mut db = KnownGateways { max_in_flight: 1, ..Default::default() };
         let _sender = db
             .allocate_in_flight(&GatewayUri::from_static("https://payjo.in"))
             .expect("allocating inflight entry should succeed");

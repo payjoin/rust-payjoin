@@ -251,7 +251,15 @@ async fn parse_gateway_uri(
 
     let policy = match config.prober.check_opt_in(&gateway_uri).await {
         Some(policy) => Ok(policy),
-        None => Err(Error::Unavailable(config.prober.unavailable_for().await)),
+        None => {
+            let retry_after = config.prober.unavailable_for().await;
+            tracing::warn!(
+                gateway = ?gateway_uri,
+                retry_after_secs = retry_after.as_secs(),
+                "relay unavailable: could not probe gateway (too many probes in flight, or probe failed)"
+            );
+            Err(Error::Unavailable(retry_after))
+        }
     }?;
 
     if policy.opted_in {

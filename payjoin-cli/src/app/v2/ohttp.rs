@@ -279,9 +279,10 @@ impl MailroomManager {
     }
 }
 
-/// The size of every OHTTP response from a directory. A longer body cannot
-/// be one, so reading stops there.
-const MAX_RESPONSE_BYTES: usize = payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+/// The size of the largest OHTTP response from a directory, one nested in
+/// its post-quantum configuration. A longer body cannot be one, so reading
+/// stops there.
+const MAX_RESPONSE_BYTES: usize = payjoin::directory::PQ_ENCAPSULATED_RESPONSE_BYTES;
 
 /// POST `req` and read the whole response body, giving up after `timeout`.
 async fn post(http: &reqwest::Client, req: RelayRequest, timeout: Duration) -> Result<Vec<u8>> {
@@ -978,6 +979,9 @@ mod tests {
             .build()
             .save(&persister)
             .expect("session should save");
+        let payjoin::receive::v2::InitialReceiver::Initialized(receiver) = receiver else {
+            panic!("a session without the post-quantum layer starts initialized")
+        };
         (receiver, persister)
     }
 

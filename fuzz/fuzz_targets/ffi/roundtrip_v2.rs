@@ -36,10 +36,10 @@ use payjoin::bitcoin::{Address, Amount, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_sender_event_log, CanBroadcast, InitializedTransitionOutcome, IsInputOwned,
-    IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister, JsonSenderSessionPersister,
-    OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt, ReceiveSession,
-    ReceiverBuilder, SendSession, SenderBuilder,
+    replay_sender_event_log, CanBroadcast, InitialReceiver, InitializedTransitionOutcome,
+    IsInputOwned, IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister,
+    JsonSenderSessionPersister, OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt,
+    ReceiveSession, ReceiverBuilder, SendSession, SenderBuilder,
 };
 
 const INFALLIBLE: &str = "the in-memory persister cannot fail";
@@ -502,7 +502,11 @@ fn run_session(
     else {
         return Stage::Rejected;
     };
-    let session = builder.build().save(recv_persister.clone()).expect(INFALLIBLE);
+    let InitialReceiver::Initialized { inner: session } =
+        builder.build().save(recv_persister.clone()).expect(INFALLIBLE)
+    else {
+        panic!("a classic receiver session can share its URI at once")
+    };
 
     // A receiver polling an empty mailbox stays where it is.
     let session = if s.receiver_polls_early {
@@ -513,7 +517,7 @@ fn run_session(
             _ => return Stage::Rejected,
         }
     } else {
-        Arc::new(session)
+        session
     };
 
     // The sender reads the receiver's v2 parameters from the session URI.

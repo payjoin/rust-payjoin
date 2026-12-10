@@ -881,6 +881,7 @@ mod test {
             .build()
             .save(&InMemoryPersister::default())
             .expect("receiver should succeed")
+            .expect_initialized()
             .pj_uri();
         let req_ctx = SenderBuilder::new(PARSED_ORIGINAL_PSBT.clone(), pj_uri.clone())
             .build_recommended(FeeRate::BROADCAST_MIN)

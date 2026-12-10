@@ -82,6 +82,8 @@ pub(crate) enum InternalCreateRequestError {
     OhttpEncapsulation(OhttpEncapsulationError),
     /// The session has expired
     Expired(Time),
+    /// The session was not built with a post-quantum key
+    NotPostQuantum,
 }
 
 impl fmt::Display for CreateRequestError {
@@ -93,6 +95,7 @@ impl fmt::Display for CreateRequestError {
             Hpke(e) => write!(f, "v2 error: {e}"),
             OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
             Expired(_expiration) => write!(f, "session expired"),
+            NotPostQuantum => write!(f, "session has no post-quantum key"),
         }
     }
 }
@@ -106,6 +109,7 @@ impl error::Error for CreateRequestError {
             Hpke(e) => Some(e),
             OhttpEncapsulation(e) => Some(e),
             Expired(_) => None,
+            NotPostQuantum => None,
         }
     }
 }

@@ -205,8 +205,8 @@ mod integration {
         use http::StatusCode;
         use payjoin::persist::OptionalTransitionOutcome;
         use payjoin::receive::v2::{
-            replay_event_log as replay_receiver_event_log, Monitor, PayjoinProposal,
-            ReceiveSession, Receiver, ReceiverBuilder, ResolvedBy, SessionStatus,
+            replay_event_log as replay_receiver_event_log, InitialReceiver, Initialized, Monitor,
+            PayjoinProposal, ReceiveSession, Receiver, ReceiverBuilder, ResolvedBy, SessionStatus,
             UncheckedOriginalPayload,
         };
         use payjoin::send::v2::{replay_event_log as replay_sender_event_log, SenderBuilder};
@@ -220,6 +220,15 @@ mod integration {
         use reqwest::Response;
 
         use super::*;
+
+        /// The receiver of a session without the post-quantum layer, whose URI can be shared at
+        /// once.
+        fn initialized(receiver: InitialReceiver) -> Receiver<Initialized> {
+            match receiver {
+                InitialReceiver::Initialized(receiver) => receiver,
+                other => panic!("expected a classic receiver, got {other:?}"),
+            }
+        }
 
         /// Build a v2 sender the way a wallet does: match the URI's `pj` parameter and
         /// hand the v2 parts to `from_parts`.
@@ -277,6 +286,7 @@ mod integration {
                 )?
                 .build()
                 .save(&persister)?;
+                let bad_initializer = initialized(bad_initializer);
                 let (req, _ctx) =
                     bad_initializer.create_poll_request(services.ohttp_relay_url().as_str())?;
                 agent
@@ -318,6 +328,7 @@ mod integration {
                         .with_expiration(Duration::from_secs(0))
                         .build()
                         .save(&recv_persister)?;
+                let expired_receiver = initialized(expired_receiver);
                 match expired_receiver.create_poll_request(services.ohttp_relay_url().as_str()) {
                     // Internal error types are private, so check against a string
                     Err(err) => assert!(err.to_string().contains("expired")),
@@ -370,6 +381,7 @@ mod integration {
                     ReceiverBuilder::new(address, services.directory_url().as_str(), ohttp_keys)?
                         .build()
                         .save(&persister)?;
+                let session = initialized(session);
                 println!("session: {:#?}", session);
                 // Poll receive request
                 let (req, ctx) =
@@ -810,6 +822,7 @@ mod integration {
                 ReceiverBuilder::new(address, services.directory_url().as_str(), ohttp_keys)?
                     .build()
                     .save(recv_persister)?;
+            let session = initialized(session);
             println!("session: {:#?}", session);
             // Poll receive request
             let (req, ctx) = session.create_poll_request(services.ohttp_relay_url().as_str())?;
@@ -1007,6 +1020,7 @@ mod integration {
                 )?
                 .build()
                 .save(&recv_persister)?;
+                let session = initialized(session);
 
                 // **********************
                 // Inside the V1 Sender:

@@ -211,7 +211,10 @@ pub(super) mod test {
         let fetch = key_fetch(&offer);
         let error = fetch_key_message(&offer, &fetch, 202, &[])?.expect_err("the mailbox is empty");
         let expected = DecapsulationError::from(InternalDecapsulationError::PqKeyMailboxEmpty);
-        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(
+            crate::core::error::format_chain(&error),
+            crate::core::error::format_chain(&expected)
+        );
         assert!(!error.is_ohttp_decapsulation_failure());
         match fetch_key_message(&offer, &fetch, 200, &offer.key_message)?? {
             PqKeyFetchStep::Ready(keys) => {

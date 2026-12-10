@@ -106,6 +106,20 @@ pub(crate) enum InternalReplayError<SessionState, SessionEvent> {
     PersistenceFailure(ImplementationError),
 }
 
+/// Format an error the way a chain-aware printer such as anyhow's `{:#}`
+/// does, so a repeated message in the source chain is visible.
+#[cfg(all(test, feature = "v2"))]
+pub(crate) fn format_chain(error: &dyn error::Error) -> String {
+    let mut formatted = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        formatted.push_str(": ");
+        formatted.push_str(&error.to_string());
+        source = error.source();
+    }
+    formatted
+}
+
 #[cfg(all(test, feature = "v2"))]
 mod tests {
     use super::*;

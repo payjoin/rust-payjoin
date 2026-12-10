@@ -85,17 +85,52 @@ pub(crate) enum Processed<S, T, E> {
     Storage(E),
 }
 
+fn append_error_sources(
+    formatted: &mut String,
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+) {
+    while let Some(err) = source {
+        formatted.push_str(": ");
+        formatted.push_str(&err.to_string());
+        source = err.source();
+    }
+}
+
+/// Format an error together with its full `Error::source` chain.
+fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut formatted = e.to_string();
+    append_error_sources(&mut formatted, e.source());
+    formatted
+}
+
 impl<S, T, E> Processed<S, T, E> {
     /// A response that left `state` as it was, for `error`. An exchange before
     /// a session exists persists nothing, so it has no [`PersistedError`] to
     /// convert.
-    fn retry<A: fmt::Display + ResponseDecapsulation>(state: S, error: A) -> Self {
+    fn retry<A: std::error::Error + ResponseDecapsulation + 'static>(state: S, error: A) -> Self {
+        let message = format_error_chain(&error);
         if error.decapsulation_failed() {
-            Processed::DecapsulationFailure(state, error.to_string())
+            Processed::DecapsulationFailure(state, message)
         } else {
-            Processed::Transient(state, error.to_string())
+            Processed::Transient(state, message)
         }
     }
+}
+
+/// Format a [`PersistedError`] together with its underlying API error source
+/// chain. `PersistedError::fmt` embeds the top-level API error but does not
+/// implement `Error::source`, so walking from `api_error.source()` appends the
+/// remaining causes without repeating the top-level message.
+fn format_persisted_error<A, St, Es, S>(e: &PersistedError<A, St, Es, S>) -> String
+where
+    A: std::error::Error,
+    St: std::error::Error,
+    Es: fmt::Debug,
+    S: fmt::Debug,
+{
+    let mut formatted = e.to_string();
+    append_error_sources(&mut formatted, e.api_error_ref().and_then(std::error::Error::source));
+    formatted
 }
 
 impl<S, T, A, St, Es> From<Result<T, PersistedError<A, St, Es, S>>>
@@ -110,7 +145,7 @@ where
         match result {
             Ok(output) => Processed::Done(output),
             Err(e) if e.is_transient() => {
-                let message = e.to_string();
+                let message = format_persisted_error(&e);
                 let decapsulation_failed =
                     e.api_error_ref().is_some_and(ResponseDecapsulation::decapsulation_failed);
                 let state = e.transient_state().expect("transient error carries current state");
@@ -310,3 +345,92 @@ impl_relay_exchange!(
     create_error_request,
     process_error_response
 );
+
+#[cfg(test)]
+mod tests {
+    use payjoin::bitcoin::{Address, Network, ScriptBuf};
+    use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+    use payjoin::persist::InMemoryPersister;
+    use payjoin::receive::v2::{ReceiverBuilder, SessionEvent};
+    use payjoin::OhttpKeys;
+    use payjoin_test_utils::{ohttp_gateway_status_response, ohttp_key_config_bytes, EXAMPLE_URL};
+
+    use super::*;
+
+    #[test]
+    fn persisted_error_formatting_includes_full_cause_chain_once() {
+        let keys = OhttpKeys::decode(&ohttp_key_config_bytes()).expect("test keys should decode");
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let persister = InMemoryPersister::<SessionEvent>::default();
+        let receiver = ReceiverBuilder::new(address, EXAMPLE_URL, keys)
+            .expect("builder should accept example URL")
+            .build()
+            .save(&persister)
+            .expect("in-memory persister is infallible");
+
+        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let undersized = receiver.clone().process_response(&[0u8; 1], ctx).save(&persister);
+        match Processed::from(undersized) {
+            Processed::DecapsulationFailure(_, message) => {
+                assert_eq!(
+                    message,
+                    format!(
+                        "Transient error: Directory response error: Unexpected response size 1, expected {ENCAPSULATED_MESSAGE_BYTES} bytes"
+                    )
+                );
+            }
+            _ => panic!("undersized directory response should be a decapsulation failure"),
+        }
+
+        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let forged = receiver
+            .clone()
+            .process_response(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx)
+            .save(&persister);
+        match Processed::from(forged) {
+            Processed::DecapsulationFailure(_, message) => {
+                assert!(
+                    message.starts_with(
+                        "Transient error: Directory response error: OHTTP Decapsulation Error: "
+                    ),
+                    "unexpected decapsulation failure chain: {message}"
+                );
+                assert_eq!(message.matches("Directory response error").count(), 1);
+                assert_eq!(message.matches("OHTTP Decapsulation Error").count(), 1);
+            }
+            _ => panic!("forged directory response should be a decapsulation failure"),
+        }
+
+        let (req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let gateway_503 = ohttp_gateway_status_response(&req.body, 503);
+        let transient = receiver.process_response(&gateway_503, ctx).save(&persister);
+        match Processed::from(transient) {
+            Processed::Transient(_, message) => {
+                assert_eq!(
+                    message,
+                    "Transient error: Directory response error: Unexpected status code: 503 Service Unavailable"
+                );
+            }
+            _ => panic!("503 directory response should be transient"),
+        }
+
+        let pq_builder = ReceiverBuilder::new(
+            Address::p2wsh(&ScriptBuf::new(), Network::Regtest),
+            EXAMPLE_URL,
+            OhttpKeys::decode(&ohttp_key_config_bytes()).expect("test keys should decode"),
+        )
+        .expect("builder should accept example URL")
+        .with_post_quantum();
+        let (req, ctx) = pq_builder.build(EXAMPLE_URL).expect("valid PQ key post request");
+        let gateway_503 = ohttp_gateway_status_response(&req.body, 503);
+        match pq_builder.process(&gateway_503, ctx, &()) {
+            Processed::Transient(_, message) => {
+                assert_eq!(
+                    message,
+                    "Directory response error: Unexpected status code: 503 Service Unavailable"
+                );
+            }
+            _ => panic!("503 PQ key post response should be transient"),
+        }
+    }
+}

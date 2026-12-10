@@ -265,15 +265,15 @@ impl OhttpKeys {
     /// The configuration's KEM must be DHKEM(secp256k1, HKDF-SHA256), the only one payjoin
     /// encodes these keys for.
     pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
+        // A key configuration starts with a one byte key ID and the two byte KEM ID. Check the
+        // KEM before decoding, so another KEM is refused the same way whichever KEMs the `ohttp`
+        // crate was built with.
+        if let Some(kem) = bytes.get(1..3).filter(|kem| *kem != KEM_ID) {
+            return Err(OhttpKeysError::UnsupportedKem(u16::from_be_bytes([kem[0], kem[1]])));
+        }
         let config =
             ohttp::KeyConfig::decode(bytes).map_err(|e| OhttpKeysError::Decode(Box::new(e)))?;
-        // A key configuration starts with a one byte key ID and the two byte KEM ID.
-        match bytes.get(1..3) {
-            Some(kem) if kem == KEM_ID => Ok(Self(Box::new(config))),
-            kem => Err(OhttpKeysError::UnsupportedKem(
-                kem.map_or(0, |kem| u16::from_be_bytes([kem[0], kem[1]])),
-            )),
-        }
+        Ok(Self(Box::new(config)))
     }
 
     /// Encode the OHTTP KeyConfig, decodable via [`OhttpKeys::decode`].
@@ -471,16 +471,16 @@ mod test {
         assert!(keys.eq(&deserialized));
     }
 
-    /// A key configuration the `ohttp` crate decodes but whose KEM is not secp256k1, such as
-    /// ML-KEM-768 once the `mlkem` feature is on, is refused rather than decoded into keys that
-    /// `to_bytes` and `Display` cannot encode.
+    /// A key configuration whose KEM is not secp256k1, such as ML-KEM-768, is refused rather
+    /// than decoded into keys that `to_bytes` and `Display` cannot encode. The configuration is
+    /// written out by hand, so the test doesn't depend on which KEMs the `ohttp` crate supports.
     #[test]
     fn test_ohttp_keys_decode_refuses_other_kems() {
-        let config =
-            ohttp::KeyConfig::new(KEY_ID, ohttp::hpke::Kem::MlKem768, Vec::from(SYMMETRIC))
-                .expect("ML-KEM-768 should be enabled in tests")
-                .encode()
-                .unwrap();
+        const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
+        let mut config = vec![KEY_ID, 0x00, 0x41];
+        config.extend_from_slice(&[0x42; ML_KEM_768_PUBLIC_KEY_BYTES]);
+        // One symmetric suite: HKDF-SHA256 and ChaCha20Poly1305
+        config.extend_from_slice(&[0x00, 0x04, 0x00, 0x01, 0x00, 0x03]);
         assert!(matches!(OhttpKeys::decode(&config), Err(OhttpKeysError::UnsupportedKem(0x0041))));
     }
 

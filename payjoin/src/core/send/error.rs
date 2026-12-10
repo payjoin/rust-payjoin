@@ -112,9 +112,9 @@ impl ValidationError {
     /// Returns `true` if the directory's response failed OHTTP decapsulation,
     /// or was not the size of an encapsulated response.
     ///
-    /// Such a response did not come from the directory's OHTTP gateway, so the
-    /// OHTTP relay may have caused it, and the error is always transient. Any
-    /// other error, including every error from a v1 response, returns `false`.
+    /// The OHTTP relay may have produced such a response, so the error is
+    /// always transient. Any other error, including every error from a v1
+    /// response, returns `false`.
     #[cfg(feature = "v2")]
     pub fn is_ohttp_decapsulation_failure(&self) -> bool {
         matches!(&self.0, InternalValidationError::V2Decapsulation(e) if e.is_ohttp_decapsulation_failure())
@@ -386,9 +386,9 @@ impl ResponseError {
     /// Returns `true` if the directory's response failed OHTTP decapsulation,
     /// or was not the size of an encapsulated response.
     ///
-    /// Such a response did not come from the directory's OHTTP gateway, so the
-    /// OHTTP relay may have caused it, and the error is always transient. Any
-    /// other error, including every error from a v1 response, returns `false`.
+    /// The OHTTP relay may have produced such a response, so the error is
+    /// always transient. Any other error, including every error from a v1
+    /// response, returns `false`.
     #[cfg(feature = "v2")]
     pub fn is_ohttp_decapsulation_failure(&self) -> bool {
         matches!(self, Self::Validation(e) if e.is_ohttp_decapsulation_failure())

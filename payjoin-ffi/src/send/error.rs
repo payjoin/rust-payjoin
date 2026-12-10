@@ -80,9 +80,8 @@ pub struct DecapsulationError(#[from] send::v2::DecapsulationError);
 #[uniffi::export]
 impl DecapsulationError {
     /// Returns `true` if the directory's response failed OHTTP decapsulation,
-    /// or was not the size of an encapsulated response. Such a response did not
-    /// come from the directory, so the OHTTP relay may have caused it, and the
-    /// error is always transient.
+    /// or was not the size of an encapsulated response. The OHTTP relay may
+    /// have produced such a response, so the error is always transient.
     pub fn is_ohttp_decapsulation_failure(&self) -> bool { self.0.is_ohttp_decapsulation_failure() }
 }
 
@@ -95,9 +94,8 @@ pub struct ValidationError(#[from] send::ValidationError);
 #[uniffi::export]
 impl ValidationError {
     /// Returns `true` if the directory's response failed OHTTP decapsulation,
-    /// or was not the size of an encapsulated response. Such a response did not
-    /// come from the directory, so the OHTTP relay may have caused it, and the
-    /// error is always transient.
+    /// or was not the size of an encapsulated response. The OHTTP relay may
+    /// have produced such a response, so the error is always transient.
     pub fn is_ohttp_decapsulation_failure(&self) -> bool { self.0.is_ohttp_decapsulation_failure() }
 }
 

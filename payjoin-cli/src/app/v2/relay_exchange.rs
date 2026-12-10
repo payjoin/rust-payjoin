@@ -36,8 +36,8 @@ impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
 }
 
 /// An error from processing a directory response that can report whether
-/// the response failed OHTTP decapsulation. Such a response did not come from
-/// the directory, so the relay may have caused it.
+/// the response failed OHTTP decapsulation. The relay may have produced such
+/// a response.
 pub(crate) trait ResponseDecapsulation {
     fn decapsulation_failed(&self) -> bool;
 }
@@ -71,8 +71,8 @@ impl From<payjoin::Request> for RelayRequest {
 pub(crate) enum Processed<S, T, E> {
     /// The session accepted the response.
     Done(T),
-    /// The response failed OHTTP decapsulation, so it did not come from the
-    /// directory. The session can be retried from `S` through another relay.
+    /// The response failed OHTTP decapsulation, so the relay may have produced
+    /// it. The session can be retried from `S` through another relay.
     DecapsulationFailure(S, String),
     /// The session rejected the directory's response but can be retried from
     /// `S` later.

@@ -44,9 +44,9 @@ impl fmt::Display for SessionError {
         use InternalSessionError::*;
 
         match &self.0 {
-            ParseUrl(e) => write!(f, "URL parsing failed: {e}"),
-            Hpke(e) => write!(f, "Hpke decryption failed: {e}"),
-            DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
+            ParseUrl(_) => write!(f, "URL parsing failed"),
+            Hpke(_) => write!(f, "Decryption failed"),
+            DirectoryResponse(_) => write!(f, "Directory response error"),
         }
     }
 }
@@ -89,9 +89,9 @@ impl fmt::Display for CreateRequestError {
         use InternalCreateRequestError::*;
 
         match &self.0 {
-            Url(e) => write!(f, "cannot parse url: {e:#?}"),
-            Hpke(e) => write!(f, "v2 error: {e}"),
-            OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
+            Url(_) => write!(f, "cannot parse url"),
+            Hpke(_) => write!(f, "encryption failed"),
+            OhttpEncapsulation(_) => write!(f, "encapsulation failed"),
             Expired(_expiration) => write!(f, "session expired"),
         }
     }
@@ -139,6 +139,9 @@ impl From<OhttpEncapsulationError> for CreateRequestError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::error::format_chain;
+    use crate::ohttp::InvalidBhttpResponse;
+    use crate::receive::{Error as ReceiveError, ProtocolError};
 
     #[test]
     fn create_request_error_is_expired() {
@@ -148,5 +151,68 @@ mod tests {
         let other =
             CreateRequestError(InternalCreateRequestError::Url(crate::into_url::Error::BadScheme));
         assert!(!other.is_expired());
+    }
+
+    #[test]
+    fn session_errors_report_cause_once() {
+        let error = SessionError::from(crate::into_url::Error::BadScheme);
+        assert_eq!(error.to_string(), "URL parsing failed");
+        assert_eq!(format_chain(&error), "URL parsing failed: URL scheme is not allowed");
+
+        let error = SessionError::from(InternalSessionError::Hpke(HpkeError::from(
+            hpke::HpkeError::OpenError,
+        )));
+        assert_eq!(error.to_string(), "Decryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "Decryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let receive_err = ReceiveError::from(ProtocolError::V2(error));
+        assert_eq!(receive_err.to_string(), "Protocol error: Decryption failed");
+        assert_eq!(
+            format_chain(&receive_err),
+            "Protocol error: Decryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let dir_err = DirectoryResponseError::OhttpDecapsulation(ohttp::Error::Truncated);
+        let error = SessionError::from(InternalSessionError::DirectoryResponse(dir_err));
+        assert_eq!(error.to_string(), "Directory response error");
+        assert_eq!(
+            format_chain(&error),
+            "Directory response error: OHTTP Decapsulation Error: a field was truncated"
+        );
+
+        let dir_err = DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::from(
+            bhttp::Error::InvalidMode,
+        ));
+        let error = SessionError::from(InternalSessionError::DirectoryResponse(dir_err));
+        assert_eq!(error.to_string(), "Directory response error");
+        assert_eq!(
+            format_chain(&error),
+            "Directory response error: Invalid response: BHTTP error: the mode of the message was invalid"
+        );
+    }
+
+    #[test]
+    fn create_request_errors_report_cause_once() {
+        let error = CreateRequestError::from(crate::into_url::Error::BadScheme);
+        assert_eq!(error.to_string(), "cannot parse url");
+        assert_eq!(format_chain(&error), "cannot parse url: URL scheme is not allowed");
+
+        let error = CreateRequestError::from(HpkeError::from(hpke::HpkeError::OpenError));
+        assert_eq!(error.to_string(), "encryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "encryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let error =
+            CreateRequestError::from(OhttpEncapsulationError::from(ohttp::Error::Truncated));
+        assert_eq!(error.to_string(), "encapsulation failed");
+        assert_eq!(
+            format_chain(&error),
+            "encapsulation failed: OHTTP error: a field was truncated"
+        );
     }
 }

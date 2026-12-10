@@ -881,6 +881,11 @@ mod tests {
             .unwrap();
 
         let res = tower::Service::call(&mut svc, req).await.unwrap();
+        assert_eq!(
+            res.headers().get(CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"application/problem+json"[..]),
+            "a response sent without encapsulation must not claim to be message/ohttp-res"
+        );
         let (status, body) = collect_body(res).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -122,6 +122,21 @@ impl Service {
         config.prober.assert_opt_in(&config.default_gateway).await;
         Ok(Self { config: Arc::new(config) })
     }
+
+    /// Always forward to `gateways`, without probing their opt-in, the way
+    /// the default gateway is. Pinned gateways are never evicted from the
+    /// gateway cache and never wait for a probe, so requests for other
+    /// gateways cannot affect them.
+    ///
+    /// Call this before serving requests: a gateway already cached from a
+    /// probe stays unpinned. Each gateway is still probed once in the
+    /// background, and a warning logged if it does not opt in.
+    pub async fn pin_gateways(&self, gateways: &[GatewayUri]) {
+        for gateway in gateways {
+            self.config.prober.assert_opt_in(gateway).await;
+            tokio::spawn(self.config.prober.check_pinned(gateway.clone()));
+        }
+    }
 }
 
 impl<B> tower::Service<Request<B>> for Service

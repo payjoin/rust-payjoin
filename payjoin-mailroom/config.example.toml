@@ -29,6 +29,15 @@
 # contains a comma can only be set in this file.
 # [ohttp_relay]
 # extra_allowed_purposes = ["Example v0 5f0a2b6e-6c1d-4f8a-9d3e-2b7c1a0e4d5f"]
+#
+# Gateways to always forward to, without checking their opt-in. Requests for
+# other gateways cannot push these out of the relay's gateway cache or make
+# them wait for a probe, so list the directories your users rely on. Each is
+# matched by scheme, host and port, so list each one as clients name it, such
+# as "https://payjo.in". Other gateways are still probed and forwarded to if
+# they opt in. Each listed gateway is checked once at startup, and a warning
+# logged if it does not opt in.
+# pinned_gateways = ["https://payjo.in"]
 
 # --- Telemetry (requires `telemetry` feature) ---
 # Logs are never exported. What leaves this machine is described under

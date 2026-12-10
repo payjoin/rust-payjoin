@@ -156,6 +156,7 @@ pub async fn serve(config: Config, meter_provider: Option<SdkMeterProvider>) -> 
         geoip,
     };
 
+    pin_gateways(&services.relay, &config).await;
     let app = build_app(services);
     #[cfg(feature = "access-control")]
     let app = app.into_make_service_with_connect_info::<middleware::MaybePeerIp>();
@@ -220,6 +221,7 @@ pub async fn serve_manual_tls(
         #[cfg(feature = "access-control")]
         geoip,
     };
+    pin_gateways(&services.relay, &config).await;
     let app = build_app(services);
 
     let addr: SocketAddr = config
@@ -294,6 +296,7 @@ pub async fn serve_acme(
         #[cfg(feature = "access-control")]
         geoip,
     };
+    pin_gateways(&services.relay, &config).await;
     let app = build_app(services);
 
     let addr: SocketAddr = config
@@ -363,6 +366,15 @@ fn build_metrics(config: &Config, export_provider: Option<SdkMeterProvider>) -> 
 /// Logs connection pressure once a minute for as long as the runtime lives.
 fn spawn_heartbeat(metrics: MetricsService) {
     tokio::spawn(heartbeat::run(metrics, || tokio::time::sleep(heartbeat::HEARTBEAT_INTERVAL)));
+}
+
+/// Pin the configured gateways on `relay`, before it serves any request.
+async fn pin_gateways(relay: &crate::ohttp_relay::Service, config: &Config) {
+    let pinned = &config.ohttp_relay.pinned_gateways;
+    if !pinned.is_empty() {
+        info!("Pinning OHTTP gateways: {pinned:?}");
+    }
+    relay.pin_gateways(pinned).await;
 }
 
 /// The gateway purposes the relay forwards to: BIP77 plus any configured.
@@ -900,6 +912,64 @@ mod tests {
         let (status, reached) = relay_to_gateway_declaring_other_purpose(Vec::new()).await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
         assert!(!reached, "without the setting, only BIP77 gateways are reached");
+    }
+
+    /// Relays one request to a mock gateway that does not opt in, from an
+    /// instance that pins it or not. Returns the relay's status and whether
+    /// the request reached the gateway.
+    async fn relay_to_gateway_without_opt_in(pin: bool) -> (axum::http::StatusCode, bool) {
+        let mut gateway = mockito::Server::new_async().await;
+        let _probe = gateway
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_status(404)
+            .create_async()
+            .await;
+        let relayed = gateway
+            .mock("POST", "/.well-known/ohttp-gateway")
+            .with_header("content-type", "message/ohttp-res")
+            .with_body("response")
+            .create_async()
+            .await;
+
+        let cert = local_cert_key();
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+        let tempdir = tempdir().unwrap();
+        let mut config = test_config(tempdir.path());
+        if pin {
+            config.ohttp_relay.pinned_gateways = vec![gateway.url().parse().unwrap()];
+        }
+        let tls_config = test_tls_config(cert_der.clone(), key_der);
+        let mut root_store = RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
+        let (port, _handle) =
+            serve_manual_tls(config, Some(tls_config), root_store, None).await.unwrap();
+
+        let client = Arc::new(http_agent(cert_der).unwrap());
+        let relay_url = format!("https://localhost:{port}");
+        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
+
+        let status = client
+            .post(format!("{relay_url}/{}", gateway.url()))
+            .header("Content-Type", "message/ohttp-req")
+            .body(vec![0u8; 100])
+            .send()
+            .await
+            .expect("request should complete")
+            .status();
+        (status, relayed.matched_async().await)
+    }
+
+    #[tokio::test]
+    async fn pinned_gateways_are_relayed_without_opting_in() {
+        let (status, reached) = relay_to_gateway_without_opt_in(true).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(reached, "a pinned gateway must be reached");
+
+        let (status, reached) = relay_to_gateway_without_opt_in(false).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(!reached, "an unpinned gateway that does not opt in must not be reached");
     }
 
     #[tokio::test]

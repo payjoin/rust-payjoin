@@ -306,7 +306,8 @@ impl Prober {
         Self { client, purposes, ..Self::default() }
     }
 
-    /// Permanently mark a gateway authority as allowed.
+    /// Permanently mark a gateway authority as allowed. Fails if the gateway
+    /// is already known.
     pub(crate) async fn assert_opt_in(&self, url: &GatewayUri) -> Option<()> {
         let mut locked_map = self.gateways.write().await;
         locked_map.insert_pinned(url, Policy::always(true))
@@ -364,20 +365,50 @@ impl Prober {
         let purposes = self.purposes.clone();
 
         async move {
-            let policy = match tokio::time::timeout(
-                PROBE_TIMEOUT,
-                Self::probe(&client, &ttls, &purposes, &url),
-            )
-            .await
-            {
-                Ok(policy) => policy,
-                Err(_) => Policy { opted_in: false, expires: Instant::now() + ttls.timedout },
-            };
+            let policy = Self::probe_within_timeout(&client, &ttls, &purposes, &url).await;
 
             gateways.write().await.insert(&url, policy);
             _ = sender.send(policy);
 
             policy
+        }
+    }
+
+    /// Probe a pinned gateway once, without caching the result, and warn if
+    /// it does not opt in. Pinned gateways are forwarded to regardless, so
+    /// this only surfaces configuration mistakes.
+    pub(crate) fn check_pinned(
+        &self,
+        url: GatewayUri,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let client = self.client.clone();
+        let ttls = self.ttl_config.clone();
+        let purposes = self.purposes.clone();
+
+        async move {
+            let opted_in =
+                Self::probe_within_timeout(&client, &ttls, &purposes, &url).await.opted_in;
+            if !opted_in {
+                tracing::warn!(
+                    gateway = ?url,
+                    "pinned gateway does not opt in; the relay forwards to it anyway"
+                );
+            }
+            opted_in
+        }
+    }
+
+    /// [`Self::probe`], treating a probe that takes longer than
+    /// `PROBE_TIMEOUT` like a TCP timeout.
+    async fn probe_within_timeout(
+        client: &super::HttpClient,
+        ttls: &TTLConfig,
+        purposes: &AllowedPurposes,
+        url: &GatewayUri,
+    ) -> Policy {
+        match tokio::time::timeout(PROBE_TIMEOUT, Self::probe(client, ttls, purposes, url)).await {
+            Ok(policy) => policy,
+            Err(_) => Policy { opted_in: false, expires: Instant::now() + ttls.timedout },
         }
     }
 
@@ -739,6 +770,59 @@ mod tests {
         }
         assert!(db.get(&pinned).is_some(), "pinned entry should never be evicted");
         assert_eq!(db.in_flight_len(), 0);
+    }
+
+    /// Pinned gateways are answered while every probe slot is taken, when an
+    /// unknown gateway is refused.
+    #[tokio::test(start_paused = true)]
+    async fn test_pinned_gateways_ignore_the_in_flight_limit() {
+        let prober = Prober::default();
+        let pinned = GatewayUri::from_static("https://pinned.example");
+        prober.assert_opt_in(&pinned).await.unwrap();
+
+        let _slot = {
+            let mut gateways = prober.gateways.write().await;
+            gateways.max_in_flight = 1;
+            gateways
+                .allocate_in_flight(&GatewayUri::from_static("https://slow.example"))
+                .expect("probe should start")
+        };
+
+        let policy = prober.check_opt_in(&pinned).await.expect("pinned gateway must be answered");
+        assert!(policy.opted_in);
+        assert!(
+            prober
+                .check_opt_in(&GatewayUri::from_static("https://unknown.example"))
+                .await
+                .is_none(),
+            "an unknown gateway should be refused while every slot is taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_pinned_reports_opt_in() {
+        let mut server = Server::new_async().await;
+        let url = GatewayUri::from_str(&server.url()).unwrap();
+        let prober = Prober::default();
+
+        let opt_in = server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_header(hyper::header::CONTENT_TYPE.as_str(), ALLOWED_PURPOSES_CONTENT_TYPE)
+            .with_body(BIP77_OPT_IN_RESPONSE)
+            .create_async()
+            .await;
+        assert!(prober.check_pinned(url.clone()).await);
+        opt_in.remove_async().await;
+
+        server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_status(404)
+            .create_async()
+            .await;
+        assert!(!prober.check_pinned(url.clone()).await);
+        assert!(prober.gateways.write().await.get(&url).is_none(), "results must not be cached");
     }
 
     #[tokio::test(start_paused = true)]

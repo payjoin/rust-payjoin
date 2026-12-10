@@ -145,6 +145,13 @@ protocol's traffic can list its purposes under `extra_allowed_purposes` in the
 protocol then shares the relay, so each protocol's users blend in with the
 others'.
 
+The relay keeps a bounded cache of probe results and limits how many probes
+run at once, so requests naming many gateways can push others out of the cache
+or delay their probes. Gateways listed under `pinned_gateways` are forwarded to
+without a probe and are never evicted, so such requests cannot affect them.
+Pinning skips the opt-in check, so list only gateways you trust to accept the
+traffic. Unlisted gateways are still reached through the opt-in.
+
 ## Access Control
 
 Build with `--features access-control` to enable:

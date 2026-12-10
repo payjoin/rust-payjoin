@@ -712,13 +712,6 @@ mod tests {
         }
     }
 
-    /// With no process-wide default installed, every TLS client and server
-    /// the mailroom builds takes aws-lc-rs, so it must rank the hybrid
-    /// post-quantum group first. A rustls client sends a full key share only
-    /// for its first group. When that group is the hybrid X25519MLKEM768, it
-    /// also sends the X25519 component as a separate share, so a peer that
-    /// supports ML-KEM can choose the hybrid group, and one that does not
-    /// can fall back to X25519 without a HelloRetryRequest.
     /// A directory from before post-quantum OHTTP holds only 1.ikm. It keeps
     /// that key and gains a 2.ikm.
     #[test]
@@ -740,9 +733,12 @@ mod tests {
     fn init_ohttp_config_after_deleting_the_secp256k1_key() {
         let tempdir = tempdir().unwrap();
         init_ohttp_config(tempdir.path()).expect("first start");
+        let pq_ikm = std::fs::read(tempdir.path().join("2.ikm")).unwrap();
         std::fs::remove_file(tempdir.path().join("1.ikm")).unwrap();
 
         init_ohttp_config(tempdir.path()).expect("start after deleting 1.ikm");
+
+        assert_eq!(std::fs::read(tempdir.path().join("2.ikm")).unwrap(), pq_ikm);
     }
 
     /// A directory from before post-quantum OHTTP holds only 1.ikm. If 2.ikm
@@ -770,6 +766,13 @@ mod tests {
         assert!(err.contains("Permission denied"), "{err}");
     }
 
+    /// With no process-wide default installed, every TLS client and server
+    /// the mailroom builds takes aws-lc-rs, so it must rank the hybrid
+    /// post-quantum group first. A rustls client sends a full key share only
+    /// for its first group. When that group is the hybrid X25519MLKEM768, it
+    /// also sends the X25519 component as a separate share, so a peer that
+    /// supports ML-KEM can choose the hybrid group, and one that does not
+    /// can fall back to X25519 without a HelloRetryRequest.
     #[test]
     fn crypto_provider_prefers_hybrid_post_quantum_key_exchange() {
         let preferred = crypto_provider().kx_groups.first().map(|group| group.name());

@@ -258,6 +258,7 @@ impl<D: Db> Service<D> {
             .map_err(|e| HandlerError::InternalServerError(e.into()))?;
         assert!(ohttp_res.len() == ENCAPSULATED_MESSAGE_BYTES, "Unexpected OHTTP response size");
         let mut response = Response::new(full(ohttp_res));
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("message/ohttp-res"));
         response.extensions_mut().insert(InnerStatus(status));
         Ok(response)
     }
@@ -790,6 +791,11 @@ mod tests {
             .unwrap();
         let res = tower::Service::call(svc, req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "the gateway must encapsulate its response");
+        assert_eq!(
+            res.headers().get(CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"message/ohttp-res"[..]),
+            "an encapsulated response carries the RFC 9458 media type"
+        );
         let inner_status = res.inner_status();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
 

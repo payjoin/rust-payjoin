@@ -1,0 +1,1 @@
+- Label every encapsulated gateway response `Content-Type: message/ohttp-res`, as RFC 9458 requires

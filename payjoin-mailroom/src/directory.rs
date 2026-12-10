@@ -960,7 +960,7 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let (classic_pk, pq_pk) = persisted_keys(keys.path());
         let mut svc = test_service(None).await;
-        svc.ohttp = crate::key_config::read_server_config(keys.path()).unwrap().into();
+        svc.ohttp = crate::key_config::load_or_create_server_config(keys.path()).unwrap().into();
 
         let (status, list) =
             through_gateway(&mut svc, "GET", "/.well-known/ohttp-gateway?config_list", &[]).await;
@@ -983,7 +983,7 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         persisted_keys(keys.path());
         let mut svc = test_service(None).await;
-        svc.ohttp = crate::key_config::read_server_config(keys.path()).unwrap().into();
+        svc.ohttp = crate::key_config::load_or_create_server_config(keys.path()).unwrap().into();
         let classic = ohttp::KeyConfig::derive(
             1,
             Kem::K256Sha256,
@@ -1024,7 +1024,7 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let (classic_pk, pq_pk) = persisted_keys(keys.path());
         let mut svc = test_service(None).await;
-        svc.ohttp = crate::key_config::read_server_config(keys.path()).unwrap().into();
+        svc.ohttp = crate::key_config::load_or_create_server_config(keys.path()).unwrap().into();
 
         for (pq_key_id, outer_status, inner_status) in
             [(2, 200, StatusCode::ACCEPTED), (3, 400, StatusCode::BAD_REQUEST)]

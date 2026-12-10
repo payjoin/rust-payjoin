@@ -72,32 +72,31 @@ fn write_new_ikm(path: &Path, ikm: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Read the configured server from the default path
-/// May panic if key exists but is the unexpected format.
+/// Load the key configurations in `dir`, creating whichever key file is missing.
 ///
 /// A directory created before post-quantum OHTTP has only the secp256k1 key; it gets its
 /// ML-KEM-768 key here.
-pub fn read_server_config(dir: &Path) -> Result<ServerKeyConfig> {
-    let classic_path = key_path(dir, KEY_ID);
-    let ikm = read_ikm(&classic_path)?;
-    let pq_path = key_path(dir, PQ_KEY_ID);
-    let pq_ikm = if pq_path.exists() {
-        read_ikm(&pq_path)?
-    } else {
-        let pq_ikm = bitcoin::key::rand::random::<[u8; 32]>();
-        write_new_ikm(&pq_path, &pq_ikm)?;
-        pq_ikm
-    };
-
-    info!("Loaded existing OHTTP Key Configuration from {}", classic_path.display());
+pub fn load_or_create_server_config(dir: &Path) -> Result<ServerKeyConfig> {
+    let ikm = load_or_create_ikm(&key_path(dir, KEY_ID))?;
+    let pq_ikm = load_or_create_ikm(&key_path(dir, PQ_KEY_ID))?;
+    info!("Loaded OHTTP Key Configuration from {}", dir.display());
     ServerKeyConfig::new(ikm, pq_ikm)
 }
 
+fn load_or_create_ikm(path: &Path) -> Result<[u8; 32]> {
+    if path.exists() {
+        return read_ikm(path);
+    }
+    let ikm = bitcoin::key::rand::random::<[u8; 32]>();
+    write_new_ikm(path, &ikm)?;
+    Ok(ikm)
+}
+
 fn read_ikm(path: &Path) -> Result<[u8; 32]> {
-    Ok(fs::read(path)
-        .map_err(|e| anyhow!("Failed to read OHTTP key file: {}", e))?
-        .try_into()
-        .expect("Key wrong size: expected 32 bytes"))
+    let bytes = fs::read(path).map_err(|e| anyhow!("Failed to read OHTTP key file: {}", e))?;
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        anyhow!("OHTTP key file {} has {} bytes, expected 32", path.display(), bytes.len())
+    })
 }
 
 /// Get the path to the file holding the IKM of key configuration `key_id`
@@ -108,13 +107,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_file_of_the_wrong_size_is_an_error() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        fs::write(key_path(temp_dir.path(), KEY_ID), [0u8; 31]).unwrap();
+
+        let err = load_or_create_server_config(temp_dir.path()).unwrap_err().to_string();
+        assert!(err.contains("has 31 bytes, expected 32"), "{err}");
+    }
+
+    #[test]
     fn round_trip_server_config() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let ohttp_config = gen_ohttp_server_config().expect("Failed to generate server config");
         let _path = persist_new_key_config(ohttp_config.clone(), temp_dir.path())
             .expect("Failed to persist server config");
         let ohttp_config_again =
-            read_server_config(temp_dir.path()).expect("Failed to read server config");
+            load_or_create_server_config(temp_dir.path()).expect("Failed to read server config");
         assert_eq!(ohttp_config.ikm, ohttp_config_again.ikm);
         assert_eq!(
             ohttp::KeyConfig::encode_list(ohttp_config.server.configs())

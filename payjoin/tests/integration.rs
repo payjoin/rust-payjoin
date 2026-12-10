@@ -209,7 +209,10 @@ mod integration {
             PayjoinProposal, ReceiveSession, Receiver, ReceiverBuilder, ResolvedBy, SessionStatus,
             UncheckedOriginalPayload,
         };
-        use payjoin::send::v2::{replay_event_log as replay_sender_event_log, SenderBuilder};
+        use payjoin::send::v2::{
+            replay_event_log as replay_sender_event_log, InitialSender, Sender, SenderBuilder,
+            WithReplyKey,
+        };
         use payjoin::send::ResponseError;
         use payjoin::{OhttpKeys, PjParam, PjUri};
         use payjoin_test_utils::{
@@ -227,6 +230,14 @@ mod integration {
             match receiver {
                 InitialReceiver::Initialized(receiver) => receiver,
                 other => panic!("expected a classic receiver, got {other:?}"),
+            }
+        }
+
+        /// The sender of a URI without the post-quantum layer, ready to post its Original PSBT.
+        fn with_reply_key(sender: InitialSender) -> Sender<WithReplyKey> {
+            match sender {
+                InitialSender::WithReplyKey(sender) => sender,
+                other => panic!("expected a classic sender, got {other:?}"),
             }
         }
 
@@ -342,6 +353,7 @@ mod integration {
                 let expired_req_ctx = sender_builder(psbt, &expired_receiver.pj_uri())
                     .build_non_incentivizing(FeeRate::BROADCAST_MIN)?
                     .save(&send_persister)?;
+                let expired_req_ctx = with_reply_key(expired_req_ctx);
 
                 match expired_req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str()) {
                     // Internal error types are private, so check against a string
@@ -416,6 +428,7 @@ mod integration {
                 let req_ctx = sender_builder(psbt, &pj_uri)
                     .build_recommended(FeeRate::BROADCAST_MIN)?
                     .save(&sender_persister)?;
+                let req_ctx = with_reply_key(req_ctx);
                 let (Request { url, body, content_type, .. }, send_ctx) =
                     req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str())?;
                 let response =
@@ -855,6 +868,7 @@ mod integration {
             let req_ctx = sender_builder(psbt, &pj_uri)
                 .build_recommended(FeeRate::BROADCAST_MIN)?
                 .save(send_persister)?;
+            let req_ctx = with_reply_key(req_ctx);
             let (Request { url, body, content_type, .. }, send_ctx) =
                 req_ctx.create_v2_post_request(services.ohttp_relay_url().as_str())?;
             let response =

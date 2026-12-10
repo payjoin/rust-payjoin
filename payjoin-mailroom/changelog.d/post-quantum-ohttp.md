@@ -6,14 +6,17 @@
 - Serve the key configuration list at
   `/.well-known/ohttp-gateway?config_list`, directly and through OHTTP.
   The bare path still serves the secp256k1 configuration alone.
-- The mailroom refuses to start if it can't write `2.ikm`. Operators
-  whose OHTTP key directory is read-only, such as a mounted secret, must
-  add a 32-byte random `2.ikm` before upgrading.
+- The mailroom refuses to start if a missing `2.ikm` cannot be created.
+  Operators whose OHTTP key directory is read-only, such as a mounted
+  secret, must add a 32-byte random `2.ikm` before upgrading.
 - Load and create each OHTTP key file on its own, so a start after
   deleting `1.ikm` to rotate the secp256k1 key no longer fails because
   `2.ikm` exists. A key file that can't be read, or isn't 32 bytes, now
   stops startup with an error instead of a panic or a misleading
   "File exists".
+- Answer a nested request whose inner response is too large to encode
+  with an encapsulated `500` inside the nested response, as a request
+  that isn't nested is answered, instead of with an outer `500`.
 
 ### API Changes
 

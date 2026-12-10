@@ -84,8 +84,24 @@ pub fn load_or_create_server_config(dir: &Path) -> Result<ServerKeyConfig> {
 }
 
 fn load_or_create_ikm(path: &Path) -> Result<[u8; 32]> {
-    if path.exists() {
-        return read_ikm(path);
+    // `try_exists` follows symlinks. It is `Ok(false)` only when the file, or a symlink's target,
+    // is confirmed missing. Any other error, such as a target the mailroom may not reach, is
+    // reported as it is.
+    match path.try_exists() {
+        Ok(true) => return read_ikm(path),
+        Ok(false) => {}
+        Err(e) => {
+            return Err(anyhow!("Failed to check OHTTP key file {}: {}", path.display(), e));
+        }
+    }
+    // A symlink to a missing file lands here, and creating the key file would fail with a bare
+    // "File exists".
+    if let Ok(target) = fs::read_link(path) {
+        return Err(anyhow!(
+            "OHTTP key file {} is a symlink to {}, which does not exist",
+            path.display(),
+            target.display()
+        ));
     }
     let ikm = bitcoin::key::rand::random::<[u8; 32]>();
     write_new_ikm(path, &ikm)?;
@@ -113,6 +129,47 @@ mod tests {
 
         let err = load_or_create_server_config(temp_dir.path()).unwrap_err().to_string();
         assert!(err.contains("has 31 bytes, expected 32"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_as_key_file_is_named_in_the_error() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let path = key_path(temp_dir.path(), PQ_KEY_ID);
+        std::os::unix::fs::symlink(temp_dir.path().join("missing"), &path).unwrap();
+
+        let err = load_or_create_server_config(temp_dir.path()).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("is a symlink to"), "{err}");
+        assert!(err.contains("which does not exist"), "{err}");
+    }
+
+    /// A symlink whose target can't be reached is reported with the access error, not as a
+    /// missing target.
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_symlink_target_is_not_reported_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let locked = temp_dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let path = key_path(temp_dir.path(), PQ_KEY_ID);
+        std::os::unix::fs::symlink(locked.join("2.ikm"), &path).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores directory permissions, so there is nothing to test.
+        let mode_binds = fs::read_dir(&locked).is_err();
+
+        let result = load_or_create_server_config(temp_dir.path());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if !mode_binds {
+            return;
+        }
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(!err.contains("does not exist"), "{err}");
     }
 
     #[test]

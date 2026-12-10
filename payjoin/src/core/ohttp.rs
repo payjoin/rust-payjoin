@@ -484,6 +484,17 @@ mod test {
         assert!(matches!(OhttpKeys::decode(&config), Err(OhttpKeysError::UnsupportedKem(0x0041))));
     }
 
+    /// A KEM the `ohttp` crate doesn't know is refused as unsupported too, not as a generic
+    /// decode error, since `decode` checks the KEM before `ohttp` reads the configuration.
+    #[test]
+    fn test_ohttp_keys_decode_refuses_unknown_kems() {
+        let mut config = vec![KEY_ID, 0xff, 0xff];
+        config.extend_from_slice(&[0x42; 65]);
+        // One symmetric suite: HKDF-SHA256 and ChaCha20Poly1305
+        config.extend_from_slice(&[0x00, 0x04, 0x00, 0x01, 0x00, 0x03]);
+        assert!(matches!(OhttpKeys::decode(&config), Err(OhttpKeysError::UnsupportedKem(0xffff))));
+    }
+
     #[test]
     fn test_ohttp_keys_equality() {
         use ohttp::KeyId;

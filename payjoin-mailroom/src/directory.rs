@@ -26,8 +26,8 @@ const V1_MAX_BUFFER_SIZE: usize = 65536;
 const PQ_OUTER_BHTTP_RES_BYTES: usize =
     PQ_ENCAPSULATED_RESPONSE_BYTES - (CHACHA20_POLY1305_NONCE_LEN + POLY1305_TAG_SIZE);
 /// KEM IDs as they appear in an RFC 9458 request header.
-const KEM_ID_SECP256K1: u16 = 0x0016;
-const KEM_ID_ML_KEM_768: u16 = 0x0041;
+const KEM_ID_SECP256K1: u16 = ohttp::hpke::Kem::K256Sha256 as u16;
+const KEM_ID_ML_KEM_768: u16 = ohttp::hpke::Kem::MlKem768 as u16;
 const OHTTP_GATEWAY_PATH: &str = "/.well-known/ohttp-gateway";
 
 /// bhttp framing around a mailbox payload in the gateway's `200` response:
@@ -634,7 +634,11 @@ fn decode_bhttp_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerErro
 fn is_nested_request(req: &Request<Body>) -> bool {
     req.method() == Method::POST
         && req.uri().path() == OHTTP_GATEWAY_PATH
-        && req.headers().get(CONTENT_TYPE).is_some_and(|v| v == "message/ohttp-req")
+        // Media types are case insensitive (RFC 9110, section 8.3.1).
+        && req
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"message/ohttp-req"))
 }
 
 fn is_config_list_request(req: &Request<Body>) -> bool {
@@ -1262,12 +1266,18 @@ mod tests {
         );
         let id_path = format!("/{}", valid_short_id_path());
         let ohttp_req = [("content-type", "message/ohttp-req")];
+        let ohttp_req_mixed_case = [("content-type", "Message/OHTTP-Req")];
         let other_type = [("content-type", "application/octet-stream")];
 
         let cases = [
             // A nested request
             (
                 bhttp_request("POST", OHTTP_GATEWAY_PATH, &ohttp_req, &inner_req),
+                Answer::Nested(200),
+            ),
+            // Media types are case insensitive
+            (
+                bhttp_request("POST", OHTTP_GATEWAY_PATH, &ohttp_req_mixed_case, &inner_req),
                 Answer::Nested(200),
             ),
             // The key configuration list

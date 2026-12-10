@@ -527,10 +527,12 @@ struct TTLConfig {
 
     // everything else is an opt-out
     /// Any other 2xx response, for example ohttp-keys which indicate no
-    /// opt-in. Defaults to LONG to avoid spamming servers.
+    /// opt-in. Defaults to MEDIUM, see `http_4xx`.
     http_2xx: Duration,
-    /// Any 4xx response, for example 404. Defaults to LONG to avoid
-    /// spamming servers.
+    /// Any 4xx response, for example 404. Defaults to MEDIUM: long enough to
+    /// avoid probing a server on every request, short enough that a gateway
+    /// that opts in later, or briefly answered without its opt-in (e.g.
+    /// during a deploy), is not refused for long.
     http_4xx: Duration,
     /// TTL for 504 gateway timeout. Defaults to NONE assuming that is transient.
     http_504_gateway_timeout: Duration,
@@ -558,6 +560,8 @@ impl Default for TTLConfig {
     fn default() -> Self {
         /// A week
         const LONG: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+        /// An hour
+        const MEDIUM: Duration = Duration::from_secs(60 * 60);
         /// 5 seconds
         const SHORT: Duration = Duration::from_secs(5);
         /// 0 seconds
@@ -565,8 +569,8 @@ impl Default for TTLConfig {
 
         Self {
             opt_in: LONG,
-            http_2xx: LONG,
-            http_4xx: LONG,
+            http_2xx: MEDIUM,
+            http_4xx: MEDIUM,
             http_504_gateway_timeout: NONE,
             http_5xx: SHORT,
             dns: NONE,
@@ -942,6 +946,46 @@ mod tests {
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_not_found.assert();
         assert!(!status.opted_in, "non-existent gateway should not be considered opt-in");
+    }
+
+    /// A gateway that answers without opting in is probed again after an
+    /// hour, so one that opts in later is not refused for long.
+    #[tokio::test]
+    async fn test_opt_out_expires_after_an_hour() {
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+
+        for (status, content_type) in [(404, "text/plain"), (200, "application/ohttp-keys")] {
+            let mut server = Server::new_async().await;
+            let url =
+                GatewayUri::from_str(&server.url()).expect("must be able to parse mock server URL");
+            let prober = Prober::default();
+
+            let mock = server
+                .mock("GET", RFC_9540_GATEWAY_PATH)
+                .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+                .with_status(status)
+                .with_header(hyper::header::CONTENT_TYPE.as_str(), content_type)
+                .create_async()
+                .await;
+
+            // Probe with the clock running, see test_mock_429_retry_after
+            let policy = prober.check_opt_in(&url).await.expect("probing must succeed");
+            mock.assert_async().await;
+            assert!(!policy.opted_in, "{status} should not be an opt-in");
+
+            tokio::time::pause();
+            advance(HOUR - TIMESTEP).await;
+            assert!(
+                prober.gateways.write().await.get(&url).is_some(),
+                "{status} should still be cached just before an hour"
+            );
+            advance(2 * TIMESTEP).await;
+            assert!(
+                prober.gateways.write().await.get(&url).is_none(),
+                "{status} should expire after an hour"
+            );
+            tokio::time::resume();
+        }
     }
 
     #[tokio::test]

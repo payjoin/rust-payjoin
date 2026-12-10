@@ -1,0 +1,1 @@
+- Cache a gateway that answers its `allowed_purposes` probe without opting in, with a 2xx or 4xx, for an hour instead of a week, so a gateway that opts in later, or briefly answered without its opt-in, is reached again within the hour

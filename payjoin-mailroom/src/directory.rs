@@ -293,16 +293,8 @@ impl<D: Db> Service<D> {
         }
         .unwrap_or_else(|e| e.to_response());
 
-        // Encapsulate OHTTP response. A response too large to encode is
-        // replaced by the error, which always fits.
-        let status = response.status();
-        let (status, bhttp_bytes) = match encode_bhttp_response(response, BHTTP_REQ_BYTES).await {
-            Ok(bytes) => (status, bytes),
-            Err(e) => {
-                let response = e.to_response();
-                (response.status(), encode_bhttp_response(response, BHTTP_REQ_BYTES).await?)
-            }
-        };
+        // Encapsulate OHTTP response
+        let (status, bhttp_bytes) = encode_bhttp_response_or_error(response).await?;
         let ohttp_res = res_ctx
             .encapsulate(&bhttp_bytes)
             .map_err(|e| HandlerError::InternalServerError(e.into()))?;
@@ -313,8 +305,10 @@ impl<D: Db> Service<D> {
     /// the encapsulated response.
     ///
     /// Nesting is one level deep: the inner request must use a post-quantum key configuration
-    /// and target a mailbox. Every failure is reported as a status on the outer response, so an
-    /// outer response is always the same size.
+    /// and target a mailbox. A request that breaks these rules or can't be decapsulated is
+    /// refused with a status on the outer response, so an outer response is always the same
+    /// size. Once the inner request is decapsulated, the mailbox's errors, including a response
+    /// too large to encode, go in the inner response, as for a request that is not nested.
     async fn handle_nested_request(&self, body: Body) -> Result<(StatusCode, Vec<u8>), StatusCode> {
         let inner = body.collect().await.map_err(|_| StatusCode::BAD_REQUEST)?.to_bytes();
         if request_kem(&inner) != Some(KEM_ID_ML_KEM_768) {
@@ -328,8 +322,7 @@ impl<D: Db> Service<D> {
         }
         let response =
             self.handle_decapsulated_request(request).await.unwrap_or_else(|e| e.to_response());
-        let status = response.status();
-        let bhttp_bytes = encode_bhttp_response(response, BHTTP_REQ_BYTES)
+        let (status, bhttp_bytes) = encode_bhttp_response_or_error(response)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let inner_res =
@@ -576,6 +569,21 @@ async fn encode_bhttp_response(
     }
     bhttp_bytes.resize(padded_len, 0);
     Ok(bhttp_bytes)
+}
+
+/// Encode `response` for an encapsulated mailbox response, padded to `BHTTP_REQ_BYTES`, and
+/// return its status. A response too large to encode is replaced by the error, which always fits.
+async fn encode_bhttp_response_or_error(
+    response: Response<Body>,
+) -> Result<(StatusCode, Vec<u8>), HandlerError> {
+    let status = response.status();
+    match encode_bhttp_response(response, BHTTP_REQ_BYTES).await {
+        Ok(bytes) => Ok((status, bytes)),
+        Err(e) => {
+            let response = e.to_response();
+            Ok((response.status(), encode_bhttp_response(response, BHTTP_REQ_BYTES).await?))
+        }
+    }
 }
 
 /// Clients only accept responses of the exact size for the request they sent.
@@ -1259,6 +1267,48 @@ mod tests {
         let (status, content) = through_gateway(&mut svc, "GET", &format!("/{id}"), &[]).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(content.is_empty());
+    }
+
+    /// As for a request that is not nested, a stored payload too large to encode is replaced by
+    /// an error in the inner response, not refused with an outer status.
+    #[tokio::test]
+    async fn nested_response_too_large_to_encode_is_an_inner_error() {
+        use payjoin_test_utils::rfc9458;
+        let keys = tempfile::tempdir().unwrap();
+        let (classic_pk, pq_pk) = persisted_keys(keys.path());
+        let mut svc = test_service(None).await;
+        svc.ohttp = crate::key_config::load_or_create_server_config(keys.path()).unwrap().into();
+        svc.db
+            .post_v2_payload(&ShortId([0u8; 8]), vec![0x42; MAX_MAILBOX_PAYLOAD_BYTES + 1])
+            .await
+            .expect("store payload");
+
+        let (inner_req, inner_secret) = rfc9458::encapsulate_request(
+            2,
+            rfc9458::KEM_ML_KEM_768,
+            &pq_pk,
+            &[1; 32],
+            &mailbox_get(),
+        );
+        let (request, outer_secret) = nested_request(&classic_pk, &inner_req);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/.well-known/ohttp-gateway")
+            .body(Body::from(request))
+            .unwrap();
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.inner_status(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        let response = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(response.len(), PQ_ENCAPSULATED_RESPONSE_BYTES);
+
+        let outer = rfc9458::open_response(&outer_secret, &response).unwrap();
+        let outer = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(outer)).unwrap();
+        assert_eq!(outer.control().status().unwrap().code(), 200);
+        let inner = rfc9458::open_response(&inner_secret, outer.content()).unwrap();
+        let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(inner)).unwrap();
+        assert_eq!(inner.control().status().unwrap().code(), 500);
+        assert!(inner.content().is_empty());
     }
 
     #[tokio::test]

@@ -1,0 +1,2 @@
+- Log a warning naming the gateway and the reason when the relay cannot reach a gateway, where it used to answer `502` without logging why
+- Stop logging the relay's whole gateway cache and the client's request headers with every warning or error the relay logs while handling a request

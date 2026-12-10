@@ -209,7 +209,7 @@ impl TryFrom<rustls::RootCertStore> for HttpClient {
     }
 }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn serve_ohttp_relay<B>(
     req: Request<B>,
     config: &RelayConfig,
@@ -320,7 +320,7 @@ fn handle_preflight() -> Response<BoxBody<Bytes, hyper::Error>> {
 
 async fn health_check() -> Response<BoxBody<Bytes, hyper::Error>> { Response::new(empty()) }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn handle_ohttp_relay<B>(
     req: Request<B>,
     config: &RelayConfig,
@@ -330,9 +330,9 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
     B::Error: Into<BoxError>,
 {
-    let fwd_req = into_forward_req(req, gateway, &config.sentinel_tag).await?;
+    let fwd_req = into_forward_req(req, gateway.clone(), &config.sentinel_tag).await?;
 
-    forward_request(fwd_req, config).await.map(|res| {
+    forward_request(fwd_req, config, &gateway).await.map(|res| {
         let (parts, body) = res.into_parts();
         let boxed_body = BoxBody::new(body);
         Response::from_parts(parts, boxed_body)
@@ -340,7 +340,7 @@ where
 }
 
 /// Convert an incoming request into a request to forward to the target gateway server.
-#[instrument]
+#[instrument(skip_all)]
 async fn into_forward_req<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
@@ -377,12 +377,18 @@ where
     builder.body(full(bytes)).map_err(|e| Error::InternalServerError(Box::new(e)))
 }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn forward_request(
     req: Request<BoxBody<Bytes, hyper::Error>>,
     config: &RelayConfig,
+    gateway: &GatewayUri,
 ) -> Result<Response<Incoming>, Error> {
-    config.client.request(req).await.map_err(|_| Error::BadGateway)
+    config.client.request(req).await.map_err(|e| {
+        // Only failures are logged, and without the client's address, so
+        // the relay keeps no record of which gateway a client reached.
+        tracing::warn!(gateway = %gateway.to_uri(), error = ?e, "relay failed to reach gateway");
+        Error::BadGateway
+    })
 }
 
 pub(crate) fn empty() -> BoxBody<Bytes, hyper::Error> {
@@ -395,7 +401,72 @@ pub(crate) fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Collects everything a `tracing_subscriber::fmt` layer writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("capture lock").clone()).expect("utf8")
+        }
+    }
+
+    /// A gateway that cannot be reached is logged, with the gateway and the
+    /// reason, at the default level, and without dumping relay state.
+    #[tokio::test]
+    async fn unreachable_gateway_is_logged() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = GatewayUri::from_str(&format!("http://{}", closed.local_addr().unwrap()))
+            .expect("valid gateway");
+        drop(closed);
+
+        let config = RelayConfig::new_with_default_client(
+            GatewayUri::from_static(DEFAULT_GATEWAY),
+            SentinelTag::new([0; 32]),
+            MetricsService::new(None),
+            AllowedPurposes::default(),
+        );
+        config.prober.assert_opt_in(&gateway).await.expect("gateway pinned");
+
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let req = Request::post(format!("/{}", gateway.to_uri()))
+            .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+            .body(full(vec![0u8; 8]))
+            .unwrap();
+        let res = serve_ohttp_relay(req, &config).await.unwrap();
+        assert_eq!(res.status(), hyper::StatusCode::BAD_GATEWAY);
+
+        let log = captured.text();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("relay failed to reach gateway"), "{log}");
+        assert!(log.contains(&gateway.to_uri().to_string()), "gateway missing: {log}");
+        assert!(log.contains("ConnectionRefused"), "reason missing: {log}");
+        // Span fields must not dump relay state, such as every cached
+        // gateway, or the client's request headers.
+        assert!(!log.contains("KnownGateways"), "relay state must not be logged: {log}");
+        assert!(!log.contains("message/ohttp-req"), "request headers must not be logged: {log}");
+    }
 
     #[test]
     fn gateway_path_whose_host_is_not_an_authority_returns_error() {

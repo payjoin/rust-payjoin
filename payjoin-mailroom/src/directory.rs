@@ -877,6 +877,11 @@ mod tests {
 
     // Post-quantum OHTTP
 
+    fn unhex(v: &serde_json::Value) -> Vec<u8> {
+        use hex::FromHex;
+        Vec::<u8>::from_hex(v.as_str().expect("hex string")).expect("valid hex")
+    }
+
     async fn call_gateway(svc: &mut Service<FilesDb>, request: Vec<u8>) -> (StatusCode, Vec<u8>) {
         let req = Request::builder()
             .method(Method::POST)
@@ -886,6 +891,75 @@ mod tests {
         let res = tower::Service::call(svc, req).await.unwrap();
         let (parts, body) = res.into_parts();
         (parts.status, body.collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// The gateway answers every nested exchange in BIP 77's post-quantum test vectors as the
+    /// vectors say: same status, same inner response once opened, and a same-size outer
+    /// `400` for every inner request it must refuse.
+    #[tokio::test]
+    async fn gateway_answers_pq_vectors() {
+        use payjoin_test_utils::rfc9458;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../payjoin/tests/vectors/bip77-pq-vectors.json"))
+                .unwrap();
+        let suite = vec![ohttp::SymmetricSuite::new(
+            ohttp::hpke::Kdf::HkdfSha256,
+            ohttp::hpke::Aead::ChaCha20Poly1305,
+        )];
+        let classic_ikm = unhex(&vectors["inputs"]["directory_classic_ikm"]);
+        let pq_ikm = unhex(&vectors["inputs"]["directory_pq_ikm"]);
+        let pq_key_id = vectors["inputs"]["directory_pq_key_id"].as_u64().unwrap() as u8;
+        let server = ohttp::Server::new_with_configs(vec![
+            ohttp::KeyConfig::derive(1, ohttp::hpke::Kem::K256Sha256, suite.clone(), &classic_ikm)
+                .unwrap(),
+            ohttp::KeyConfig::derive(pq_key_id, ohttp::hpke::Kem::MlKem768, suite, &pq_ikm)
+                .unwrap(),
+        ])
+        .unwrap();
+        let mut svc = test_service(None).await;
+        svc.ohttp = server;
+        let (_, classic_pk) = rfc9458::secp256k1_keypair(&classic_ikm);
+
+        for case in vectors["ohttp"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            if case.get("outer_request").is_none() {
+                let (status, _) = call_gateway(&mut svc, unhex(&case["request"])).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+                continue;
+            }
+            let (status, response) = call_gateway(&mut svc, unhex(&case["outer_request"])).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(response.len(), PQ_ENCAPSULATED_RESPONSE_BYTES, "{name}");
+
+            let (_, outer_secret) = rfc9458::encapsulate_request(
+                1,
+                rfc9458::KEM_SECP256K1,
+                &classic_pk,
+                &unhex(&case["outer_ikm_e"]),
+                &unhex(&case["outer_bhttp_request"]),
+            );
+            let outer = rfc9458::open_response(&outer_secret, &response).expect(name);
+            let expected_outer = unhex(&case["outer_bhttp_response"]);
+            assert_eq!(outer.len(), expected_outer.len(), "{name}");
+            let outer_msg = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&outer)).unwrap();
+            let status = outer_msg.control().status().unwrap().code();
+            assert_eq!(status as u64, case["outer_status"].as_u64().unwrap(), "{name}");
+            if status != 200 {
+                assert_eq!(outer, expected_outer, "{name}");
+                continue;
+            }
+            let inner_key_id = case["inner_key_id"].as_u64().unwrap() as u8;
+            let pq_pk = rfc9458::ml_kem_768_public_key(&pq_ikm);
+            let (_, inner_secret) = rfc9458::encapsulate_request(
+                inner_key_id,
+                rfc9458::KEM_ML_KEM_768,
+                &pq_pk,
+                &unhex(&case["inner_ikm_e"]),
+                &unhex(&case["inner_bhttp_request"]),
+            );
+            let inner = rfc9458::open_response(&inner_secret, outer_msg.content()).expect(name);
+            assert_eq!(inner, unhex(&case["inner_bhttp_response"]), "{name}");
+        }
     }
 
     /// A nested GET of an empty mailbox: an inner request to the ML-KEM-768 key `pq_key_id`

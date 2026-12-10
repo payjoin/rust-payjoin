@@ -10,4 +10,5 @@
 
 - Add `OhttpKeysError::UnsupportedKem`, the error `OhttpKeys::decode`
   returns for a key configuration whose KEM is not DHKEM(secp256k1,
-  HKDF-SHA256).
+  HKDF-SHA256). `decode` checks the KEM before decoding, so it returns
+  this error whichever KEMs the `ohttp` crate was built with.

@@ -421,6 +421,21 @@ impl OhttpKeys {
         }
     }
 
+    /// Select the secp256k1 configuration from an RFC 9458 §3.2 key configuration list
+    /// (`application/ohttp-keys`), as a directory serves it for
+    /// `/.well-known/ohttp-gateway?config_list`.
+    ///
+    /// Returns `None` when the bytes are not such a list, an entry of it is incorrectly encoded
+    /// (RFC 9458 §3.2), or the list has no secp256k1 configuration. A directory that predates the
+    /// list serves its one bare configuration there instead, which [`OhttpKeys::decode`] reads.
+    pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
+        config_list_entries(bytes)?
+            .into_iter()
+            // KEM ID 0x0016, DHKEM(secp256k1, HKDF-SHA256)
+            .filter(|config| config.get(1..3) == Some(&[0x00, 0x16][..]))
+            .find_map(|config| Self::decode(config).ok())
+    }
+
     /// Encode the OHTTP KeyConfig, decodable via [`OhttpKeys::decode`].
     pub fn encode(&self) -> Result<Vec<u8>, OhttpKeysError> {
         self.0.encode().map_err(|e| OhttpKeysError::Encode(Box::new(e)))
@@ -766,6 +781,31 @@ pub(crate) mod test {
         assert!(keys_two.eq(&deserialized_two));
         assert!(!keys_one.eq(&deserialized_two));
         assert!(!keys_two.eq(&deserialized_one));
+    }
+
+    #[test]
+    fn test_ohttp_keys_from_config_list() {
+        let (_, ohttp_keys, pq_ohttp_keys) = nested_gateway();
+        let classic = ohttp_keys.encode().unwrap();
+        let pq = pq_ohttp_keys.encode();
+        let list = |configs: &[&[u8]]| {
+            let mut list = Vec::new();
+            for config in configs {
+                list.extend_from_slice(&(config.len() as u16).to_be_bytes());
+                list.extend_from_slice(config);
+            }
+            list
+        };
+
+        for configs in [&[&classic[..]][..], &[&classic, &pq], &[&pq, &classic]] {
+            assert_eq!(OhttpKeys::from_config_list(&list(configs)), Some(ohttp_keys.clone()));
+        }
+        assert_eq!(OhttpKeys::from_config_list(&list(&[&pq])), None);
+        assert_eq!(OhttpKeys::from_config_list(&list(&[])), None);
+        // RFC 9458 §3.2: an incorrectly encoded entry voids the list, the good entry beside it too.
+        assert_eq!(OhttpKeys::from_config_list(&list(&[&[], &classic])), None);
+        let truncated = list(&[&pq, &classic]);
+        assert_eq!(OhttpKeys::from_config_list(&truncated[..truncated.len() - 1]), None);
     }
 
     /// An encapsulated request to the test directory and its response context.

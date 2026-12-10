@@ -886,9 +886,18 @@ mod tests {
     // Post-quantum OHTTP
 
     async fn call_gateway(svc: &mut Service<FilesDb>, request: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        call_gateway_at(svc, OHTTP_GATEWAY_PATH, request).await
+    }
+
+    /// Send an OHTTP request to the gateway's HTTP endpoint at `path`.
+    async fn call_gateway_at(
+        svc: &mut Service<FilesDb>,
+        path: &str,
+        request: Vec<u8>,
+    ) -> (StatusCode, Vec<u8>) {
         let req = Request::builder()
             .method(Method::POST)
-            .uri("http://localhost/.well-known/ohttp-gateway")
+            .uri(format!("http://localhost{path}"))
             .body(Body::from(request))
             .unwrap();
         let res = tower::Service::call(svc, req).await.unwrap();
@@ -1123,16 +1132,179 @@ mod tests {
         assert_eq!(nested_outer_status(&secret, &response), 400);
     }
 
-    /// The inner request of a nested request must target a mailbox. The key configuration list
-    /// and a request nested one level deeper are refused.
-    #[tokio::test]
-    async fn nested_request_refuses_an_inner_request_that_is_not_for_a_mailbox() {
-        use payjoin_test_utils::rfc9458;
+    // Gateway layers
+    //
+    // A request the gateway accepts has up to three layers:
+    //
+    // 1. The HTTP request from the relay, whose content is sealed to the secp256k1 key.
+    // 2. The bhttp request inside it. This is a mailbox request, a request for the key
+    //    configuration list, or a request to the gateway carrying a nested request.
+    // 3. For a nested request only, the bhttp request inside the nested request, which is sealed
+    //    to the ML-KEM-768 key. This must be a mailbox request.
+    //
+    // The tests below pin down which requests each layer accepts and how it answers the rest.
+
+    /// A gateway serving the keys of a fresh key directory, with its secp256k1 and ML-KEM-768
+    /// public keys.
+    async fn keyed_service() -> (Service<FilesDb>, Vec<u8>, Vec<u8>) {
         let keys = tempfile::tempdir().unwrap();
         let (classic_pk, pq_pk) = persisted_keys(keys.path());
         let mut svc = test_service(None).await;
         svc.ohttp = crate::key_config::load_or_create_server_config(keys.path()).unwrap().into();
+        (svc, classic_pk, pq_pk)
+    }
 
+    /// `bhttp` sealed to the secp256k1 key, as a request that is not nested. Returns the
+    /// request and its response secret.
+    fn plain_request(
+        classic_pk: &[u8],
+        bhttp: &[u8],
+    ) -> (Vec<u8>, payjoin_test_utils::rfc9458::ResponseSecret) {
+        use payjoin_test_utils::rfc9458;
+        rfc9458::encapsulate_request(1, rfc9458::KEM_SECP256K1, classic_pk, &[2; 32], bhttp)
+    }
+
+    /// `inner_bhttp` sealed to the ML-KEM-768 key and nested in a request to the secp256k1 key.
+    /// Returns the request and the outer and inner response secrets.
+    fn nested_pq_request(
+        classic_pk: &[u8],
+        pq_pk: &[u8],
+        inner_bhttp: &[u8],
+    ) -> (
+        Vec<u8>,
+        payjoin_test_utils::rfc9458::ResponseSecret,
+        payjoin_test_utils::rfc9458::ResponseSecret,
+    ) {
+        use payjoin_test_utils::rfc9458;
+        let (inner_req, inner_secret) =
+            rfc9458::encapsulate_request(2, rfc9458::KEM_ML_KEM_768, pq_pk, &[1; 32], inner_bhttp);
+        let (request, outer_secret) = nested_request(classic_pk, &inner_req);
+        (request, outer_secret, inner_secret)
+    }
+
+    fn open_bhttp_response(
+        secret: &payjoin_test_utils::rfc9458::ResponseSecret,
+        response: &[u8],
+    ) -> bhttp::Message {
+        let bhttp = payjoin_test_utils::rfc9458::open_response(secret, response).unwrap();
+        bhttp::Message::read_bhttp(&mut std::io::Cursor::new(bhttp)).unwrap()
+    }
+
+    fn bhttp_status(message: &bhttp::Message) -> u16 { message.control().status().unwrap().code() }
+
+    /// How the gateway answered a request it decapsulated.
+    #[derive(Debug, PartialEq)]
+    enum Answer {
+        /// An answer the size of one to a request that is not nested, with this status.
+        Plain(u16),
+        /// An answer the size of one to a nested request, with this outer status.
+        Nested(u16),
+    }
+
+    fn answer(secret: &payjoin_test_utils::rfc9458::ResponseSecret, response: &[u8]) -> Answer {
+        match response.len() {
+            ENCAPSULATED_MESSAGE_BYTES =>
+                Answer::Plain(bhttp_status(&open_bhttp_response(secret, response))),
+            PQ_ENCAPSULATED_RESPONSE_BYTES =>
+                Answer::Nested(bhttp_status(&open_bhttp_response(secret, response))),
+            len => panic!("response of {len} bytes"),
+        }
+    }
+
+    /// Layer 1: the short gateway path `POST /` serves every request the full path serves, in
+    /// the same way.
+    #[tokio::test]
+    async fn short_gateway_path_answers_like_the_full_one() {
+        use payjoin_test_utils::rfc9458;
+        let (mut svc, classic_pk, pq_pk) = keyed_service().await;
+
+        for path in [OHTTP_GATEWAY_PATH, "/"] {
+            let (request, secret) = plain_request(&classic_pk, &mailbox_get());
+            let (status, response) = call_gateway_at(&mut svc, path, request).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(answer(&secret, &response), Answer::Plain(202), "{path}");
+
+            let (request, outer_secret, inner_secret) =
+                nested_pq_request(&classic_pk, &pq_pk, &mailbox_get());
+            let (status, response) = call_gateway_at(&mut svc, path, request).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(answer(&outer_secret, &response), Answer::Nested(200), "{path}");
+            let outer = open_bhttp_response(&outer_secret, &response);
+            assert_eq!(bhttp_status(&open_bhttp_response(&inner_secret, outer.content())), 202);
+
+            let (request, _) = rfc9458::encapsulate_request(
+                2,
+                rfc9458::KEM_ML_KEM_768,
+                &pq_pk,
+                &[1; 32],
+                &mailbox_get(),
+            );
+            let (status, body) = call_gateway_at(&mut svc, path, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert!(String::from_utf8(body).unwrap().contains("ohttp-key"), "{path}");
+        }
+    }
+
+    /// Layer 2: only `POST /.well-known/ohttp-gateway` with content type `message/ohttp-req`
+    /// carries a nested request, and only `GET /.well-known/ohttp-gateway?config_list` asks for
+    /// the key configuration list. Every other request, including those to the short gateway
+    /// path `/`, is a mailbox request.
+    #[tokio::test]
+    async fn outer_request_is_nested_only_at_the_full_gateway_path() {
+        use payjoin_test_utils::rfc9458;
+        let (mut svc, classic_pk, pq_pk) = keyed_service().await;
+        let (inner_req, _) = rfc9458::encapsulate_request(
+            2,
+            rfc9458::KEM_ML_KEM_768,
+            &pq_pk,
+            &[1; 32],
+            &mailbox_get(),
+        );
+        let id_path = format!("/{}", valid_short_id_path());
+        let ohttp_req = [("content-type", "message/ohttp-req")];
+        let other_type = [("content-type", "application/octet-stream")];
+
+        let cases = [
+            // A nested request
+            (
+                bhttp_request("POST", OHTTP_GATEWAY_PATH, &ohttp_req, &inner_req),
+                Answer::Nested(200),
+            ),
+            // The key configuration list
+            (
+                bhttp_request("GET", "/.well-known/ohttp-gateway?config_list", &[], b""),
+                Answer::Plain(200),
+            ),
+            // Mailbox requests
+            (bhttp_request("GET", &id_path, &[], b""), Answer::Plain(202)),
+            (bhttp_request("POST", &id_path, &[], b"payload"), Answer::Plain(200)),
+            // The short gateway path is read as a mailbox with an empty ID
+            (bhttp_request("POST", "/", &ohttp_req, &inner_req), Answer::Plain(400)),
+            (bhttp_request("GET", "/?config_list", &[], b""), Answer::Plain(400)),
+            // The full gateway path without the nested content type, or without `?config_list`,
+            // is no route
+            (bhttp_request("POST", OHTTP_GATEWAY_PATH, &[], &inner_req), Answer::Plain(404)),
+            (
+                bhttp_request("POST", OHTTP_GATEWAY_PATH, &other_type, &inner_req),
+                Answer::Plain(404),
+            ),
+            (bhttp_request("GET", OHTTP_GATEWAY_PATH, &[], b""), Answer::Plain(404)),
+        ];
+
+        for (i, (bhttp, expected)) in cases.into_iter().enumerate() {
+            let (request, secret) = plain_request(&classic_pk, &bhttp);
+            let (status, response) = call_gateway(&mut svc, request).await;
+            assert_eq!(status, StatusCode::OK, "case {i}");
+            assert_eq!(answer(&secret, &response), expected, "case {i}");
+        }
+    }
+
+    /// Layer 3: the inner request of a nested request is a mailbox request, which the mailbox
+    /// handler answers inside the inner response. Anything else is refused with an outer `400`.
+    #[tokio::test]
+    async fn inner_request_must_be_a_mailbox_request() {
+        use payjoin_test_utils::rfc9458;
+        let (mut svc, classic_pk, pq_pk) = keyed_service().await;
         let (innermost_req, _) = rfc9458::encapsulate_request(
             2,
             rfc9458::KEM_ML_KEM_768,
@@ -1140,28 +1312,48 @@ mod tests {
             &[3; 32],
             &mailbox_get(),
         );
-        let config_list = bhttp_request("GET", "/.well-known/ohttp-gateway?config_list", &[], b"");
-        let nested_again = bhttp_request(
-            "POST",
-            OHTTP_GATEWAY_PATH,
-            &[("content-type", "message/ohttp-req")],
-            &innermost_req,
-        );
+        let id_path = format!("/{}", valid_short_id_path());
 
-        for inner_bhttp in [config_list, nested_again] {
-            let (inner_req, _) = rfc9458::encapsulate_request(
-                2,
-                rfc9458::KEM_ML_KEM_768,
-                &pq_pk,
-                &[1; 32],
-                &inner_bhttp,
-            );
-            let (request, secret) = nested_request(&classic_pk, &inner_req);
+        // `Some((status, content))` is the inner response to an answered request, `None` an
+        // outer refusal.
+        let cases = [
+            // Mailbox requests. The POST stores a payload the GET after it returns.
+            (bhttp_request("POST", &id_path, &[], b"payload"), Some((200, &b""[..]))),
+            (bhttp_request("GET", &id_path, &[], b""), Some((200, &b"payload"[..]))),
+            // PUT is a mailbox request, served only with v1 enabled
+            (bhttp_request("PUT", &id_path, &[], b"payload"), Some((404, &b""[..]))),
+            // Not mailbox requests
+            (bhttp_request("DELETE", &id_path, &[], b""), None),
+            (bhttp_request("POST", "/", &[], b"payload"), None),
+            (bhttp_request("GET", "/?config_list", &[], b""), None),
+            (bhttp_request("GET", "/.well-known/ohttp-gateway?config_list", &[], b""), None),
+            (
+                bhttp_request(
+                    "POST",
+                    OHTTP_GATEWAY_PATH,
+                    &[("content-type", "message/ohttp-req")],
+                    &innermost_req,
+                ),
+                None,
+            ),
+        ];
+
+        for (i, (inner_bhttp, expected)) in cases.into_iter().enumerate() {
+            let (request, outer_secret, inner_secret) =
+                nested_pq_request(&classic_pk, &pq_pk, &inner_bhttp);
             let (status, response) = call_gateway(&mut svc, request).await;
-
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(response.len(), PQ_ENCAPSULATED_RESPONSE_BYTES);
-            assert_eq!(nested_outer_status(&secret, &response), 400);
+            assert_eq!(status, StatusCode::OK, "case {i}");
+            match expected {
+                Some((inner_status, content)) => {
+                    assert_eq!(answer(&outer_secret, &response), Answer::Nested(200), "case {i}");
+                    let outer = open_bhttp_response(&outer_secret, &response);
+                    let inner = open_bhttp_response(&inner_secret, outer.content());
+                    assert_eq!(bhttp_status(&inner), inner_status, "case {i}");
+                    assert_eq!(inner.content(), content, "case {i}");
+                }
+                None =>
+                    assert_eq!(answer(&outer_secret, &response), Answer::Nested(400), "case {i}"),
+            }
         }
     }
 

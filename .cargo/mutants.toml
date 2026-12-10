@@ -23,4 +23,8 @@ exclude_re = [
   "replace < with <= in PsbtContextBuilder::build_recommended", # clamping the fee contribution when the fee equals to the recommended fee does not do anything
   # payjoin/src/core/receive/v2/mod.rs	 
   "payjoin/src/core/receive/v2.mod.*replace \\* with [+/]$", # This targets mutations on the static TWENTY_FOUR_HOURS_DEFAULT_EXPIRATION that is not particularly useful to test for
+
+  # Equivalent mutations
+  # payjoin/src/core/pq.rs
+  "payjoin/src/core/pq\\.rs:\\d+:44: replace \\+ with \\*$", # in MAX_PQ_CONFIG_BYTES the mutated text reads KEM_ID_BYTES * LEN_PREFIX_BYTES, and 2 * 2 is 2 + 2
 ]

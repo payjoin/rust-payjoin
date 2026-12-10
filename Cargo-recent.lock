@@ -2603,6 +2603,7 @@ dependencies = [
  "bitcoin-ohttp",
  "bitcoin-units",
  "bitcoin_uri",
+ "chacha20-poly1305",
  "hkdf",
  "http",
  "http-body",

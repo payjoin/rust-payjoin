@@ -312,19 +312,7 @@ mod tests {
     use reqwest::Response;
 
     use super::*;
-
-    /// Format an error the way a chain-aware printer such as anyhow's `{:#}`
-    /// does, so a repeated message in the source chain is visible.
-    fn format_chain(error: &dyn std::error::Error) -> String {
-        let mut formatted = error.to_string();
-        let mut source = error.source();
-        while let Some(error) = source {
-            formatted.push_str(": ");
-            formatted.push_str(&error.to_string());
-            source = error.source();
-        }
-        formatted
-    }
+    use crate::core::error::format_chain;
 
     #[test]
     fn wrapped_errors_report_the_cause_once() {

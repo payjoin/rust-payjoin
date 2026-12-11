@@ -94,8 +94,8 @@ impl fmt::Display for DirectoryResponseError {
         use DirectoryResponseError::*;
 
         match self {
-            OhttpDecapsulation(e) => write!(f, "OHTTP Decapsulation Error: {e}"),
-            InvalidBhttp(e) => write!(f, "Invalid bhttp response: {e}"),
+            OhttpDecapsulation(_) => write!(f, "OHTTP Decapsulation Error"),
+            InvalidBhttp(_) => write!(f, "Invalid response"),
             InvalidSize(size) => write!(
                 f,
                 "Unexpected response size {}, expected {} bytes",
@@ -140,8 +140,8 @@ impl From<http::Error> for InvalidBhttpResponse {
 impl fmt::Display for InvalidBhttpResponse {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Bhttp(e) => e.fmt(f),
-            Self::Http(e) => e.fmt(f),
+            Self::Bhttp(_) => write!(f, "BHTTP error"),
+            Self::Http(_) => write!(f, "HTTP error"),
         }
     }
 }
@@ -235,9 +235,9 @@ impl fmt::Display for OhttpEncapsulationError {
         use OhttpEncapsulationError::*;
 
         match &self {
-            Ohttp(e) => e.fmt(f),
-            Bhttp(e) => e.fmt(f),
-            ParseUrl(e) => e.fmt(f),
+            Ohttp(_) => write!(f, "OHTTP error"),
+            Bhttp(_) => write!(f, "BHTTP error"),
+            ParseUrl(_) => write!(f, "URL parse failed"),
         }
     }
 }
@@ -447,6 +447,7 @@ mod test {
     };
 
     use super::*;
+    use crate::core::error::format_chain;
 
     #[test]
     fn test_ohttp_keys_roundtrip() {
@@ -568,5 +569,42 @@ mod test {
         let (req, ctx) = request();
         let res = ohttp_gateway_status_response(&req, 202);
         assert_eq!(process_get_res(&res, ctx).expect("202 should be accepted"), None);
+    }
+
+    #[test]
+    fn encapsulation_errors_report_cause_once() {
+        let error = OhttpEncapsulationError::from(ohttp::Error::Truncated);
+        assert_eq!(error.to_string(), "OHTTP error");
+        assert_eq!(format_chain(&error), "OHTTP error: a field was truncated");
+
+        let error = OhttpEncapsulationError::from(bhttp::Error::InvalidMode);
+        assert_eq!(error.to_string(), "BHTTP error");
+        assert_eq!(format_chain(&error), "BHTTP error: the mode of the message was invalid");
+
+        let url_err = crate::core::Url::parse("not a url").unwrap_err();
+        let error = OhttpEncapsulationError::from(url_err);
+        assert_eq!(error.to_string(), "URL parse failed");
+        assert_eq!(format_chain(&error), "URL parse failed: invalid scheme");
+    }
+
+    #[test]
+    fn directory_response_errors_report_cause_once() {
+        let error = DirectoryResponseError::OhttpDecapsulation(ohttp::Error::Truncated);
+        assert_eq!(error.to_string(), "OHTTP Decapsulation Error");
+        assert_eq!(format_chain(&error), "OHTTP Decapsulation Error: a field was truncated");
+
+        let error = DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::from(
+            bhttp::Error::InvalidMode,
+        ));
+        assert_eq!(error.to_string(), "Invalid response");
+        assert_eq!(
+            format_chain(&error),
+            "Invalid response: BHTTP error: the mode of the message was invalid"
+        );
+
+        let http_err = http::Response::builder().status(1000).body(()).unwrap_err();
+        let error = DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::from(http_err));
+        assert_eq!(error.to_string(), "Invalid response");
+        assert_eq!(format_chain(&error), "Invalid response: HTTP error: invalid status code");
     }
 }

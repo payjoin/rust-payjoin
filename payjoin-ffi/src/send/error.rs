@@ -61,8 +61,12 @@ impl From<FfiValidationError> for SenderInputError {
 /// it.
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct CreateRequestError(#[from] send::v2::CreateRequestError);
+#[error("{}", crate::error::report(&.0))]
+pub struct CreateRequestError(send::v2::CreateRequestError);
+
+impl From<send::v2::CreateRequestError> for CreateRequestError {
+    fn from(value: send::v2::CreateRequestError) -> Self { Self(value) }
+}
 
 #[uniffi::export]
 impl CreateRequestError {
@@ -74,8 +78,12 @@ impl CreateRequestError {
 /// Error returned for v2-specific payload decapsulation errors.
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct DecapsulationError(#[from] send::v2::DecapsulationError);
+#[error("{}", crate::error::report(&.0))]
+pub struct DecapsulationError(send::v2::DecapsulationError);
+
+impl From<send::v2::DecapsulationError> for DecapsulationError {
+    fn from(value: send::v2::DecapsulationError) -> Self { Self(value) }
+}
 
 #[uniffi::export]
 impl DecapsulationError {
@@ -88,8 +96,12 @@ impl DecapsulationError {
 /// Error that may occur when the response from receiver is malformed.
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct ValidationError(#[from] send::ValidationError);
+#[error("{}", crate::error::report(&.0))]
+pub struct ValidationError(send::ValidationError);
+
+impl From<send::ValidationError> for ValidationError {
+    fn from(value: send::ValidationError) -> Self { Self(value) }
+}
 
 #[uniffi::export]
 impl ValidationError {

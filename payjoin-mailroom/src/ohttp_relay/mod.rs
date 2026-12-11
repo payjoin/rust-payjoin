@@ -280,6 +280,15 @@ fn parse_gateway_uri_from_path(path: &str, default: &GatewayUri) -> Result<Gatew
     }
 }
 
+/// Exposed for fuzzing the gateway-URI path parser without network I/O.
+/// Only compiled under `cfg(fuzzing)`; mirrors what `parse_gateway_uri`
+/// feeds the parser for a POST request. Returns `None` where the parser
+/// errors.
+#[cfg(fuzzing)]
+pub fn fuzz_parse_gateway_uri_from_path(path: &str, default: &GatewayUri) -> Option<GatewayUri> {
+    parse_gateway_uri_from_path(path, default).ok()
+}
+
 fn handle_preflight() -> Response<BoxBody<Bytes, hyper::Error>> {
     let mut res = Response::new(empty());
     *res.status_mut() = hyper::StatusCode::NO_CONTENT;

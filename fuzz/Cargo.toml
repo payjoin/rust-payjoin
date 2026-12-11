@@ -24,9 +24,13 @@ payjoin = { path = "../payjoin", default-features = false, features = [
   "v2",
 ] }
 payjoin-ffi = { path = "../payjoin-ffi" }
+payjoin-mailroom = { path = "../payjoin-mailroom" }
 # Without float_roundtrip, serde_json parses floats inexactly, so a float in
 # a replyable error's extra map drifts on every to_json/from_json cycle.
 serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "uri-deserialize-pjuri"
@@ -97,5 +101,11 @@ bench = false
 [[bin]]
 name = "ffi-receiver-proposal"
 path = "fuzz_targets/ffi/receiver_proposal.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "ohttp-relay-gateway-uri"
+path = "fuzz_targets/ohttp_relay/gateway_uri.rs"
 doc = false
 bench = false

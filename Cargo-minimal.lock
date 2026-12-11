@@ -2403,6 +2403,7 @@ dependencies = [
  "libfuzzer-sys",
  "payjoin",
  "payjoin-ffi",
+ "payjoin-mailroom",
  "serde_json",
 ]
 

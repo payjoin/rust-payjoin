@@ -10,8 +10,8 @@ members = [
 resolver = "3"
 
 [patch.crates-io]
-payjoin-fuzz = { path = "fuzz" }
 payjoin = { path = "payjoin" }
+payjoin-fuzz = { path = "fuzz" }
 payjoin-mailroom = { path = "payjoin-mailroom" }
 payjoin-test-utils = { path = "payjoin-test-utils" }
 bitcoin-hpke = { git = "https://github.com/payjoin/bitcoin-hpke", rev = "56266619ea706cd87e644b77b2c38a1c6eca907c" }
@@ -21,5 +21,8 @@ bitcoin-ohttp = { git = "https://github.com/DanGould/ohttp", rev = "a9ab4c1de2f5
 payjoin = { path = "payjoin" }
 
 [profile.nix-ci]
-inherits = "test"
 debug = false
+inherits = "test"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

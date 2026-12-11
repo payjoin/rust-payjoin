@@ -101,8 +101,8 @@ impl fmt::Display for DirectoryResponseError {
         use DirectoryResponseError::*;
 
         match self {
-            OhttpDecapsulation(e) => write!(f, "OHTTP Decapsulation Error: {e}"),
-            InvalidBhttp(e) => write!(f, "Invalid bhttp response: {e}"),
+            OhttpDecapsulation(_) => write!(f, "OHTTP decapsulation failed"),
+            InvalidBhttp(_) => write!(f, "Invalid bhttp response"),
             InvalidSize(size) => write!(
                 f,
                 "Unexpected response size {}, expected {} bytes",
@@ -156,8 +156,8 @@ impl fmt::Display for InvalidBhttpResponse {
 impl error::Error for InvalidBhttpResponse {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Bhttp(e) => Some(e),
-            Self::Http(e) => Some(e),
+            Self::Bhttp(e) => e.source(),
+            Self::Http(e) => e.source(),
         }
     }
 }
@@ -249,9 +249,9 @@ impl fmt::Display for OhttpEncapsulationError {
         use OhttpEncapsulationError::*;
 
         match &self {
-            Ohttp(e) => e.fmt(f),
-            Bhttp(e) => e.fmt(f),
-            ParseUrl(e) => e.fmt(f),
+            Ohttp(_) => write!(f, "OHTTP error"),
+            Bhttp(_) => write!(f, "BHTTP encoding failed"),
+            ParseUrl(_) => write!(f, "URL parse failed"),
         }
     }
 }
@@ -461,7 +461,7 @@ impl std::error::Error for OhttpKeysError {
 #[cfg(test)]
 pub(crate) mod test {
     use payjoin_test_utils::{
-        ohttp_gateway_response, ohttp_gateway_status_response, KEM, KEY_ID, SYMMETRIC,
+        format_chain, ohttp_gateway_response, ohttp_gateway_status_response, KEM, KEY_ID, SYMMETRIC,
     };
 
     use super::*;
@@ -660,5 +660,24 @@ pub(crate) mod test {
                 response
             },
         ]
+    }
+
+    #[test]
+    fn encapsulation_errors_report_the_cause_once() {
+        let error = OhttpEncapsulationError::from(ohttp::Error::Truncated);
+        assert_eq!(error.to_string(), "OHTTP error");
+        assert_eq!(format_chain(&error), "OHTTP error: a field was truncated");
+
+        let error = OhttpEncapsulationError::from(bhttp::Error::InvalidStatus);
+        assert_eq!(error.to_string(), "BHTTP encoding failed");
+        assert_eq!(
+            format_chain(&error),
+            "BHTTP encoding failed: the status code of a response needs to be in 100..=599"
+        );
+
+        let error =
+            OhttpEncapsulationError::from(crate::core::Url::parse("not a url").unwrap_err());
+        assert_eq!(error.to_string(), "URL parse failed");
+        assert_eq!(format_chain(&error), "URL parse failed: invalid scheme");
     }
 }

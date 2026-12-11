@@ -67,7 +67,7 @@ impl fmt::Display for BuildSenderError {
             #[cfg(feature = "v2")]
             PqKeysMismatch => write!(f, "the post-quantum keys were checked against the receiver key of another URI"),
             #[cfg(feature = "v2")]
-            PqMessageA(e) => write!(f, "can not build the post-quantum Message A: {e}"),
+            PqMessageA(_) => write!(f, "can not build the post-quantum Message A"),
         }
     }
 }
@@ -154,7 +154,7 @@ impl fmt::Display for ValidationError {
             }
             Proposal(e) => write!(f, "proposal PSBT error: {e}"),
             #[cfg(feature = "v2")]
-            V2Decapsulation(e) => write!(f, "v2 encapsulation error: {e}"),
+            V2Decapsulation(_) => write!(f, "v2 encapsulation error"),
         }
     }
 }
@@ -314,7 +314,7 @@ impl std::error::Error for ResponseError {
         use ResponseError::*;
 
         match self {
-            WellKnown(error) => Some(error),
+            WellKnown(error) => error.source(),
             Validation(error) => Some(error),
             Unrecognized { .. } => None,
         }
@@ -335,7 +335,7 @@ impl fmt::Display for ResponseError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::WellKnown(e) => e.fmt(f),
-            Self::Validation(e) => write!(f, "The receiver sent an invalid response: {e}"),
+            Self::Validation(_) => write!(f, "The receiver sent an invalid response"),
 
             // Do NOT display unrecognized errors to end users, only debug logs
             Self::Unrecognized { .. } => write!(f, "The receiver sent an unrecognized error."),

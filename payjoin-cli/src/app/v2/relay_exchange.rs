@@ -89,11 +89,12 @@ impl<S, T, E> Processed<S, T, E> {
     /// A response that left `state` as it was, for `error`. An exchange before
     /// a session exists persists nothing, so it has no [`PersistedError`] to
     /// convert.
-    fn retry<A: fmt::Display + ResponseDecapsulation>(state: S, error: A) -> Self {
+    fn retry<A: std::error::Error + ResponseDecapsulation>(state: S, error: A) -> Self {
+        let message = super::error_chain(&error);
         if error.decapsulation_failed() {
-            Processed::DecapsulationFailure(state, error.to_string())
+            Processed::DecapsulationFailure(state, message)
         } else {
-            Processed::Transient(state, error.to_string())
+            Processed::Transient(state, message)
         }
     }
 }
@@ -110,7 +111,7 @@ where
         match result {
             Ok(output) => Processed::Done(output),
             Err(e) if e.is_transient() => {
-                let message = e.to_string();
+                let message = super::error_chain(&e);
                 let decapsulation_failed =
                     e.api_error_ref().is_some_and(ResponseDecapsulation::decapsulation_failed);
                 let state = e.transient_state().expect("transient error carries current state");

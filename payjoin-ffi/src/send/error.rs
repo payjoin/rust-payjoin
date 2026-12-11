@@ -20,7 +20,9 @@ impl From<PsbtParseError> for BuildSenderError {
 }
 
 impl From<send::BuildSenderError> for BuildSenderError {
-    fn from(value: send::BuildSenderError) -> Self { BuildSenderError { msg: value.to_string() } }
+    fn from(value: send::BuildSenderError) -> Self {
+        BuildSenderError { msg: crate::error::report(&value) }
+    }
 }
 
 /// FFI-visible PSBT parsing error surfaced at the sender boundary.
@@ -307,6 +309,15 @@ mod tests {
 
         // The accessor is also exposed on the sender replay error.
         let _: fn(&SenderReplayError) -> bool = SenderReplayError::is_expired;
+    }
+
+    #[test]
+    fn create_request_error_message_includes_the_cause() {
+        // Bindings only see Display, so the message carries the source chain.
+        let err = CreateRequestError::from(send::v2::CreateRequestError::from(
+            payjoin::IntoUrlError::BadScheme,
+        ));
+        assert_eq!(err.to_string(), "cannot parse url: URL scheme is not allowed");
     }
 
     #[test]

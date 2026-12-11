@@ -451,7 +451,7 @@ impl fmt::Display for HpkeError {
         use HpkeError::*;
 
         match &self {
-            Hpke(e) => e.fmt(f),
+            Hpke(_) => write!(f, "HPKE error"),
             InvalidKeyLength => write!(f, "Invalid Length"),
             PayloadTooLarge { actual, max } => {
                 write!(
@@ -482,6 +482,8 @@ impl error::Error for HpkeError {
 
 #[cfg(test)]
 mod test {
+    use payjoin_test_utils::format_chain;
+
     use super::*;
 
     #[test]
@@ -731,5 +733,12 @@ mod test {
         assert_eq!(messages_a[0].len(), messages_b[0].len());
         check_uniformity(messages_a);
         check_uniformity(messages_b);
+    }
+
+    #[test]
+    fn hpke_error_reports_the_cause_once() {
+        let error = HpkeError::from(hpke::HpkeError::OpenError);
+        assert_eq!(error.to_string(), "HPKE error");
+        assert_eq!(format_chain(&error), "HPKE error: Failed to open ciphertext");
     }
 }

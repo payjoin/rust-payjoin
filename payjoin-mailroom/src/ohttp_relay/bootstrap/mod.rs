@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use tracing::instrument;
 
 use crate::metrics::MetricsService;
+use crate::ohttp_relay::address::AddressPolicy;
 use crate::ohttp_relay::error::Error;
 use crate::ohttp_relay::GatewayUri;
 
@@ -86,6 +87,7 @@ pub(crate) async fn run_tunnel_within<F: std::future::Future>(
 pub(crate) async fn handle_ohttp_keys<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
+    address_policy: AddressPolicy,
     limits: &TunnelLimits,
     metrics: &MetricsService,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
@@ -94,12 +96,12 @@ where
 {
     #[cfg(feature = "connect-bootstrap")]
     if connect::is_connect_request(&req) {
-        return connect::try_upgrade(req, gateway_origin, limits, metrics).await;
+        return connect::try_upgrade(req, gateway_origin, address_policy, limits, metrics).await;
     }
 
     #[cfg(feature = "ws-bootstrap")]
     if ws::is_websocket_request(&req) {
-        return ws::try_upgrade(req, gateway_origin, limits, metrics).await;
+        return ws::try_upgrade(req, gateway_origin, address_policy, limits, metrics).await;
     }
 
     Err(Error::BadRequest("Not a supported proxy upgrade request".to_string()))

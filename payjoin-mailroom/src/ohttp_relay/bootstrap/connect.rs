@@ -11,6 +11,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, instrument};
 
 use crate::metrics::MetricsService;
+use crate::ohttp_relay::address::AddressPolicy;
 use crate::ohttp_relay::bootstrap::{run_tunnel_within, TunnelGuard, TunnelLimits};
 use crate::ohttp_relay::error::Error;
 use crate::ohttp_relay::{empty, GatewayUri};
@@ -21,6 +22,7 @@ pub(crate) fn is_connect_request<B>(req: &Request<B>) -> bool { Method::CONNECT 
 pub(crate) async fn try_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
+    address_policy: AddressPolicy,
     limits: &TunnelLimits,
     metrics: &MetricsService,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
@@ -42,7 +44,12 @@ where
     let guard = TunnelGuard::open(metrics.clone());
     tokio::task::spawn(async move {
         let _guard = guard;
-        match run_tunnel_within(timeout, tunnel_after_upgrade(req, gateway_origin, permit)).await {
+        match run_tunnel_within(
+            timeout,
+            tunnel_after_upgrade(req, gateway_origin, address_policy, permit),
+        )
+        .await
+        {
             Some(Ok(())) => {}
             Some(Err(e)) => error!("server io error: {}", e),
             None => debug!("tunnel exceeded {timeout:?}, closing"),
@@ -55,6 +62,7 @@ where
 async fn tunnel_after_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
+    address_policy: AddressPolicy,
     permit: OwnedSemaphorePermit,
 ) -> std::io::Result<()>
 where
@@ -63,9 +71,7 @@ where
     // Hold the permit for the entire tunnel lifecycle: DNS, HTTP upgrade,
     // outbound connect, and byte proxying.
     let _permit = permit;
-    let addr = gateway_origin.to_socket_addr().await?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "gateway resolved to no addresses")
-    })?;
+    let addr = gateway_origin.resolve(address_policy).await?;
     let upgraded = hyper::upgrade::on(req).await.map_err(std::io::Error::other)?;
     tunnel(upgraded, addr).await
 }
@@ -90,6 +96,7 @@ mod tests {
 
     use super::try_upgrade;
     use crate::metrics::MetricsService;
+    use crate::ohttp_relay::address::AddressPolicy;
     use crate::ohttp_relay::bootstrap::TunnelLimits;
     use crate::ohttp_relay::error::Error;
     use crate::ohttp_relay::GatewayUri;
@@ -110,8 +117,9 @@ mod tests {
             .expect("valid request");
         let gateway = GatewayUri::from_str("https://example.com").expect("valid gateway");
 
-        let err =
-            try_upgrade(req, gateway, &limits, &metrics).await.expect_err("should be rejected");
+        let err = try_upgrade(req, gateway, AddressPolicy::PublicOnly, &limits, &metrics)
+            .await
+            .expect_err("should be rejected");
 
         assert!(matches!(err, Error::Unavailable(_)));
     }

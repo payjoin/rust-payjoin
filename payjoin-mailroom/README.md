@@ -152,6 +152,11 @@ without a probe and are never evicted, so such requests cannot affect them.
 Pinning skips the opt-in check, so list only gateways you trust to accept the
 traffic. Unlisted gateways are still reached through the opt-in.
 
+The relay connects only to publicly routable gateway addresses, for probes,
+forwarded requests and bootstrap tunnels alike, so clients cannot use it to
+reach the relay's own host or private networks. This includes pinned gateways:
+a gateway on a private network cannot be relayed to.
+
 ## Access Control
 
 Build with `--features access-control` to enable:

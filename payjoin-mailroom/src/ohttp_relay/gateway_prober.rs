@@ -151,7 +151,7 @@ impl std::fmt::Display for InvalidPurpose {
 
 impl Error for InvalidPurpose {}
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Prober {
     /// Shared with spawned probe tasks, which must outlive the request that
     /// started them.
@@ -352,7 +352,7 @@ impl KnownGateways {
 
 impl Prober {
     pub(crate) fn new_with_client(client: super::HttpClient, purposes: AllowedPurposes) -> Self {
-        Self { client, purposes, ..Self::default() }
+        Self { gateways: Arc::default(), ttl_config: TTLConfig::default(), client, purposes }
     }
 
     /// Permanently mark a gateway authority as allowed. Fails if the gateway
@@ -678,6 +678,14 @@ impl Default for TTLConfig {
             connect_error: SHORT,
             default: SHORT,
         }
+    }
+}
+
+/// A prober for tests, whose gateways listen on loopback.
+#[cfg(test)]
+impl Default for Prober {
+    fn default() -> Self {
+        Self::new_with_client(super::HttpClient::reaching_any_address(), AllowedPurposes::default())
     }
 }
 
@@ -1015,8 +1023,12 @@ mod tests {
 
         // An operator who accepts the other purpose reaches both kinds.
         let purposes = AllowedPurposes::new([OTHER_PURPOSE]).expect("valid purpose");
-        let prober =
-            || Prober::new_with_client(super::super::HttpClient::default(), purposes.clone());
+        let prober = || {
+            Prober::new_with_client(
+                super::super::HttpClient::reaching_any_address(),
+                purposes.clone(),
+            )
+        };
         assert!(probe_gateway_declaring(&[other], &prober()).await);
         assert!(probe_gateway_declaring(&[MAGIC_BIP77_PURPOSE], &prober()).await);
         assert!(!probe_gateway_declaring(&[b"Unrelated v1"], &prober()).await);

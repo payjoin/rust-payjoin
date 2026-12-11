@@ -17,19 +17,19 @@ use hyper::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, CONTENT_TYPE,
 };
 use hyper::{Method, Request, Response};
-use hyper_rustls::builderstates::WantsSchemes;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use tracing::instrument;
 
+mod address;
 pub mod error;
 mod gateway_prober;
 mod gateway_uri;
 pub mod sentinel;
 pub use sentinel::SentinelTag;
 
+use self::address::{AddressPolicy, PolicyConnector};
 use self::error::{BoxError, Error};
 use crate::metrics::MetricsService;
 
@@ -118,7 +118,9 @@ impl Service {
     ) -> Result<Self, rustls::Error> {
         let gateway_origin = default_gateway
             .unwrap_or_else(|| GatewayUri::from_str(DEFAULT_GATEWAY).expect("valid gateway uri"));
-        let client = HttpClient::try_from(root_store)?;
+        // Relays built with their own roots serve local test networks, where
+        // gateways listen on loopback and private addresses.
+        let client = HttpClient::with_roots(root_store, AddressPolicy::Any)?;
         let config = RelayConfig::new(gateway_origin, client, sentinel_tag, metrics, purposes);
         config.prober.assert_opt_in(&config.default_gateway).await;
         Ok(Self { config: Arc::new(config) })
@@ -160,32 +162,66 @@ where
     }
 }
 
+/// The client the relay probes and forwards to gateways with.
 #[derive(Debug, Clone)]
-pub(crate) struct HttpClient(
-    hyper_util::client::legacy::Client<HttpsConnector<HttpConnector>, BoxBody<Bytes, hyper::Error>>,
-);
-
-impl std::ops::Deref for HttpClient {
-    type Target = hyper_util::client::legacy::Client<
-        HttpsConnector<HttpConnector>,
-        BoxBody<Bytes, hyper::Error>,
-    >;
-    fn deref(&self) -> &Self::Target { &self.0 }
+pub(crate) struct HttpClient {
+    client: Client<HttpsConnector<PolicyConnector>, BoxBody<Bytes, hyper::Error>>,
+    #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+    address_policy: AddressPolicy,
 }
 
-impl From<HttpsConnectorBuilder<WantsSchemes>> for HttpClient {
-    fn from(builder: HttpsConnectorBuilder<WantsSchemes>) -> Self {
+impl std::ops::Deref for HttpClient {
+    type Target = Client<HttpsConnector<PolicyConnector>, BoxBody<Bytes, hyper::Error>>;
+    fn deref(&self) -> &Self::Target { &self.client }
+}
+
+impl HttpClient {
+    fn new(tls_config: rustls::ClientConfig, address_policy: AddressPolicy) -> Self {
         // Enable HTTP/2 so concurrent relayed requests (notably long-poll
         // mailbox reads) multiplex over a single connection to the gateway
         // instead of pinning one file descriptor each. Falls back to HTTP/1.1
         // when the gateway does not negotiate h2 via ALPN.
-        let https = builder.https_or_http().enable_http1().enable_http2().build();
-        Self(Client::builder(TokioExecutor::new()).build(https))
+        let https = HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(PolicyConnector::new(address_policy));
+        Self {
+            client: Client::builder(TokioExecutor::new()).build(https),
+            #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+            address_policy,
+        }
+    }
+
+    #[cfg(feature = "_manual-tls")]
+    fn with_roots(
+        root_store: rustls::RootCertStore,
+        address_policy: AddressPolicy,
+    ) -> Result<Self, rustls::Error> {
+        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Self::new(tls_config, address_policy))
+    }
+
+    #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+    /// Which addresses this client, and the relay's tunnels, may connect to.
+    pub(crate) fn address_policy(&self) -> AddressPolicy { self.address_policy }
+
+    /// A client trusting the webpki roots that connects to any address, for
+    /// tests whose gateways listen on loopback.
+    #[cfg(test)]
+    pub(crate) fn reaching_any_address() -> Self {
+        let tls_config = crate::webpki_client_config().expect("default TLS config");
+        Self::new(tls_config, AddressPolicy::Any)
     }
 }
 
 impl Default for HttpClient {
-    /// An HTTPS client trusting the webpki roots.
+    /// An HTTPS client trusting the webpki roots that connects only to
+    /// publicly routable addresses.
     ///
     /// `crate::crypto_provider` only returns a provider that supports
     /// rustls's safe default protocol versions, falling back to aws-lc-rs
@@ -194,19 +230,7 @@ impl Default for HttpClient {
     fn default() -> Self {
         let tls_config = crate::webpki_client_config()
             .expect("crypto_provider returns a provider supporting the safe default versions");
-        HttpsConnectorBuilder::new().with_tls_config(tls_config).into()
-    }
-}
-
-impl TryFrom<rustls::RootCertStore> for HttpClient {
-    type Error = rustls::Error;
-
-    fn try_from(root_store: rustls::RootCertStore) -> Result<Self, Self::Error> {
-        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(HttpsConnectorBuilder::new().with_tls_config(tls_config).into())
+        Self::new(tls_config, AddressPolicy::PublicOnly)
     }
 }
 
@@ -237,6 +261,7 @@ where
                     bootstrap::handle_ohttp_keys(
                         req,
                         gateway_uri,
+                        config.client.address_policy(),
                         &config.tunnel_limits,
                         &config.metrics,
                     )
@@ -428,6 +453,100 @@ mod tests {
         }
     }
 
+    /// A relay config whose client reaches gateways on loopback, where test
+    /// gateways listen.
+    fn local_relay_config() -> RelayConfig {
+        RelayConfig::new(
+            GatewayUri::from_static(DEFAULT_GATEWAY),
+            HttpClient::reaching_any_address(),
+            SentinelTag::new([0; 32]),
+            MetricsService::new(None),
+            AllowedPurposes::default(),
+        )
+    }
+
+    /// A gateway that resolves to a loopback address is neither probed nor
+    /// forwarded to by a relay serving the public internet, whether named by
+    /// address or by a host name, and even if it is known to opt in.
+    #[tokio::test]
+    async fn gateways_on_loopback_are_not_reached() {
+        let mut server = mockito::Server::new_async().await;
+        let port = server.socket_address().port();
+        let probe = server
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let relayed =
+            server.mock("POST", "/.well-known/ohttp-gateway").expect(0).create_async().await;
+
+        let config = RelayConfig::new_with_default_client(
+            GatewayUri::from_static(DEFAULT_GATEWAY),
+            SentinelTag::new([0; 32]),
+            MetricsService::new(None),
+            AllowedPurposes::default(),
+        );
+        let probed = GatewayUri::from_str(&format!("http://127.0.0.1:{port}")).unwrap();
+        let pinned = GatewayUri::from_str(&format!("http://localhost:{port}")).unwrap();
+        let pinned_v6 = GatewayUri::from_str(&format!("http://[::1]:{port}")).unwrap();
+        config.prober.assert_opt_in(&pinned).await.expect("gateway pinned");
+        config.prober.assert_opt_in(&pinned_v6).await.expect("gateway pinned");
+
+        for (gateway, want) in [
+            (&probed, hyper::StatusCode::SERVICE_UNAVAILABLE),
+            (&pinned, hyper::StatusCode::BAD_GATEWAY),
+            (&pinned_v6, hyper::StatusCode::BAD_GATEWAY),
+        ] {
+            let req = Request::post(format!("/{}", gateway.to_uri()))
+                .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+                .body(full(vec![0u8; 8]))
+                .unwrap();
+            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            assert_eq!(res.status(), want, "{gateway:?}");
+        }
+        probe.assert_async().await;
+        relayed.assert_async().await;
+    }
+
+    /// A CONNECT tunnel to a gateway known to opt in is not opened when its
+    /// name resolves to a loopback address, as a name rebound after the
+    /// gateway's opt-in would.
+    #[cfg(feature = "connect-bootstrap")]
+    #[tokio::test]
+    async fn tunnels_do_not_reach_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let internal = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+        let port = internal.local_addr().unwrap().port();
+        let service = Service::new(SentinelTag::new([0; 32]), MetricsService::new(None)).await;
+        let gateway = GatewayUri::from_str(&format!("https://localhost:{port}")).unwrap();
+        service.config.prober.assert_opt_in(&gateway).await.expect("gateway pinned");
+
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (io, _) = relay.accept().await.unwrap();
+            let service = hyper_util::service::TowerToHyperService::new(service);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+                .with_upgrades()
+                .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(relay_addr).await.unwrap();
+        let connect =
+            format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let mut response = [0u8; 256];
+        let _ = client.read(&mut response).await.unwrap();
+
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_secs(1), internal.accept()).await;
+        server.abort();
+        assert!(reached.is_err(), "the tunnel must not connect to loopback");
+    }
+
     /// A gateway that cannot be reached is logged, with the gateway and the
     /// reason, at the default level, and without dumping relay state.
     #[tokio::test]
@@ -437,12 +556,7 @@ mod tests {
             .expect("valid gateway");
         drop(closed);
 
-        let config = RelayConfig::new_with_default_client(
-            GatewayUri::from_static(DEFAULT_GATEWAY),
-            SentinelTag::new([0; 32]),
-            MetricsService::new(None),
-            AllowedPurposes::default(),
-        );
+        let config = local_relay_config();
         config.prober.assert_opt_in(&gateway).await.expect("gateway pinned");
 
         let captured = Captured::default();
@@ -494,12 +608,7 @@ mod tests {
             let probe = probe.create_async().await;
             let gateway = GatewayUri::from_str(&gateway.url()).expect("valid gateway");
 
-            let config = RelayConfig::new_with_default_client(
-                GatewayUri::from_static(DEFAULT_GATEWAY),
-                SentinelTag::new([0; 32]),
-                MetricsService::new(None),
-                AllowedPurposes::default(),
-            );
+            let config = local_relay_config();
             let req = Request::post(format!("/{}", gateway.to_uri()))
                 .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
                 .body(full(vec![0u8; 8]))

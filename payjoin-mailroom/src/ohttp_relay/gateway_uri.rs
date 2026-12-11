@@ -74,6 +74,15 @@ impl GatewayUri {
             .expect("building RFC 9540 uri from scheme and authority must succeed")
     }
 
+    #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+    /// The first address of this gateway that `policy` permits connecting to.
+    pub(crate) async fn resolve(
+        &self,
+        policy: super::address::AddressPolicy,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        policy.resolve(self.authority.as_str()).await
+    }
+
     pub async fn to_socket_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
         Ok(self.to_socket_addrs().await?.next())
     }

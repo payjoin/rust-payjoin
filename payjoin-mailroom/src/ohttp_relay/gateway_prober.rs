@@ -22,6 +22,9 @@ const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 /// Upper bound on a single probe, including reading the response body. A
 /// gateway that does not answer in time is treated like a TCP timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest `allowed_purposes` response body the relay reads. A gateway
+/// declares a few purposes of at most 255 bytes each, far below this.
+const MAX_ALLOWED_PURPOSES_LEN: usize = 8 * 1024;
 /// How many times `check_opt_in` retries after finding an abandoned probe.
 const MAX_PROBE_ATTEMPTS: usize = 2;
 
@@ -493,18 +496,24 @@ impl Prober {
             return None;
         }
 
-        let mut body = BytesMut::new();
-        while let Some(next) = res.frame().await {
-            let frame = next.ok()?;
-            if let Some(chunk) = frame.data_ref() {
-                body.extend_from_slice(chunk)
-            }
-        }
-
+        // Any gateway a client names is probed, so its answer is untrusted:
+        // check the type before reading, and read at most what a list of
+        // purposes needs.
         if res.headers().get(hyper::header::CONTENT_TYPE)?
             != hyper::header::HeaderValue::from_static(ALLOWED_PURPOSES_CONTENT_TYPE)
         {
             return None;
+        }
+
+        let mut body = BytesMut::new();
+        while let Some(next) = res.frame().await {
+            let frame = next.ok()?;
+            if let Some(chunk) = frame.data_ref() {
+                if body.len() + chunk.len() > MAX_ALLOWED_PURPOSES_LEN {
+                    return None;
+                }
+                body.extend_from_slice(chunk)
+            }
         }
 
         let declared = parse_alpn_encoded(&body).ok()?;
@@ -1547,5 +1556,43 @@ mod tests {
         // Should be cached — no new request sent
         let status = prober.check_opt_in(&url).await.expect("cached probe must succeed");
         assert_eq!(status.opt_in, OptIn::Unknown, "result should be cached with default TTL");
+    }
+
+    /// Probes a gateway answering 200 with `content_type` and a body that
+    /// never ends. Returns the policy, or `None` if the probe was still
+    /// reading after two seconds.
+    async fn probe_endless_body(content_type: &'static str) -> Option<Policy> {
+        let mut server = Server::new_async().await;
+        let url =
+            GatewayUri::from_str(&server.url()).expect("must be able to parse mock server URL");
+        let _mock = server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_header(hyper::header::CONTENT_TYPE.as_str(), content_type)
+            .with_chunked_body(|w| loop {
+                w.write_all(&[0; 64 * 1024])?;
+            })
+            .create_async()
+            .await;
+
+        let prober = Prober::default();
+        tokio::time::timeout(Duration::from_secs(2), prober.check_opt_in(&url))
+            .await
+            .ok()
+            .map(|policy| policy.expect("probing must return a policy"))
+    }
+
+    #[tokio::test]
+    async fn probe_body_of_another_type_is_not_read() {
+        let policy = probe_endless_body("text/html").await.expect("probe must not read the body");
+        assert_eq!(policy.opt_in, OptIn::No);
+    }
+
+    #[tokio::test]
+    async fn probe_body_is_read_up_to_a_limit() {
+        let policy = probe_endless_body(ALLOWED_PURPOSES_CONTENT_TYPE)
+            .await
+            .expect("probe must stop reading at the limit");
+        assert_eq!(policy.opt_in, OptIn::No);
     }
 }

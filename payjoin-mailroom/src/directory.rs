@@ -64,8 +64,8 @@ impl<B> GatewayResponseExt for Response<B> {
 }
 
 const V1_REJECT_RES_JSON: &str =
-    r#"{{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}}"#;
-const V1_UNAVAILABLE_RES_JSON: &str = r#"{{"errorCode": "unavailable", "message": "V2 receiver offline. V1 sends require synchronous communications."}}"#;
+    r#"{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}"#;
+const V1_UNAVAILABLE_RES_JSON: &str = r#"{"errorCode": "unavailable", "message": "V2 receiver offline. V1 sends require synchronous communications."}"#;
 const V1_VERSION_UNSUPPORTED_RES_JSON: &str =
     r#"{"errorCode": "version-unsupported", "supported": [2], "message": "V1 is not supported"}"#;
 
@@ -1376,6 +1376,20 @@ mod tests {
                 None =>
                     assert_eq!(answer(&outer_secret, &response), Answer::Nested(400), "case {i}"),
             }
+        }
+    }
+
+    /// BIP78 senders parse these bodies as JSON to read `errorCode`.
+    #[test]
+    fn v1_error_responses_are_valid_json() {
+        for (body, error_code) in [
+            (V1_REJECT_RES_JSON, "original-psbt-rejected"),
+            (V1_UNAVAILABLE_RES_JSON, "unavailable"),
+            (V1_VERSION_UNSUPPORTED_RES_JSON, "version-unsupported"),
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON {body:?}: {e}"));
+            assert_eq!(json["errorCode"], error_code);
         }
     }
 

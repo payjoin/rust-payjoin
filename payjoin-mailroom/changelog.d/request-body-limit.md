@@ -1,1 +1,1 @@
-- Reject request bodies larger than a route accepts before buffering them, closing an unbounded-memory read on the OHTTP gateway and the V1 routes (#2031)
+- Bound every request body before buffering it, closing an unbounded-memory read on the OHTTP gateway, the relay, and the V1 routes. The directory reads at most 9728 bytes, the size of a nested post-quantum request and the largest BIP77 message. The relay reads at most 64 KiB, for every purpose. Over-limit bodies get 413, except V1 senders, who get `original-psbt-rejected` (#2031)

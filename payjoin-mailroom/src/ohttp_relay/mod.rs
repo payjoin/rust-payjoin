@@ -10,7 +10,7 @@ pub use gateway_prober::{AllowedPurposes, InvalidPurpose};
 pub use gateway_uri::GatewayUri;
 use http::uri::Authority;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty, Full, LengthLimitError};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
@@ -32,10 +32,16 @@ pub use sentinel::SentinelTag;
 use self::address::{AddressPolicy, PolicyConnector};
 use self::error::{BoxError, Error};
 use crate::metrics::MetricsService;
+use crate::LimitedBody;
 
 #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
 pub mod bootstrap;
 
+/// The largest request body the relay forwards. A BIP77 request is far
+/// smaller, but the relay also serves gateways with other purposes (see
+/// `extra_allowed_purposes`), whose messages may be larger; this is a
+/// conservative in-memory ceiling for all of them.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 65536;
 pub const EXPECTED_MEDIA_TYPE: HeaderValue = HeaderValue::from_static("message/ohttp-req");
 pub const DEFAULT_GATEWAY: &str = "https://payjo.in";
 
@@ -155,7 +161,7 @@ impl Service {
 
 impl<B> tower::Service<Request<B>> for Service
 where
-    B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
     type Response = Response<BoxBody<Bytes, hyper::Error>>;
@@ -169,6 +175,7 @@ where
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let config = self.config.clone();
+        let req = req.map(|body| crate::limit_body(body, MAX_REQUEST_BODY_BYTES));
         Box::pin(async move { serve_ohttp_relay(req, &config).await })
     }
 }
@@ -260,14 +267,10 @@ impl Default for HttpClient {
 }
 
 #[instrument(skip_all)]
-async fn serve_ohttp_relay<B>(
-    req: Request<B>,
+async fn serve_ohttp_relay(
+    req: Request<LimitedBody>,
     config: &RelayConfig,
-) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error>
-where
-    B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
-    B::Error: Into<BoxError>,
-{
+) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path();
     let authority = req.uri().authority().cloned();
@@ -276,6 +279,7 @@ where
     let mut res = match (&method, path) {
         (&Method::OPTIONS, _) => Ok(handle_preflight()),
         (&Method::GET, "/health") => Ok(health_check().await),
+        (&Method::POST, _) if declares_body_over_limit(&req) => Err(Error::PayloadTooLarge),
         (&Method::POST, _) =>
             match parse_gateway_uri(&method, path, authority, client, config).await {
                 Ok(gateway_uri) => handle_ohttp_relay(req, config, gateway_uri).await,
@@ -301,6 +305,17 @@ where
     .unwrap_or_else(|e| e.to_response());
     res.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     Ok(res)
+}
+
+/// Whether `req` declares, through `Content-Length`, a body over
+/// [`MAX_REQUEST_BODY_BYTES`]. Such a request is refused before its gateway
+/// is probed, so it uses none of the client's probe slots. A body that
+/// declares no length is bounded when it is read.
+fn declares_body_over_limit<B>(req: &Request<B>) -> bool {
+    req.headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|len| len.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|len| len > MAX_REQUEST_BODY_BYTES as u64)
 }
 
 async fn parse_gateway_uri(
@@ -387,15 +402,11 @@ fn handle_preflight() -> Response<BoxBody<Bytes, hyper::Error>> {
 async fn health_check() -> Response<BoxBody<Bytes, hyper::Error>> { Response::new(empty()) }
 
 #[instrument(skip_all)]
-async fn handle_ohttp_relay<B>(
-    req: Request<B>,
+async fn handle_ohttp_relay(
+    req: Request<LimitedBody>,
     config: &RelayConfig,
     gateway: GatewayUri,
-) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
-where
-    B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
-    B::Error: Into<BoxError>,
-{
+) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error> {
     let fwd_req = into_forward_req(req, gateway.clone(), &config.sentinel_tag).await?;
 
     forward_request(fwd_req, config, &gateway).await.map(|res| {
@@ -407,15 +418,11 @@ where
 
 /// Convert an incoming request into a request to forward to the target gateway server.
 #[instrument(skip_all)]
-async fn into_forward_req<B>(
-    req: Request<B>,
+async fn into_forward_req(
+    req: Request<LimitedBody>,
     gateway_origin: GatewayUri,
     sentinel_tag: &SentinelTag,
-) -> Result<Request<BoxBody<Bytes, hyper::Error>>, Error>
-where
-    B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
-    B::Error: Into<BoxError>,
-{
+) -> Result<Request<BoxBody<Bytes, hyper::Error>>, Error> {
     let (head, body) = req.into_parts();
 
     if head.method != hyper::Method::POST {
@@ -435,16 +442,14 @@ where
         builder = builder.header(CONTENT_LENGTH, content_length);
     }
 
-    // Bound the forwarded body the same way the directory bounds its own reads,
-    // so the relay cannot be made to buffer an unbounded request before forwarding.
-    let bytes = http_body_util::Limited::new(body, crate::directory::MAX_REQUEST_BODY_BYTES)
+    let bytes = body
         .collect()
         .await
         .map_err(|e| {
-            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            if e.is::<LengthLimitError>() {
                 Error::PayloadTooLarge
             } else {
-                Error::BadRequest("request body could not be read".to_string())
+                Error::BadRequest(format!("request body could not be read: {e}"))
             }
         })?
         .to_bytes();
@@ -481,6 +486,16 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// Bounds `req`'s body as [`Service`]'s `call` does, for tests that
+    /// serve a request without a `Service`.
+    fn bounded<B>(req: Request<B>) -> Request<LimitedBody>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        req.map(|body| crate::limit_body(body, MAX_REQUEST_BODY_BYTES))
+    }
 
     /// Collects everything a `tracing_subscriber::fmt` layer writes.
     #[derive(Clone, Default)]
@@ -550,7 +565,7 @@ mod tests {
                 .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
                 .body(full(vec![0u8; 8]))
                 .unwrap();
-            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            let res = serve_ohttp_relay(bounded(req), &config).await.unwrap();
             assert_eq!(res.status(), want, "{gateway:?}");
         }
         probe.assert_async().await;
@@ -620,7 +635,7 @@ mod tests {
             .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
             .body(full(vec![0u8; 8]))
             .unwrap();
-        let res = serve_ohttp_relay(req, &config).await.unwrap();
+        let res = serve_ohttp_relay(bounded(req), &config).await.unwrap();
         assert_eq!(res.status(), hyper::StatusCode::BAD_GATEWAY);
 
         let log = captured.text();
@@ -661,7 +676,7 @@ mod tests {
                 .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
                 .body(full(vec![0u8; 8]))
                 .unwrap();
-            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            let res = serve_ohttp_relay(bounded(req), &config).await.unwrap();
             probe.assert_async().await;
 
             assert_eq!(res.status(), want_status, "gateway answered its probe {probe_status}");
@@ -671,6 +686,31 @@ mod tests {
                 "gateway answered its probe {probe_status}"
             );
         }
+    }
+
+    /// A request declaring a body over the limit is refused before its
+    /// gateway is probed, so it costs neither a probe nor a probe slot.
+    #[tokio::test]
+    async fn declared_body_over_limit_is_refused_before_probing() {
+        let mut gateway = mockito::Server::new_async().await;
+        let probe = gateway
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let gateway = GatewayUri::from_str(&gateway.url()).expect("valid gateway");
+
+        let config = local_relay_config();
+        let req = Request::post(format!("/{}", gateway.to_uri()))
+            .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+            .header(CONTENT_LENGTH, MAX_REQUEST_BODY_BYTES + 1)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let res = serve_ohttp_relay(bounded(req), &config).await.unwrap();
+
+        assert_eq!(res.status(), hyper::StatusCode::PAYLOAD_TOO_LARGE);
+        probe.assert_async().await;
     }
 
     #[test]

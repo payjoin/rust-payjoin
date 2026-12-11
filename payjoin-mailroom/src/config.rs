@@ -60,6 +60,10 @@ pub struct OhttpRelayConfig {
     /// Gateway purposes, besides BIP77, that the relay forwards to. A gateway
     /// is reached only if its `/.well-known/ohttp-gateway?allowed_purposes`
     /// response lists BIP77 or one of these. Each must be 1 to 255 bytes.
+    ///
+    /// The relay currently forwards request bodies of up to 64 KiB for every
+    /// purpose and answers a larger one with 413. The limit could be made
+    /// configurable if a protocol needs larger requests.
     #[serde(deserialize_with = "deserialize_purposes")]
     pub extra_allowed_purposes: Vec<String>,
     /// Gateways the relay always forwards to, without probing their opt-in.

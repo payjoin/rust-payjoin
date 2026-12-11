@@ -116,6 +116,35 @@ pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder().use_preconfigured_tls(webpki_client_config()?).build()?)
 }
 
+/// A request body bounded by [`limit_body`].
+pub(crate) type LimitedBody =
+    http_body_util::combinators::UnsyncBoxBody<bytes::Bytes, axum::BoxError>;
+
+/// Bounds a request body at `limit` bytes. Each service applies it, with its
+/// own limit, to every request it is called with, so the bound holds whether
+/// the service runs behind `build_app` or on its own.
+///
+/// A body that declares more than the limit, through `Content-Length`, fails
+/// on its first read without reading anything from the client. Any other body
+/// fails once more than the limit has been read. Either way the read fails
+/// with a [`http_body_util::LengthLimitError`], and the handler chooses the
+/// response.
+pub(crate) fn limit_body<B>(body: B, limit: usize) -> LimitedBody
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    use http_body_util::{BodyExt, Full, Limited};
+
+    if body.size_hint().lower() > limit as u64 {
+        // One byte over a zero limit: the first read fails with
+        // LengthLimitError, and the client's body is never polled.
+        Limited::new(Full::new(bytes::Bytes::from_static(&[0])), 0).boxed_unsync()
+    } else {
+        Limited::new(body, limit).boxed_unsync()
+    }
+}
+
 type DirectoryService =
     crate::directory::Service<crate::db::MetricsDb<crate::db::DbServiceAdapter>>;
 
@@ -1148,14 +1177,15 @@ mod tests {
     #[tokio::test]
     async fn relay_rejects_body_over_limit_before_forwarding() {
         let (status, reached) =
-            relay_body_of_size(crate::directory::MAX_REQUEST_BODY_BYTES + 1).await;
+            relay_body_of_size(crate::ohttp_relay::MAX_REQUEST_BODY_BYTES + 1).await;
         assert_eq!(status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         assert!(!reached, "an over-limit body must be rejected before it reaches the gateway");
     }
 
     #[tokio::test]
     async fn relay_forwards_body_at_limit() {
-        let (status, reached) = relay_body_of_size(crate::directory::MAX_REQUEST_BODY_BYTES).await;
+        let (status, reached) =
+            relay_body_of_size(crate::ohttp_relay::MAX_REQUEST_BODY_BYTES).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert!(reached, "a body at the limit must still reach the gateway");
     }
@@ -1338,10 +1368,16 @@ mod tests {
         let keys = keys.into_body().collect().await.unwrap().to_bytes();
         let key_config = ohttp::KeyConfig::decode(&keys).expect("decode key config");
         // Not bhttp, so the gateway decapsulates it and answers 400 inside.
-        let (encapsulated, _) = ohttp::ClientRequest::from_config(&key_config)
-            .expect("client context")
-            .encapsulate(&[0xFF; directory::BHTTP_REQ_BYTES])
-            .expect("encapsulate request");
+        // Padded as payjoin's client pads, to one OHTTP message.
+        let encapsulate = |bhttp_req: &[u8]| {
+            ohttp::ClientRequest::from_config(&key_config)
+                .expect("client context")
+                .encapsulate(bhttp_req)
+                .expect("encapsulate request")
+                .0
+        };
+        let padded_len = payjoin::directory::ENCAPSULATED_MESSAGE_BYTES - encapsulate(&[]).len();
+        let encapsulated = encapsulate(&vec![0xFF; padded_len]);
         let gateway_req = Request::builder()
             .method("POST")
             .uri("/.well-known/ohttp-gateway")
@@ -1376,12 +1412,18 @@ mod tests {
         assert_eq!(gateway_statuses, vec!["400".to_string()]);
     }
 
-    async fn build_test_app() -> Router {
+    async fn build_test_app(v1: Option<crate::config::V1Config>) -> (Router, tempfile::TempDir) {
+        let (services, tempdir) = test_services(v1).await;
+        (build_app(services), tempdir)
+    }
+
+    async fn test_services(v1: Option<crate::config::V1Config>) -> (Services, tempfile::TempDir) {
+        let tempdir = tempdir().unwrap();
         let config = Config::new(
             "[::]:0".parse().expect("valid listener address"),
-            tempdir().unwrap().keep(),
+            tempdir.path().to_path_buf(),
             Duration::from_secs(2),
-            None,
+            v1,
         );
         let sentinel_tag = generate_sentinel_tag();
         let metrics = MetricsService::new(None);
@@ -1392,7 +1434,34 @@ mod tests {
             #[cfg(feature = "access-control")]
             geoip: None,
         };
-        build_app(services)
+        (services, tempdir)
+    }
+
+    /// Each service bounds its own bodies, so one served without `build_app`
+    /// is bounded too.
+    #[tokio::test]
+    async fn services_bound_bodies_without_the_router() {
+        use axum::http::{Request, StatusCode};
+
+        let (mut services, _tempdir) = test_services(None).await;
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/.well-known/ohttp-gateway")
+            .body(oversized_stream(crate::directory::MAX_REQUEST_BODY_BYTES))
+            .unwrap();
+        let res = services.directory.call(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // `/` relays to the default gateway, which is opted in without a probe.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "message/ohttp-req")
+            .body(oversized_stream(crate::ohttp_relay::MAX_REQUEST_BODY_BYTES))
+            .unwrap();
+        let res = services.relay.call(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -1401,7 +1470,7 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
 
-        let app = build_test_app().await;
+        let (app, _tempdir) = build_test_app(None).await;
         let oversized = vec![0u8; crate::directory::MAX_REQUEST_BODY_BYTES + 1];
         let req = Request::builder()
             .method("POST")
@@ -1418,7 +1487,7 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
 
-        let app = build_test_app().await;
+        let (app, _tempdir) = build_test_app(None).await;
         let at_limit = vec![0u8; crate::directory::MAX_REQUEST_BODY_BYTES];
         let req = Request::builder()
             .method("POST")
@@ -1426,6 +1495,133 @@ mod tests {
             .body(Body::from(at_limit))
             .unwrap();
         let res = ServiceExt::<Request<Body>>::oneshot(app, req).await.unwrap();
-        assert_ne!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // The whole body reached the gateway, which rejected its unknown key id.
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(res.headers()["content-type"], "application/problem+json");
+    }
+
+    /// A body with no declared length is still cut off at the limit.
+    #[tokio::test]
+    async fn streamed_body_over_limit_is_rejected_at_ingress() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (app, _tempdir) = build_test_app(None).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/.well-known/ohttp-gateway")
+            .body(oversized_stream(crate::directory::MAX_REQUEST_BODY_BYTES))
+            .unwrap();
+        let res = ServiceExt::<Request<Body>>::oneshot(app, req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A body that declares more than the limit is rejected without being
+    /// read, on the gateway and on the relay: these never yield a frame.
+    #[tokio::test]
+    async fn declared_body_over_limit_is_rejected_without_reading() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (app, _tempdir) = build_test_app(None).await;
+        for (uri, limit) in [
+            ("/.well-known/ohttp-gateway", crate::directory::MAX_REQUEST_BODY_BYTES),
+            ("/", crate::ohttp_relay::MAX_REQUEST_BODY_BYTES),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "message/ohttp-req")
+                .body(Body::new(NeverSent(limit as u64 + 1)))
+                .unwrap();
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                ServiceExt::<Request<Body>>::oneshot(app.clone(), req),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{uri}: a declared over-limit body must not be read"))
+            .unwrap();
+            assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+        }
+    }
+
+    /// A body that fails to read for any other reason is a bad request, not
+    /// an over-limit one. The relay passes the read error on.
+    #[tokio::test]
+    async fn unreadable_body_is_a_bad_request() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, _tempdir) = build_test_app(None).await;
+        for uri in ["/.well-known/ohttp-gateway", "/"] {
+            let failing = futures::stream::iter([Err::<bytes::Bytes, _>(std::io::Error::other(
+                "connection reset",
+            ))]);
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "message/ohttp-req")
+                .body(Body::from_stream(failing))
+                .unwrap();
+            let res = ServiceExt::<Request<Body>>::oneshot(app.clone(), req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri}");
+            if uri == "/" {
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&bytes[..], b"request body could not be read: connection reset");
+            }
+        }
+    }
+
+    /// A BIP78 v1 sender gets the JSON reject body for an over-limit body,
+    /// whether or not the body declared its length.
+    #[tokio::test]
+    async fn v1_body_over_limit_returns_reject_json() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        for body in [
+            Body::from(vec![b'a'; crate::directory::MAX_REQUEST_BODY_BYTES + 1]),
+            oversized_stream(crate::directory::MAX_REQUEST_BODY_BYTES),
+        ] {
+            let (app, _tempdir) = build_test_app(Some(crate::config::V1Config::default())).await;
+            let req = Request::builder().method("POST").uri("/ABCDEFGHIJKLM").body(body).unwrap();
+            let res = ServiceExt::<Request<Body>>::oneshot(app, req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["errorCode"], "original-psbt-rejected");
+        }
+    }
+
+    /// A body that declares `self.0` bytes and never yields a frame.
+    struct NeverSent(u64);
+
+    impl hyper::body::Body for NeverSent {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Self::Error>>>
+        {
+            std::task::Poll::Pending
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint { hyper::body::SizeHint::with_exact(self.0) }
+    }
+
+    /// An over-limit body with no declared length, sent in chunks.
+    fn oversized_stream(limit: usize) -> axum::body::Body {
+        let chunk = bytes::Bytes::from(vec![0u8; 1024]);
+        let n = limit / chunk.len() + 1;
+        let chunks = (0..n).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+        axum::body::Body::from_stream(futures::stream::iter(chunks))
     }
 }

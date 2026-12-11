@@ -152,6 +152,18 @@ without a probe and are never evicted, so such requests cannot affect them.
 Pinning skips the opt-in check, so list only gateways you trust to accept the
 traffic. Unlisted gateways are still reached through the opt-in.
 
+Each client may have two probes in flight at once; a request that would start
+a third gets `503 Service Unavailable` with a short `Retry-After`. Clients are
+told apart by the public peer address of their connection, with all addresses
+in one IPv6 /64 counted as one client. The mailroom does not read the PROXY
+protocol or forwarding headers, so behind a reverse proxy (such as the nginx
+`stream` setup in `nginx.conf.template`) every connection has the proxy's
+address. Peers on loopback or private addresses, and requests over a Unix
+socket, are therefore not limited per client, only by the relay-wide number of
+probes. If your proxy connects from a public address, all clients share that
+address's limit of two probes. A probe gives up after 3 seconds, or 2 seconds
+if it cannot connect.
+
 The relay connects only to publicly routable gateway addresses, for probes,
 forwarded requests and bootstrap tunnels alike, so clients cannot use it to
 reach the relay's own host or private networks. This includes pinned gateways:

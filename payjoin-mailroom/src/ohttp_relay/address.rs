@@ -63,7 +63,7 @@ fn not_public() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "gateway address is not publicly routable")
 }
 
-fn is_public(ip: IpAddr) -> bool {
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => is_public_v6(v6),

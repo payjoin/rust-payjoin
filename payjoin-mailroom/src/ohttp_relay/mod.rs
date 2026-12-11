@@ -39,6 +39,17 @@ pub mod bootstrap;
 pub const EXPECTED_MEDIA_TYPE: HeaderValue = HeaderValue::from_static("message/ohttp-req");
 pub const DEFAULT_GATEWAY: &str = "https://payjo.in";
 
+/// The address a request came from, as the relay's listener saw it, set as a
+/// request extension by whoever accepts the connection.
+///
+/// Each client may have only a few gateway probes in flight at once.
+/// Requests without this extension are subject only to the relay-wide probe
+/// limit. Behind a TCP proxy that does not pass on client addresses, every
+/// request comes from the proxy, so the per-client limit is in effect a
+/// relay-wide one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClientAddr(pub(crate) std::net::IpAddr);
+
 #[derive(Debug)]
 struct RelayConfig {
     default_gateway: GatewayUri,
@@ -260,17 +271,19 @@ where
     let method = req.method().clone();
     let path = req.uri().path();
     let authority = req.uri().authority().cloned();
+    let client = req.extensions().get::<ClientAddr>().map(|addr| addr.0);
 
     let mut res = match (&method, path) {
         (&Method::OPTIONS, _) => Ok(handle_preflight()),
         (&Method::GET, "/health") => Ok(health_check().await),
-        (&Method::POST, _) => match parse_gateway_uri(&method, path, authority, config).await {
-            Ok(gateway_uri) => handle_ohttp_relay(req, config, gateway_uri).await,
-            Err(e) => Err(e),
-        },
+        (&Method::POST, _) =>
+            match parse_gateway_uri(&method, path, authority, client, config).await {
+                Ok(gateway_uri) => handle_ohttp_relay(req, config, gateway_uri).await,
+                Err(e) => Err(e),
+            },
         #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
         (&Method::GET, _) | (&Method::CONNECT, _) => {
-            match parse_gateway_uri(&method, path, authority, config).await {
+            match parse_gateway_uri(&method, path, authority, client, config).await {
                 Ok(gateway_uri) =>
                     bootstrap::handle_ohttp_keys(
                         req,
@@ -294,6 +307,7 @@ async fn parse_gateway_uri(
     method: &Method,
     path: &str,
     authority: Option<Authority>,
+    client: Option<std::net::IpAddr>,
     config: &RelayConfig,
 ) -> Result<GatewayUri, Error> {
     // for POST and GET (websockets), the gateway URI is provided in the path
@@ -304,7 +318,7 @@ async fn parse_gateway_uri(
     }
     .ok_or_else(|| Error::BadRequest("Invalid gateway".to_string()))?;
 
-    let policy = config.prober.check_opt_in(&gateway_uri).await.map_err(|reason| {
+    let policy = config.prober.check_opt_in_for(&gateway_uri, client).await.map_err(|reason| {
         let retry_after = reason.retry_after();
         tracing::warn!(
             gateway = ?gateway_uri,

@@ -2,7 +2,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::io::Read;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use byteorder::{BigEndian, ReadBytesExt};
@@ -19,6 +20,10 @@ const MAGIC_BIP77_PURPOSE: &[u8] = b"BIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e"
 const ALLOWED_PURPOSES_CONTENT_TYPE: &str = "application/x-ohttp-allowed-purposes";
 const DEFAULT_CAPACITY: usize = 1000;
 const DEFAULT_MAX_IN_FLIGHT: usize = 64;
+/// How many probes one client may have in flight at once, so a single client
+/// cannot take every probe slot. Requests that join a probe already in
+/// flight do not count.
+const MAX_PROBES_PER_CLIENT: usize = 2;
 /// Upper bound on a single probe: connecting, the TLS handshake, the response
 /// head and the bounded body. A probe that runs out of time is not cached, so
 /// a slow gateway is probed again on its next request, and while it runs it
@@ -92,6 +97,8 @@ enum Status {
 pub(crate) enum Unavailable {
     /// Every probe slot is taken.
     TooManyProbes,
+    /// The client already has as many probes in flight as one client may.
+    TooManyClientProbes,
     /// The gateway did not answer its probe within `PROBE_TIMEOUT`.
     TimedOut,
     /// The probe repeatedly ended without a result.
@@ -109,6 +116,7 @@ impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::TooManyProbes => "too many probes in flight",
+            Self::TooManyClientProbes => "too many probes in flight for this client",
             Self::TimedOut => "gateway did not answer its probe in time",
             Self::ProbeFailed => "probe ended without a result",
         })
@@ -167,6 +175,67 @@ pub(crate) struct Prober {
     ttl_config: TTLConfig,
     client: super::HttpClient,
     purposes: AllowedPurposes,
+    probes_by_client: ClientProbes,
+}
+
+/// How many probes each client has in flight.
+#[derive(Debug, Clone, Default)]
+struct ClientProbes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+impl ClientProbes {
+    /// The key a client's probes are counted under, or `None` if its address
+    /// does not identify one client.
+    ///
+    /// An IPv6 client usually controls a whole /64, so all of its addresses
+    /// count as one client. A peer on a loopback or private address is most
+    /// likely a reverse proxy or container gateway that every client's
+    /// connection passes through, and limiting it would limit the whole
+    /// relay to a client's share of probes.
+    fn key(ip: IpAddr) -> Option<IpAddr> {
+        if !super::address::is_public(ip) {
+            return None;
+        }
+        Some(match ip {
+            IpAddr::V4(_) => ip,
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+            },
+        })
+    }
+
+    /// Count a probe under `key`, unless it already has
+    /// `MAX_PROBES_PER_CLIENT` in flight. The probe counts until the
+    /// returned slot is dropped.
+    fn acquire(&self, key: IpAddr) -> Option<ClientProbeSlot> {
+        let mut counts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(key).or_default();
+        if *count >= MAX_PROBES_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        Some(ClientProbeSlot { probes: self.clone(), key })
+    }
+}
+
+/// One client's probe in flight, released on drop, including when the probe
+/// task panics.
+#[derive(Debug)]
+struct ClientProbeSlot {
+    probes: ClientProbes,
+    key: IpAddr,
+}
+
+impl Drop for ClientProbeSlot {
+    fn drop(&mut self) {
+        let mut counts = self.probes.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Cached gateway policies.
@@ -365,6 +434,7 @@ impl Prober {
             ttl_config: TTLConfig::default(),
             client: client.with_connect_timeout(PROBE_CONNECT_TIMEOUT),
             purposes,
+            probes_by_client: ClientProbes::default(),
         }
     }
 
@@ -375,12 +445,27 @@ impl Prober {
         locked_map.insert_pinned(url, Policy::always_opted_in())
     }
 
-    /// Check whether a gateway is allowed. If the policy is not known,
-    /// the gateway will be probed.
-    ///
-    /// Fails if too many probes are in flight, if the gateway did not answer
-    /// its probe in time, or if the probe repeatedly ended without a result.
+    /// [`Self::check_opt_in_for`] a request whose client address is not
+    /// known, so only the relay-wide probe limit applies.
+    #[cfg(test)]
     pub(crate) async fn check_opt_in(&self, url: &GatewayUri) -> Result<Policy, Unavailable> {
+        self.check_opt_in_for(url, None).await
+    }
+
+    /// Check whether a gateway is allowed, for a request from `client`. If
+    /// the policy is not known, the gateway will be probed.
+    ///
+    /// Fails if too many probes are in flight, in total or for `client`, if
+    /// the gateway did not answer its probe in time, or if the probe
+    /// repeatedly ended without a result. Without a client address, or with
+    /// one that does not identify a single client (see
+    /// [`ClientProbes::key`]), only the relay-wide limit applies.
+    pub(crate) async fn check_opt_in_for(
+        &self,
+        url: &GatewayUri,
+        client: Option<IpAddr>,
+    ) -> Result<Policy, Unavailable> {
+        let client = client.and_then(ClientProbes::key);
         for _ in 0..MAX_PROBE_ATTEMPTS {
             let inflight = {
                 let mut locked_map = self.gateways.write().await;
@@ -391,9 +476,17 @@ impl Prober {
                     None => {
                         // Only actually query the url if this is the first
                         // lookup and few enough probes are in flight
+                        let slot = match client {
+                            Some(ip) => Some(
+                                self.probes_by_client
+                                    .acquire(ip)
+                                    .ok_or(Unavailable::TooManyClientProbes)?,
+                            ),
+                            None => None,
+                        };
                         let sender =
                             locked_map.allocate_in_flight(url).ok_or(Unavailable::TooManyProbes)?;
-                        Err(sender)
+                        Err((sender, slot))
                     }
                 }
             };
@@ -405,7 +498,8 @@ impl Prober {
                 // The probe runs in its own task so that cancelling this
                 // request cannot leave the in-flight entry behind. A join
                 // error means that task panicked.
-                Err(sender) => tokio::spawn(self.probe_and_record(url.clone(), sender)).await.ok(),
+                Err((sender, slot)) =>
+                    tokio::spawn(self.probe_and_record(url.clone(), sender, slot)).await.ok(),
             };
 
             match result {
@@ -419,10 +513,12 @@ impl Prober {
     }
 
     /// Probe `url`, record the result, and pass it to any waiting requests.
+    /// `slot` counts the probe against its client until the probe ends.
     fn probe_and_record(
         &self,
         url: GatewayUri,
         sender: oneshot::Sender<ProbeResult>,
+        slot: Option<ClientProbeSlot>,
     ) -> impl std::future::Future<Output = ProbeResult> + Send + 'static {
         let gateways = self.gateways.clone();
         let client = self.client.clone();
@@ -441,6 +537,7 @@ impl Prober {
                     None => gateways.remove_in_flight(&url),
                 }
             }
+            drop(slot);
             _ = sender.send(result);
 
             result
@@ -1407,6 +1504,108 @@ mod tests {
         drop((listener, queued));
     }
 
+    /// Starts a gateway that accepts connections and never answers, and
+    /// returns its URL. The gateway stops when the test's runtime does.
+    async fn silent_gateway() -> GatewayUri {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            GatewayUri::from_str(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        url
+    }
+
+    /// One client naming gateways that never answer cannot take every probe
+    /// slot: past its own limit it is refused, and other clients' gateways
+    /// are still probed.
+    #[tokio::test]
+    async fn test_one_client_cannot_take_every_probe_slot() {
+        let attacker: IpAddr = "8.8.8.8".parse().unwrap();
+        let other: IpAddr = "1.1.1.1".parse().unwrap();
+        let prober = Arc::new(Prober::default());
+        prober.gateways.write().await.max_in_flight = MAX_PROBES_PER_CLIENT + 1;
+
+        for _ in 0..MAX_PROBES_PER_CLIENT {
+            let gateway = silent_gateway().await;
+            let prober = prober.clone();
+            tokio::spawn(async move { prober.check_opt_in_for(&gateway, Some(attacker)).await });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(prober.gateways.write().await.in_flight_len(), MAX_PROBES_PER_CLIENT);
+
+        let refused = prober.check_opt_in_for(&silent_gateway().await, Some(attacker)).await;
+        assert_eq!(refused, Err(Unavailable::TooManyClientProbes));
+
+        let mut server = Server::new_async().await;
+        let _opt_in = server
+            .mock("GET", RFC_9540_GATEWAY_PATH)
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_header(hyper::header::CONTENT_TYPE.as_str(), ALLOWED_PURPOSES_CONTENT_TYPE)
+            .with_body(BIP77_OPT_IN_RESPONSE)
+            .create_async()
+            .await;
+        let good = GatewayUri::from_str(&server.url()).unwrap();
+        let policy = prober
+            .check_opt_in_for(&good, Some(other))
+            .await
+            .expect("another client's gateway must still be probed");
+        assert!(policy.opted_in());
+    }
+
+    /// A client's probes count against it only while they run, and a
+    /// request that joins a probe already in flight does not count.
+    #[tokio::test(start_paused = true)]
+    async fn test_client_probe_slots_are_released() {
+        let client: IpAddr = "8.8.8.8".parse().unwrap();
+        let prober = Arc::new(Prober::default());
+        let gateways: Vec<_> =
+            futures::future::join_all((0..MAX_PROBES_PER_CLIENT).map(|_| silent_gateway())).await;
+
+        let joined = gateways.iter().map(|g| prober.check_opt_in_for(g, Some(client)));
+        let joining = gateways.iter().map(|g| prober.check_opt_in_for(g, Some(client)));
+        let results = futures::future::join_all(joined.chain(joining)).await;
+        assert!(
+            results.iter().all(|r| *r == Err(Unavailable::TimedOut)),
+            "requests joining a probe in flight must not be refused: {results:?}"
+        );
+        assert!(prober.probes_by_client.0.lock().unwrap().is_empty(), "slots must be released");
+
+        let again = prober.check_opt_in_for(&gateways[0], Some(client)).await;
+        assert_eq!(again, Err(Unavailable::TimedOut), "the client may probe again");
+    }
+
+    /// Without a client address, or behind a proxy on a loopback or private
+    /// address, only the relay-wide limit applies.
+    #[tokio::test]
+    async fn test_requests_without_a_client_address_share_the_global_limit() {
+        for client in [None, Some("127.0.0.1"), Some("::1"), Some("172.17.0.1"), Some("10.0.0.2")] {
+            let client: Option<IpAddr> = client.map(|ip| ip.parse().unwrap());
+            let prober = Arc::new(Prober::default());
+            prober.gateways.write().await.max_in_flight = MAX_PROBES_PER_CLIENT + 1;
+            for _ in 0..=MAX_PROBES_PER_CLIENT {
+                let gateway = silent_gateway().await;
+                let prober = prober.clone();
+                tokio::spawn(async move { prober.check_opt_in_for(&gateway, client).await });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let refused = prober.check_opt_in_for(&silent_gateway().await, client).await;
+            assert_eq!(refused, Err(Unavailable::TooManyProbes), "client {client:?}");
+        }
+    }
+
+    #[test]
+    fn test_ipv6_clients_are_counted_per_64() {
+        let key = |ip: &str| ClientProbes::key(ip.parse().unwrap()).expect("public address");
+        assert_eq!(key("2a00:1:2:3::1"), key("2a00:1:2:3:ffff::9"));
+        assert_ne!(key("2a00:1:2:3::1"), key("2a00:1:2:4::1"));
+        assert_eq!(key("::ffff:8.8.8.8"), key("8.8.8.8"));
+        assert_ne!(key("8.8.8.8"), key("8.8.4.4"));
+    }
+
     /// Probes that time out must not empty a full cache, as they would if
     /// each one evicted an entry before expiring itself.
     #[tokio::test(start_paused = true)]
@@ -1443,8 +1642,12 @@ mod tests {
 
     #[test]
     fn test_unavailable_advertises_nonzero_retry() {
-        for reason in [Unavailable::TooManyProbes, Unavailable::TimedOut, Unavailable::ProbeFailed]
-        {
+        for reason in [
+            Unavailable::TooManyProbes,
+            Unavailable::TooManyClientProbes,
+            Unavailable::TimedOut,
+            Unavailable::ProbeFailed,
+        ] {
             assert!(!reason.retry_after().is_zero(), "{reason} must not advertise Retry-After: 0");
         }
     }

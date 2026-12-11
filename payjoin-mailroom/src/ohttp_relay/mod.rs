@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use gateway_prober::OptIn;
 pub(crate) use gateway_prober::Prober;
 pub use gateway_prober::{AllowedPurposes, InvalidPurpose};
 pub use gateway_uri::GatewayUri;
@@ -264,28 +265,31 @@ async fn parse_gateway_uri(
     }
     .ok_or_else(|| Error::BadRequest("Invalid gateway".to_string()))?;
 
-    let policy = match config.prober.check_opt_in(&gateway_uri).await {
-        Some(policy) => Ok(policy),
-        None => {
-            let retry_after = config.prober.unavailable_for().await;
+    let policy = config.prober.check_opt_in(&gateway_uri).await.map_err(|reason| {
+        let retry_after = reason.retry_after();
+        tracing::warn!(
+            gateway = ?gateway_uri,
+            %reason,
+            retry_after_secs = retry_after.as_secs(),
+            "relay unavailable: could not determine gateway opt-in"
+        );
+        Error::Unavailable(retry_after)
+    })?;
+
+    match policy.opt_in {
+        OptIn::Yes => Ok(gateway_uri),
+        // TODO Cache-Control header for error based on policy.expires
+        // is not found the right error? maybe forbidden?
+        OptIn::No => Err(Error::NotFound),
+        OptIn::Unknown => {
+            let retry_after = policy.retry_after();
             tracing::warn!(
                 gateway = ?gateway_uri,
                 retry_after_secs = retry_after.as_secs(),
-                "relay unavailable: could not probe gateway (too many probes in flight, or probe failed)"
+                "relay unavailable: gateway could not be asked whether it opts in"
             );
             Err(Error::Unavailable(retry_after))
         }
-    }?;
-
-    if policy.opted_in {
-        Ok(gateway_uri)
-    } else {
-        // TODO Cache-Control header for error based on policy.expires
-        // is not found the right error? maybe forbidden or bad gateway?
-        // prober policy judgement can be an enum instead of a bool to
-        // distinguish 4xx vs. 5xx failures, 4xx being an explicit opt out and
-        // 5xx for IO errors etc
-        Err(Error::NotFound)
     }
 }
 
@@ -466,6 +470,50 @@ mod tests {
         // gateway, or the client's request headers.
         assert!(!log.contains("KnownGateways"), "relay state must not be logged: {log}");
         assert!(!log.contains("message/ohttp-req"), "request headers must not be logged: {log}");
+    }
+
+    /// A gateway that refuses its probe is reported as not found, while one
+    /// that answers it with an error is reported as unavailable, passing on
+    /// when to retry, so clients can tell a refusal from a transient failure.
+    #[tokio::test]
+    async fn gateway_probe_errors_are_passed_to_clients() {
+        for (probe_status, probe_retry_after, want_status, want_retry_after) in [
+            (404, None, hyper::StatusCode::NOT_FOUND, None),
+            (429, Some("120"), hyper::StatusCode::SERVICE_UNAVAILABLE, Some("120")),
+            (503, Some("30"), hyper::StatusCode::SERVICE_UNAVAILABLE, Some("30")),
+            (500, None, hyper::StatusCode::SERVICE_UNAVAILABLE, Some("5")),
+        ] {
+            let mut gateway = mockito::Server::new_async().await;
+            let mut probe = gateway
+                .mock("GET", "/.well-known/ohttp-gateway")
+                .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+                .with_status(probe_status);
+            if let Some(retry_after) = probe_retry_after {
+                probe = probe.with_header("Retry-After", retry_after);
+            }
+            let probe = probe.create_async().await;
+            let gateway = GatewayUri::from_str(&gateway.url()).expect("valid gateway");
+
+            let config = RelayConfig::new_with_default_client(
+                GatewayUri::from_static(DEFAULT_GATEWAY),
+                SentinelTag::new([0; 32]),
+                MetricsService::new(None),
+                AllowedPurposes::default(),
+            );
+            let req = Request::post(format!("/{}", gateway.to_uri()))
+                .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+                .body(full(vec![0u8; 8]))
+                .unwrap();
+            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            probe.assert_async().await;
+
+            assert_eq!(res.status(), want_status, "gateway answered its probe {probe_status}");
+            assert_eq!(
+                res.headers().get(hyper::header::RETRY_AFTER).map(|v| v.to_str().unwrap()),
+                want_retry_after,
+                "gateway answered its probe {probe_status}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,26 +25,83 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many times `check_opt_in` retries after finding an abandoned probe.
 const MAX_PROBE_ATTEMPTS: usize = 2;
 
+/// What a probe learned about a gateway's opt-in.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(crate) enum OptIn {
+    /// The gateway lists one of the relay's purposes.
+    Yes,
+    /// The gateway answered without opting in.
+    No,
+    /// The gateway could not be reached, or answered with an error such as
+    /// 429 or 503, so whether it opts in is not known until the policy
+    /// expires.
+    Unknown,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub(crate) struct Policy {
-    pub(crate) opted_in: bool,
+    pub(crate) opt_in: OptIn,
     pub(crate) expires: Instant,
 }
 
 impl Policy {
-    fn always(opted_in: bool) -> Self {
+    fn always_opted_in() -> Self {
         // Rationale for thirty years is same as tokio's Instant::far_future,
         // this value is portable and will not overflow for foreseeable future
         const THIRTY_YEARS: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
         let expires = Instant::now() + THIRTY_YEARS;
-        Self { opted_in, expires }
+        Self { opt_in: OptIn::Yes, expires }
+    }
+
+    pub(crate) fn opted_in(&self) -> bool { self.opt_in == OptIn::Yes }
+
+    /// How long a client should wait before asking again: the time left
+    /// until the gateway is probed again, rounded up to whole seconds and at
+    /// least one second.
+    pub(crate) fn retry_after(&self) -> Duration {
+        let left = self.expires.saturating_duration_since(Instant::now());
+        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        Duration::from_secs(secs.max(1))
     }
 }
 
+/// The result of a probe passed to requests waiting on it: `None` if the
+/// gateway did not answer within `PROBE_TIMEOUT`.
+type ProbeResult = Option<Policy>;
+
 #[derive(Debug)]
 enum Status {
-    InFlight(future::Shared<oneshot::Receiver<Policy>>),
+    InFlight(future::Shared<oneshot::Receiver<ProbeResult>>),
     Known(Policy),
+}
+
+/// Why a gateway's policy could not be determined, so the relay cannot yet
+/// tell whether to forward to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// Every probe slot is taken.
+    TooManyProbes,
+    /// The gateway did not answer its probe within `PROBE_TIMEOUT`.
+    TimedOut,
+    /// The probe repeatedly ended without a result.
+    ProbeFailed,
+}
+
+impl Unavailable {
+    /// How long a client should wait before retrying. In-flight probes
+    /// resolve within `PROBE_TIMEOUT`, and a gateway that just timed out is
+    /// not worth probing again sooner.
+    pub(crate) fn retry_after(self) -> Duration { PROBE_TIMEOUT }
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TooManyProbes => "too many probes in flight",
+            Self::TimedOut => "gateway did not answer its probe in time",
+            Self::ProbeFailed => "probe ended without a result",
+        })
+    }
 }
 
 /// The gateway purposes a relay forwards to.
@@ -190,17 +247,6 @@ impl KnownGateways {
         self.in_flight_len() < self.max_in_flight
     }
 
-    /// How long a client should wait before a probe may start, zero if one may
-    /// start now.
-    fn no_capacity_for(&mut self) -> Duration {
-        if self.has_capacity() {
-            return Duration::ZERO;
-        }
-
-        // In-flight probes resolve within PROBE_TIMEOUT.
-        PROBE_TIMEOUT
-    }
-
     /// Remove `url` if it is an in-flight entry whose probe ended without
     /// reporting a result, so it can be probed again.
     fn remove_abandoned(&mut self, url: &GatewayUri) {
@@ -211,7 +257,7 @@ impl KnownGateways {
         }
     }
 
-    fn allocate_in_flight(&mut self, uri: &GatewayUri) -> Option<oneshot::Sender<Policy>> {
+    fn allocate_in_flight(&mut self, uri: &GatewayUri) -> Option<oneshot::Sender<ProbeResult>> {
         if !self.has_capacity() {
             return None;
         }
@@ -220,7 +266,7 @@ impl KnownGateways {
             return None;
         }
 
-        let (sender, receiver) = oneshot::channel::<Policy>();
+        let (sender, receiver) = oneshot::channel::<ProbeResult>();
         _ = self.by_url.insert(uri.clone(), Status::InFlight(receiver.shared()));
 
         Some(sender)
@@ -276,7 +322,7 @@ impl KnownGateways {
 
         _ = self.by_url.insert(url.clone(), Status::Known(policy));
         let entry = HeapEntry { expires: policy.expires, key: url.clone() };
-        if policy.opted_in {
+        if policy.opted_in() {
             self.opted_in_by_expiry.push(entry);
         } else {
             self.opted_out_by_expiry.push(entry);
@@ -310,32 +356,33 @@ impl Prober {
     /// is already known.
     pub(crate) async fn assert_opt_in(&self, url: &GatewayUri) -> Option<()> {
         let mut locked_map = self.gateways.write().await;
-        locked_map.insert_pinned(url, Policy::always(true))
+        locked_map.insert_pinned(url, Policy::always_opted_in())
     }
 
     /// Check whether a gateway is allowed. If the policy is not known,
     /// the gateway will be probed.
     ///
-    /// Returns `None` if too many probes are in flight, or if the probe
-    /// repeatedly ended without a result.
-    pub(crate) async fn check_opt_in(&self, url: &GatewayUri) -> Option<Policy> {
+    /// Fails if too many probes are in flight, if the gateway did not answer
+    /// its probe in time, or if the probe repeatedly ended without a result.
+    pub(crate) async fn check_opt_in(&self, url: &GatewayUri) -> Result<Policy, Unavailable> {
         for _ in 0..MAX_PROBE_ATTEMPTS {
             let inflight = {
                 let mut locked_map = self.gateways.write().await;
                 locked_map.remove_abandoned(url);
                 match locked_map.get(url) {
-                    Some(Status::Known(policy)) => return Some(*policy),
+                    Some(Status::Known(policy)) => return Ok(*policy),
                     Some(Status::InFlight(receiver)) => Ok(receiver.clone()),
                     None => {
                         // Only actually query the url if this is the first
                         // lookup and few enough probes are in flight
-                        let sender = locked_map.allocate_in_flight(url)?;
+                        let sender =
+                            locked_map.allocate_in_flight(url).ok_or(Unavailable::TooManyProbes)?;
                         Err(sender)
                     }
                 }
             };
 
-            let policy = match inflight {
+            let result = match inflight {
                 // An error means the probe ended without sending a result;
                 // the entry is removed and the gateway probed again.
                 Ok(receiver) => receiver.await.ok(),
@@ -345,32 +392,42 @@ impl Prober {
                 Err(sender) => tokio::spawn(self.probe_and_record(url.clone(), sender)).await.ok(),
             };
 
-            if policy.is_some() {
-                return policy;
+            match result {
+                Some(Some(policy)) => return Ok(policy),
+                Some(None) => return Err(Unavailable::TimedOut),
+                None => {}
             }
         }
 
-        None
+        Err(Unavailable::ProbeFailed)
     }
 
     /// Probe `url`, record the result, and pass it to any waiting requests.
     fn probe_and_record(
         &self,
         url: GatewayUri,
-        sender: oneshot::Sender<Policy>,
-    ) -> impl std::future::Future<Output = Policy> + Send + 'static {
+        sender: oneshot::Sender<ProbeResult>,
+    ) -> impl std::future::Future<Output = ProbeResult> + Send + 'static {
         let gateways = self.gateways.clone();
         let client = self.client.clone();
         let ttls = self.ttl_config.clone();
         let purposes = self.purposes.clone();
 
         async move {
-            let policy = Self::probe_within_timeout(&client, &ttls, &purposes, &url).await;
+            let result = Self::probe_within_timeout(&client, &ttls, &purposes, &url).await;
 
-            gateways.write().await.insert(&url, policy);
-            _ = sender.send(policy);
+            {
+                let mut gateways = gateways.write().await;
+                match result {
+                    Some(policy) => _ = gateways.insert(&url, policy),
+                    // Nothing was learned, so nothing is cached and the next
+                    // request probes again.
+                    None => gateways.remove_in_flight(&url),
+                }
+            }
+            _ = sender.send(result);
 
-            policy
+            result
         }
     }
 
@@ -386,30 +443,46 @@ impl Prober {
         let purposes = self.purposes.clone();
 
         async move {
-            let opted_in =
-                Self::probe_within_timeout(&client, &ttls, &purposes, &url).await.opted_in;
-            if !opted_in {
-                tracing::warn!(
-                    gateway = ?url,
-                    "pinned gateway does not opt in; the relay forwards to it anyway"
-                );
+            match Self::probe_within_timeout(&client, &ttls, &purposes, &url).await {
+                Some(Policy { opt_in: OptIn::Yes, .. }) => true,
+                Some(Policy { opt_in: OptIn::No, .. }) => {
+                    tracing::warn!(
+                        gateway = ?url,
+                        "pinned gateway does not opt in; the relay forwards to it anyway"
+                    );
+                    false
+                }
+                Some(Policy { opt_in: OptIn::Unknown, .. }) => {
+                    tracing::warn!(
+                        gateway = ?url,
+                        "pinned gateway could not be asked whether it opts in; \
+                         the relay forwards to it anyway"
+                    );
+                    false
+                }
+                None => {
+                    tracing::warn!(
+                        gateway = ?url,
+                        "pinned gateway did not answer its opt-in probe in time; \
+                         the relay forwards to it anyway"
+                    );
+                    false
+                }
             }
-            opted_in
         }
     }
 
-    /// [`Self::probe`], treating a probe that takes longer than
-    /// `PROBE_TIMEOUT` like a TCP timeout.
+    /// [`Self::probe`], or `None` if it takes longer than `PROBE_TIMEOUT`.
+    ///
+    /// A timeout says nothing about the gateway's opt-in, so it is not
+    /// reported as a refusal: the relay answers `503` and the client retries.
     async fn probe_within_timeout(
         client: &super::HttpClient,
         ttls: &TTLConfig,
         purposes: &AllowedPurposes,
         url: &GatewayUri,
-    ) -> Policy {
-        match tokio::time::timeout(PROBE_TIMEOUT, Self::probe(client, ttls, purposes, url)).await {
-            Ok(policy) => policy,
-            Err(_) => Policy { opted_in: false, expires: Instant::now() + ttls.timedout },
-        }
+    ) -> ProbeResult {
+        tokio::time::timeout(PROBE_TIMEOUT, Self::probe(client, ttls, purposes, url)).await.ok()
     }
 
     async fn is_explicit_opt_in(
@@ -474,60 +547,41 @@ impl Prober {
 
         let mut res = client.request(req).await;
 
-        // opt-in is tracked via a separate mutable variable since it only
-        // occurs in the first sub-branch of this large conditional, which is
-        // largely concerned with determining the TTL
-        let mut opted_in = false;
-
-        let ttl = match &mut res {
+        // A gateway that answers, other than with 429 or a 5xx, has said
+        // whether it opts in. Errors leave that unknown, so clients are told
+        // to retry rather than that the gateway refuses them.
+        let (opt_in, ttl) = match &mut res {
             Ok(res) => {
                 // TODO handle Cache-Control
                 let status = res.status();
 
                 if status.is_success() {
-                    opted_in = Self::is_explicit_opt_in(res, purposes).await.is_some();
-
-                    if opted_in {
-                        ttls.opt_in
+                    if Self::is_explicit_opt_in(res, purposes).await.is_some() {
+                        (OptIn::Yes, ttls.opt_in)
                     } else {
-                        ttls.http_2xx
+                        (OptIn::No, ttls.http_2xx)
                     }
                 } else if status == hyper::StatusCode::GATEWAY_TIMEOUT {
-                    ttls.http_504_gateway_timeout
+                    (OptIn::Unknown, ttls.http_504_gateway_timeout)
                 } else if status == hyper::StatusCode::TOO_MANY_REQUESTS {
-                    Self::retry_after_or(res, ttls.http_4xx)
+                    (OptIn::Unknown, Self::retry_after_or(res, ttls.http_4xx))
                 } else if status.is_client_error() {
-                    ttls.http_4xx
+                    (OptIn::No, ttls.http_4xx)
                 } else if status == hyper::StatusCode::SERVICE_UNAVAILABLE {
-                    Self::retry_after_or(res, ttls.http_5xx)
+                    (OptIn::Unknown, Self::retry_after_or(res, ttls.http_5xx))
                 } else if status.is_server_error() {
-                    ttls.http_5xx
+                    (OptIn::Unknown, ttls.http_5xx)
                 } else {
-                    ttls.default
+                    (OptIn::No, ttls.default)
                 }
             }
-            Err(err) => {
-                if let Some(io_error) =
-                    err.source().and_then(|source| source.downcast_ref::<std::io::Error>())
-                {
-                    match io_error.kind() {
-                        ErrorKind::NotFound => ttls.dns,
-                        ErrorKind::TimedOut => ttls.timedout,
-                        ErrorKind::ConnectionReset => ttls.reset_by_peer,
-                        _ => ttls.default,
-                    }
-                } else {
-                    ttls.default
-                }
-            }
+            // DNS failures, refused or reset connections and TCP timeouts are
+            // not told apart: hyper-util wraps them so that a DNS failure has
+            // no distinct io::ErrorKind, and all are equally transient.
+            Err(_) => (OptIn::Unknown, ttls.connect_error),
         };
 
-        Policy { opted_in, expires: Instant::now() + ttl }
-    }
-
-    pub(crate) async fn unavailable_for(&self) -> Duration {
-        let mut locked_map = self.gateways.write().await;
-        locked_map.no_capacity_for()
+        Policy { opt_in, expires: Instant::now() + ttl }
     }
 }
 
@@ -571,22 +625,20 @@ struct TTLConfig {
     /// SHORT.
     http_5xx: Duration,
 
-    // io errors, should be ephemeral
-    ///  TTL for host not found. Defaults to NONE assuming host name resolution and/or DNS resolver cache negative results.
-    dns: Duration,
-    ///  TTL for reset by peer errors. Defaults to NONE as that is transient.
-    reset_by_peer: Duration,
-    ///  TTL for tcp timeout. Defaults to NONE as that is transient.
-    timedout: Duration,
+    /// Any error reaching the gateway, such as a DNS failure or a refused,
+    /// reset or timed out connection. Defaults to SHORT: transient, but
+    /// cached so an unreachable host is not probed on every request.
+    connect_error: Duration,
 
-    /// For other errors, default to SHORT enforce rudimentary rate limiting
+    /// Any other response, such as a redirect. Defaults to SHORT.
     default: Duration,
 }
 
-/// Different probing results/conditions and the time to live when caching that
-/// information.
 /// Maximum TTL allowed from a server-supplied Retry-After header.
 const MAX_RETRY_AFTER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Different probing results/conditions and the time to live when caching that
+/// information.
 impl Default for TTLConfig {
     fn default() -> Self {
         /// A week
@@ -604,9 +656,7 @@ impl Default for TTLConfig {
             http_4xx: MEDIUM,
             http_504_gateway_timeout: NONE,
             http_5xx: SHORT,
-            dns: NONE,
-            reset_by_peer: NONE,
-            timedout: NONE,
+            connect_error: SHORT,
             default: SHORT,
         }
     }
@@ -635,10 +685,9 @@ mod tests {
         let url = GatewayUri::from_static("https://payjo.in");
 
         assert!(db.has_capacity(), "known gateway set should be empty");
-        assert!(db.no_capacity_for().is_zero(), "capacity should be available right now");
         assert!(db.get(&url).is_none(), "mock gateway should not yet be known");
 
-        let policy = Policy { opted_in: true, expires: Instant::now() + TIMESTEP };
+        let policy = Policy { opt_in: OptIn::Yes, expires: Instant::now() + TIMESTEP };
 
         assert!(db.insert(&url, policy).is_some(), "insertion of gateway policy should succeed");
         if let Some(Status::Known(got)) = db.get(&url) {
@@ -653,7 +702,7 @@ mod tests {
             "allocating inflight future for known gateway should fail"
         );
         assert!(
-            db.insert(&url, Policy { opted_in: false, expires: Instant::now() + TIMESTEP })
+            db.insert(&url, Policy { opt_in: OptIn::No, expires: Instant::now() + TIMESTEP })
                 .is_none(),
             "inserting a duplicate policy entry should fail"
         );
@@ -673,7 +722,7 @@ mod tests {
 
         // Expired results are not cached
         assert!(
-            db.insert(&url, Policy { opted_in: false, expires: Instant::now() }).is_none(),
+            db.insert(&url, Policy { opt_in: OptIn::No, expires: Instant::now() }).is_none(),
             "inserting an expired entry should be refused"
         );
         assert!(db.get(&url).is_none(), "an expired entry should not be cached");
@@ -685,17 +734,17 @@ mod tests {
         if let Some(Status::InFlight(got)) = db.get(&url) {
             assert!(got.peek().is_none(), "inflight entry future should still be pending");
 
-            inflight.send(policy).expect("oneshot channel should accept a value");
+            inflight.send(Some(policy)).expect("oneshot channel should accept a value");
 
             assert_eq!(
                 got.clone().await.expect("inflight future should have been resolved"),
-                policy
+                Some(policy)
             );
         } else {
             panic!("inflight entry should be retrievable");
         }
         assert!(
-            db.insert(&url, Policy { opted_in: true, expires: Instant::now() + TIMESTEP })
+            db.insert(&url, Policy { opt_in: OptIn::Yes, expires: Instant::now() + TIMESTEP })
                 .is_some(),
             "inserting known entry to overwrite inflight one should succeed"
         );
@@ -713,14 +762,14 @@ mod tests {
         let opted_out_c = GatewayUri::from_static("https://c.example");
 
         // Expires first, but is opted in, so is evicted last
-        db.insert(&opted_in, Policy { opted_in: true, expires: later(1) }).unwrap();
-        db.insert(&opted_out_a, Policy { opted_in: false, expires: later(3) }).unwrap();
-        db.insert(&opted_out_b, Policy { opted_in: false, expires: later(2) }).unwrap();
+        db.insert(&opted_in, Policy { opt_in: OptIn::Yes, expires: later(1) }).unwrap();
+        db.insert(&opted_out_a, Policy { opt_in: OptIn::No, expires: later(3) }).unwrap();
+        db.insert(&opted_out_b, Policy { opt_in: OptIn::No, expires: later(2) }).unwrap();
         assert!(db.get(&opted_in).is_some(), "an opted-in entry should outlast opted-out ones");
         assert!(db.get(&opted_out_b).is_some(), "the newest entry should be cached");
         assert!(db.get(&opted_out_a).is_none(), "an opted-out entry should have been evicted");
 
-        db.insert(&opted_out_c, Policy { opted_in: false, expires: later(3) }).unwrap();
+        db.insert(&opted_out_c, Policy { opt_in: OptIn::No, expires: later(3) }).unwrap();
         assert!(db.get(&opted_in).is_some(), "an opted-in entry should outlast opted-out ones");
         assert!(db.get(&opted_out_b).is_none(), "the earliest expiring entry should be evicted");
         assert!(db.get(&opted_out_c).is_some());
@@ -728,9 +777,9 @@ mod tests {
         // With only opted-in entries left, those are evicted too
         let opted_in_2 = GatewayUri::from_static("https://opted-in-2.example");
         let opted_in_3 = GatewayUri::from_static("https://opted-in-3.example");
-        db.insert(&opted_in_2, Policy { opted_in: true, expires: later(5) }).unwrap();
+        db.insert(&opted_in_2, Policy { opt_in: OptIn::Yes, expires: later(5) }).unwrap();
         assert!(db.get(&opted_out_c).is_none());
-        db.insert(&opted_in_3, Policy { opted_in: true, expires: later(5) }).unwrap();
+        db.insert(&opted_in_3, Policy { opt_in: OptIn::Yes, expires: later(5) }).unwrap();
         assert!(db.get(&opted_in).is_none(), "the earliest expiring opt-in should be evicted");
         assert!(db.get(&opted_in_2).is_some());
         assert!(db.get(&opted_in_3).is_some());
@@ -745,11 +794,12 @@ mod tests {
         let cached = GatewayUri::from_static("https://cached.example");
         let timed_out = GatewayUri::from_static("https://timed-out.example");
 
-        db.insert(&cached, Policy { opted_in: true, expires: Instant::now() + TIMESTEP }).unwrap();
+        db.insert(&cached, Policy { opt_in: OptIn::Yes, expires: Instant::now() + TIMESTEP })
+            .unwrap();
         let _sender = db.allocate_in_flight(&timed_out).expect("probe should start");
 
         assert!(db
-            .insert(&timed_out, Policy { opted_in: false, expires: Instant::now() })
+            .insert(&timed_out, Policy { opt_in: OptIn::No, expires: Instant::now() })
             .is_none());
         assert!(db.get(&cached).is_some(), "the cached entry should not be evicted");
         assert!(db.get(&timed_out).is_none(), "the expired result should not be cached");
@@ -760,12 +810,13 @@ mod tests {
     async fn test_pinned_gateways_are_never_evicted() {
         let mut db = KnownGateways { capacity: 1, ..Default::default() };
         let pinned = GatewayUri::from_static("https://payjo.in");
-        db.insert_pinned(&pinned, Policy::always(true)).unwrap();
-        assert!(db.insert_pinned(&pinned, Policy::always(true)).is_none());
+        db.insert_pinned(&pinned, Policy::always_opted_in()).unwrap();
+        assert!(db.insert_pinned(&pinned, Policy::always_opted_in()).is_none());
 
         for host in ["https://a.example", "https://b.example", "https://c.example"] {
             let url = GatewayUri::from_str(host).unwrap();
-            db.insert(&url, Policy { opted_in: true, expires: Instant::now() + TIMESTEP }).unwrap();
+            db.insert(&url, Policy { opt_in: OptIn::Yes, expires: Instant::now() + TIMESTEP })
+                .unwrap();
             assert!(db.get(&url).is_some(), "pinned entries should not use up capacity");
         }
         assert!(db.get(&pinned).is_some(), "pinned entry should never be evicted");
@@ -789,12 +840,10 @@ mod tests {
         };
 
         let policy = prober.check_opt_in(&pinned).await.expect("pinned gateway must be answered");
-        assert!(policy.opted_in);
-        assert!(
-            prober
-                .check_opt_in(&GatewayUri::from_static("https://unknown.example"))
-                .await
-                .is_none(),
+        assert!(policy.opted_in());
+        assert_eq!(
+            prober.check_opt_in(&GatewayUri::from_static("https://unknown.example")).await,
+            Err(Unavailable::TooManyProbes),
             "an unknown gateway should be refused while every slot is taken"
         );
     }
@@ -836,10 +885,9 @@ mod tests {
         let _sender_b = db.allocate_in_flight(&b).expect("second probe should start");
         assert!(db.allocate_in_flight(&c).is_none(), "third probe should be refused");
         assert!(!db.has_capacity());
-        assert_eq!(db.no_capacity_for(), PROBE_TIMEOUT);
 
-        let policy = Policy { opted_in: false, expires: Instant::now() + TIMESTEP };
-        _ = sender_a.send(policy);
+        let policy = Policy { opt_in: OptIn::No, expires: Instant::now() + TIMESTEP };
+        _ = sender_a.send(Some(policy));
         db.insert(&a, policy).unwrap();
         assert!(db.has_capacity(), "a finished probe should free a slot");
         assert!(db.allocate_in_flight(&c).is_some(), "third probe should now start");
@@ -866,7 +914,7 @@ mod tests {
         for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "127.0.0.2", "127.1"] {
             let url = GatewayUri::from_str(&format!("http://{host}:{junk_port}")).unwrap();
             let status = prober.check_opt_in(&url).await.expect("junk probe must not be refused");
-            assert!(!status.opted_in);
+            assert!(!status.opted_in());
         }
         assert_eq!(prober.gateways.read().await.known_len(), 3, "cache should be bounded");
 
@@ -881,7 +929,7 @@ mod tests {
             .await;
 
         let status = prober.check_opt_in(&url).await.expect("a full cache must not refuse probes");
-        assert!(status.opted_in);
+        assert!(status.opted_in());
         mock_opt_in.assert_async().await;
     }
 
@@ -902,13 +950,13 @@ mod tests {
 
         // test happy path
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
-        assert!(status.opted_in, "mock gateway opt-in should have been detected");
+        assert!(status.opted_in(), "mock gateway opt-in should have been detected");
         mock_opt_in.assert();
         drop(mock_opt_in);
 
         // test cached result, mockit server will cause failure if another GET query is sent
         let status = prober.check_opt_in(&url).await.expect("second probe must succeed");
-        assert!(status.opted_in, "gateway opt-in should be cached");
+        assert!(status.opted_in(), "gateway opt-in should be cached");
     }
 
     /// An `allowed_purposes` response listing `purposes`.
@@ -935,7 +983,7 @@ mod tests {
             .create();
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock.assert();
-        status.opted_in
+        status.opted_in()
     }
 
     #[tokio::test]
@@ -986,7 +1034,7 @@ mod tests {
 
         // test happy path
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
-        assert!(status.opted_in, "asserted opt-in should be cached");
+        assert!(status.opted_in(), "asserted opt-in should be cached");
     }
 
     #[tokio::test]
@@ -1007,7 +1055,7 @@ mod tests {
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_only_rfc_9540.assert();
         assert!(
-            !status.opted_in,
+            !status.opted_in(),
             "RFC 9540 gateway which doesn't signal should not be considered opted-in"
         );
     }
@@ -1029,7 +1077,7 @@ mod tests {
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_not_found.assert();
-        assert!(!status.opted_in, "non-existent gateway should not be considered opt-in");
+        assert_eq!(status.opt_in, OptIn::No, "a 404 is an answer without an opt-in");
     }
 
     /// A gateway that answers without opting in is probed again after an
@@ -1055,7 +1103,7 @@ mod tests {
             // Probe with the clock running, see test_mock_429_retry_after
             let policy = prober.check_opt_in(&url).await.expect("probing must succeed");
             mock.assert_async().await;
-            assert!(!policy.opted_in, "{status} should not be an opt-in");
+            assert!(!policy.opted_in(), "{status} should not be an opt-in");
 
             tokio::time::pause();
             advance(HOUR - TIMESTEP).await;
@@ -1140,11 +1188,11 @@ mod tests {
 
         mock_delayed.assert();
         assert!(
-            a.expect("probe must succeed").opted_in,
+            a.expect("probe must succeed").opted_in(),
             "first concurrent request should detect opt-in"
         );
         assert!(
-            b.expect("probe must succeed").opted_in,
+            b.expect("probe must succeed").opted_in(),
             "second concurrent request should detect opt-in"
         );
         assert_eq!(*counter.lock().unwrap(), 1, "requests should have been deduplicated");
@@ -1205,7 +1253,7 @@ mod tests {
         }
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
-        assert!(status.opted_in, "the cancelled request's probe should still be used");
+        assert!(status.opted_in(), "the cancelled request's probe should still be used");
         mock_delayed.assert();
         assert_eq!(*counter.lock().unwrap(), 1, "the gateway should be probed only once");
     }
@@ -1235,36 +1283,42 @@ mod tests {
             .create();
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
-        assert!(status.opted_in, "the gateway should be probed again");
+        assert!(status.opted_in(), "the gateway should be probed again");
         mock_opt_in.assert();
     }
 
     /// A gateway that accepts connections but never answers times out instead
-    /// of holding the in-flight entry forever.
+    /// of holding the in-flight entry forever. The timeout is reported as
+    /// unavailable, not as a refusal, to every request waiting on the probe.
     #[tokio::test(start_paused = true)]
     async fn test_unresponsive_gateway_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let _accept = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        });
+        let connections = Arc::new(Mutex::new(0));
+        let _accept = {
+            let connections = connections.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    *connections.lock().unwrap() += 1;
+                    held.push(stream);
+                }
+            })
+        };
 
         let url = GatewayUri::from_str(&format!("http://{addr}")).unwrap();
         let prober = Prober::default();
 
         let start = Instant::now();
-        let status = prober.check_opt_in(&url).await.expect("probing must return a policy");
-        assert!(!status.opted_in, "an unresponsive gateway should not be opted in");
+        let (a, b) = tokio::join!(prober.check_opt_in(&url), prober.check_opt_in(&url));
+        assert_eq!(a, Err(Unavailable::TimedOut), "a timed out probe is not a refusal");
+        assert_eq!(b, Err(Unavailable::TimedOut), "waiting requests share the timeout");
         assert!(start.elapsed() >= PROBE_TIMEOUT, "the probe should wait for the timeout");
+        assert_eq!(*connections.lock().unwrap(), 1, "the gateway should be probed only once");
 
-        advance(EPSILON).await;
-        assert!(
-            prober.gateways.write().await.get(&url).is_none(),
-            "a timed out probe should not stay cached"
-        );
+        let mut gateways = prober.gateways.write().await;
+        assert!(gateways.get(&url).is_none(), "a timed out probe should not stay cached");
+        assert_eq!(gateways.in_flight_len(), 0, "a timed out probe should free its slot");
     }
 
     /// Probes that time out must not empty a full cache, as they would if
@@ -1288,28 +1342,25 @@ mod tests {
             gateways
                 .insert(
                     &cached,
-                    Policy { opted_in: true, expires: Instant::now() + 2 * PROBE_TIMEOUT },
+                    Policy { opt_in: OptIn::Yes, expires: Instant::now() + 2 * PROBE_TIMEOUT },
                 )
                 .unwrap();
         }
 
         let url = GatewayUri::from_str(&format!("http://{addr}")).unwrap();
-        let status = prober.check_opt_in(&url).await.expect("probing must return a policy");
-        assert!(!status.opted_in);
+        assert_eq!(prober.check_opt_in(&url).await, Err(Unavailable::TimedOut));
 
         let mut gateways = prober.gateways.write().await;
         assert!(gateways.get(&cached).is_some(), "a timed out probe should not evict");
         assert_eq!(gateways.in_flight_len(), 0);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_full_of_in_flight_entries_advertises_nonzero_retry() {
-        let mut db = KnownGateways { max_in_flight: 1, ..Default::default() };
-        let _sender = db
-            .allocate_in_flight(&GatewayUri::from_static("https://payjo.in"))
-            .expect("allocating inflight entry should succeed");
-        assert!(!db.has_capacity());
-        assert!(!db.no_capacity_for().is_zero(), "a full map must not advertise Retry-After: 0");
+    #[test]
+    fn test_unavailable_advertises_nonzero_retry() {
+        for reason in [Unavailable::TooManyProbes, Unavailable::TimedOut, Unavailable::ProbeFailed]
+        {
+            assert!(!reason.retry_after().is_zero(), "{reason} must not advertise Retry-After: 0");
+        }
     }
 
     #[test]
@@ -1382,13 +1433,18 @@ mod tests {
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_429.assert_async().await;
-        assert!(!status.opted_in, "rate-limited gateway should not be considered opt-in");
+        assert_eq!(status.opt_in, OptIn::Unknown, "a rate-limited gateway has not answered");
 
         // Advance time by less than Retry-After — should use cached result (no new request)
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(retry_after_secs - 1)).await;
         let status = prober.check_opt_in(&url).await.expect("cached probe must succeed");
-        assert!(!status.opted_in, "result should still be cached before Retry-After expires");
+        assert_eq!(
+            status.opt_in,
+            OptIn::Unknown,
+            "result should still be cached before Retry-After expires"
+        );
+        assert_eq!(status.retry_after(), Duration::from_secs(1), "clients wait out the rest");
 
         // Advance past Retry-After — cache should be expired, new request would be sent
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1421,7 +1477,34 @@ mod tests {
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_503.assert_async().await;
-        assert!(!status.opted_in, "unavailable gateway should not be considered opt-in");
+        assert_eq!(status.opt_in, OptIn::Unknown, "an unavailable gateway has not answered");
+        assert_eq!(
+            status.retry_after(),
+            Duration::from_secs(30),
+            "the gateway's Retry-After is passed on"
+        );
+    }
+
+    /// A gateway that cannot be reached, whether its name does not resolve or
+    /// its port refuses connections, is unknown for a few seconds: clients
+    /// are told to retry, and the host is not probed on every request.
+    #[tokio::test]
+    async fn test_unreachable_gateway_is_unknown_briefly() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = GatewayUri::from_str(&format!("http://{}", closed.local_addr().unwrap()))
+            .expect("valid gateway");
+        drop(closed);
+        // RFC 6761 guarantees .invalid never resolves
+        let unresolvable = GatewayUri::from_static("https://gateway.invalid");
+
+        let prober = Prober::default();
+        let connect_error = TTLConfig::default().connect_error;
+        for url in [refused, unresolvable] {
+            let policy = prober.check_opt_in(&url).await.expect("probing must return a policy");
+            assert_eq!(policy.opt_in, OptIn::Unknown, "{url:?} should be unknown, not refused");
+            assert_eq!(policy.retry_after(), connect_error, "{url:?}");
+            assert!(prober.gateways.write().await.get(&url).is_some(), "{url:?} should be cached");
+        }
     }
 
     #[tokio::test]
@@ -1440,10 +1523,10 @@ mod tests {
 
         let status = prober.check_opt_in(&url).await.expect("probing must succeed");
         mock_429.assert_async().await;
-        assert!(!status.opted_in, "rate-limited gateway without Retry-After should not be opt-in");
+        assert_eq!(status.opt_in, OptIn::Unknown, "a rate-limited gateway has not answered");
 
         // Should be cached — no new request sent
         let status = prober.check_opt_in(&url).await.expect("cached probe must succeed");
-        assert!(!status.opted_in, "result should be cached with default TTL");
+        assert_eq!(status.opt_in, OptIn::Unknown, "result should be cached with default TTL");
     }
 }

@@ -36,8 +36,10 @@
 # matched by scheme, host and port, so list each one as clients name it, such
 # as "https://payjo.in". Other gateways are still probed and forwarded to if
 # they opt in. Each listed gateway is checked once at startup, and a warning
-# logged if it does not opt in.
-# pinned_gateways = ["https://payjo.in"]
+# logged if it does not opt in. README.md lists the public mailrooms to pin
+# and how to set this as one environment variable,
+# PJ_OHTTP_RELAY__PINNED_GATEWAYS, with comma-separated URLs.
+# pinned_gateways = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org"]
 
 # --- Telemetry (requires `telemetry` feature) ---
 # Logs are never exported. What leaves this machine is described under

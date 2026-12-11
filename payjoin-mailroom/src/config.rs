@@ -489,6 +489,19 @@ mod tests {
     }
 
     #[test]
+    fn readme_pinned_gateways_example_loads() {
+        let readme = include_str!("../README.md");
+        let value = readme
+            .lines()
+            .find_map(|line| line.strip_prefix("PJ_OHTTP_RELAY__PINNED_GATEWAYS="))
+            .expect("README shows the pinned gateways variable")
+            .trim_matches('"');
+        let config =
+            load("", &[("PJ_OHTTP_RELAY__PINNED_GATEWAYS", value)]).expect("README example loads");
+        assert_eq!(config.ohttp_relay.pinned_gateways.len(), value.split(',').count());
+    }
+
+    #[test]
     fn pinned_gateways_parse_as_gateway_origins() {
         use crate::ohttp_relay::GatewayUri;
 

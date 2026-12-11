@@ -152,6 +152,19 @@ without a probe and are never evicted, so such requests cannot affect them.
 Pinning skips the opt-in check, so list only gateways you trust to accept the
 traffic. Unlisted gateways are still reached through the opt-in.
 
+Pin the directories your users' wallets name. The public mailrooms listed at
+<https://payjoin.org/mailroom> are a good start. The list can be set as one
+comma-separated environment variable, which is easy to keep in sync with that
+page:
+
+```sh
+PJ_OHTTP_RELAY__PINNED_GATEWAYS="https://pj.bobspacebkk.com,https://pj.pow.plan-b.foundation,https://payjoin.lab.vinteum.org"
+```
+
+The variable replaces any `pinned_gateways` set in the config file.
+`https://payjo.in` shuts down at the end of 2026; keep it pinned only until
+then. Restart the mailroom to apply a changed list.
+
 Each client may have two probes in flight at once; a request that would start
 a third gets `503 Service Unavailable` with a short `Retry-After`. Clients are
 told apart by the public peer address of their connection, with all addresses

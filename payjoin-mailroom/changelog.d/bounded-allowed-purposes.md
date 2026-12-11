@@ -1,0 +1,1 @@
+- Reject an `allowed_purposes` response whose entry count exceeds its length before allocating for the entries

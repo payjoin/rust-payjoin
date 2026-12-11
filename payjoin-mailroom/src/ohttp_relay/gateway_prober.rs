@@ -585,11 +585,21 @@ impl Prober {
     }
 }
 
+/// Parses a u16 count followed by that many u8-length-prefixed entries.
 fn parse_alpn_encoded(input: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
     let mut input = input;
-    let mut output: Vec<Vec<u8>> = Vec::with_capacity(input.read_u16::<BigEndian>()?.into());
+    let count = usize::from(input.read_u16::<BigEndian>()?);
+    // Each entry takes at least its length byte, so a count larger than the
+    // remaining input is malformed and must not size an allocation.
+    if count > input.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Declared entry count exceeds the input",
+        ));
+    }
+    let mut output: Vec<Vec<u8>> = Vec::with_capacity(count);
 
-    while output.capacity() != output.len() {
+    for _ in 0..count {
         let mut buf = vec![0u8; input.read_u8()?.into()];
         input.read_exact(&mut buf)?;
         output.push(buf);
@@ -1401,6 +1411,15 @@ mod tests {
         assert_eq!(result[0].len(), 1, "the first element should be a 1 byte long");
         assert_eq!(result[0][0], 0, "the first element should be a null byte");
         assert_eq!(result[1].len(), 0, "the second element should be empty");
+
+        let result = parse_alpn_encoded(b"\xff\xff\x00");
+        assert!(result.is_err(), "a count larger than the input should be invalid");
+
+        let mut max_empty_entries = vec![0xff, 0xff];
+        max_empty_entries.resize(2 + usize::from(u16::MAX), 0);
+        let result = parse_alpn_encoded(&max_empty_entries)
+            .expect("a list of 65535 empty elements should parse without error");
+        assert_eq!(result.len(), usize::from(u16::MAX), "every declared element should be read");
 
         let result = parse_alpn_encoded(BIP77_OPT_IN_RESPONSE)
             .expect("stock BIP 77 opt in response should parse correctly");

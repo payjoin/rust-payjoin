@@ -19,9 +19,17 @@ const MAGIC_BIP77_PURPOSE: &[u8] = b"BIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e"
 const ALLOWED_PURPOSES_CONTENT_TYPE: &str = "application/x-ohttp-allowed-purposes";
 const DEFAULT_CAPACITY: usize = 1000;
 const DEFAULT_MAX_IN_FLIGHT: usize = 64;
-/// Upper bound on a single probe, including reading the response body. A
-/// gateway that does not answer in time is treated like a TCP timeout.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on a single probe: connecting, the TLS handshake, the response
+/// head and the bounded body. A probe that runs out of time is not cached, so
+/// a slow gateway is probed again on its next request, and while it runs it
+/// holds a probe slot. Pinned gateways are never probed on demand, so this
+/// only limits how long an unpinned gateway may take to be found.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Upper bound on a probe's TCP connection attempt. Unlike running out of
+/// `PROBE_TIMEOUT`, failing to connect is cached as a connection error, so a
+/// gateway that drops connection attempts holds a probe slot only this long
+/// and is not probed again until that result expires.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest `allowed_purposes` response body the relay reads. A gateway
 /// declares a few purposes of at most 255 bytes each, far below this.
 const MAX_ALLOWED_PURPOSES_LEN: usize = 8 * 1024;
@@ -352,7 +360,12 @@ impl KnownGateways {
 
 impl Prober {
     pub(crate) fn new_with_client(client: super::HttpClient, purposes: AllowedPurposes) -> Self {
-        Self { gateways: Arc::default(), ttl_config: TTLConfig::default(), client, purposes }
+        Self {
+            gateways: Arc::default(),
+            ttl_config: TTLConfig::default(),
+            client: client.with_connect_timeout(PROBE_CONNECT_TIMEOUT),
+            purposes,
+        }
     }
 
     /// Permanently mark a gateway authority as allowed. Fails if the gateway
@@ -1345,11 +1358,53 @@ mod tests {
         assert_eq!(a, Err(Unavailable::TimedOut), "a timed out probe is not a refusal");
         assert_eq!(b, Err(Unavailable::TimedOut), "waiting requests share the timeout");
         assert!(start.elapsed() >= PROBE_TIMEOUT, "the probe should wait for the timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "a probe should give up within three seconds, not {:?}",
+            start.elapsed()
+        );
         assert_eq!(*connections.lock().unwrap(), 1, "the gateway should be probed only once");
 
         let mut gateways = prober.gateways.write().await;
         assert!(gateways.get(&url).is_none(), "a timed out probe should not stay cached");
         assert_eq!(gateways.in_flight_len(), 0, "a timed out probe should free its slot");
+    }
+
+    /// A gateway that drops connection attempts holds a probe slot only for
+    /// the connect timeout, and the failure is cached briefly so the next
+    /// request does not probe it again at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_unconnectable_gateway_gives_up_on_connecting() {
+        // A listener that never accepts and whose accept queue is full drops
+        // further SYNs, so a connection attempt to it never completes.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(50), tokio::net::TcpStream::connect(addr))
+                .await
+        {
+            queued.push(stream);
+        }
+
+        let url = GatewayUri::from_str(&format!("http://{addr}")).unwrap();
+        let prober = Prober::default();
+
+        let start = Instant::now();
+        let policy = prober.check_opt_in(&url).await.expect("a connect failure is a result");
+        assert_eq!(policy.opt_in, OptIn::Unknown, "an unreachable gateway is not a refusal");
+        assert_eq!(start.elapsed(), PROBE_CONNECT_TIMEOUT, "the probe stops connecting at once");
+        assert_eq!(PROBE_CONNECT_TIMEOUT, Duration::from_secs(2));
+
+        let mut gateways = prober.gateways.write().await;
+        assert!(
+            matches!(gateways.get(&url), Some(Status::Known(_))),
+            "the connect failure should be cached"
+        );
+        assert_eq!(gateways.in_flight_len(), 0, "the probe should free its slot");
+        drop((listener, queued));
     }
 
     /// Probes that time out must not empty a full cache, as they would if

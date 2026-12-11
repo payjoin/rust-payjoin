@@ -166,7 +166,7 @@ where
 #[derive(Debug, Clone)]
 pub(crate) struct HttpClient {
     client: Client<HttpsConnector<PolicyConnector>, BoxBody<Bytes, hyper::Error>>,
-    #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+    tls_config: rustls::ClientConfig,
     address_policy: AddressPolicy,
 }
 
@@ -177,21 +177,35 @@ impl std::ops::Deref for HttpClient {
 
 impl HttpClient {
     fn new(tls_config: rustls::ClientConfig, address_policy: AddressPolicy) -> Self {
+        Self::build(tls_config, address_policy, None)
+    }
+
+    fn build(
+        tls_config: rustls::ClientConfig,
+        address_policy: AddressPolicy,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> Self {
         // Enable HTTP/2 so concurrent relayed requests (notably long-poll
         // mailbox reads) multiplex over a single connection to the gateway
         // instead of pinning one file descriptor each. Falls back to HTTP/1.1
         // when the gateway does not negotiate h2 via ALPN.
         let https = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
+            .with_tls_config(tls_config.clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(PolicyConnector::new(address_policy));
+            .wrap_connector(PolicyConnector::new(address_policy, connect_timeout));
         Self {
             client: Client::builder(TokioExecutor::new()).build(https),
-            #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+            tls_config,
             address_policy,
         }
+    }
+
+    /// A client with the same TLS roots and address policy that gives up on
+    /// a TCP connection attempt after `timeout`.
+    pub(crate) fn with_connect_timeout(&self, timeout: std::time::Duration) -> Self {
+        Self::build(self.tls_config.clone(), self.address_policy, Some(timeout))
     }
 
     #[cfg(feature = "_manual-tls")]

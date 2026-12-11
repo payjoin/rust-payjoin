@@ -154,10 +154,11 @@ pub(crate) struct PolicyConnector {
 }
 
 impl PolicyConnector {
-    pub(crate) fn new(policy: AddressPolicy) -> Self {
+    pub(crate) fn new(policy: AddressPolicy, connect_timeout: Option<std::time::Duration>) -> Self {
         let mut http = HttpConnector::new_with_resolver(PolicyResolver(policy));
         // The TLS connector wrapping this one enforces the scheme.
         http.enforce_http(false);
+        http.set_connect_timeout(connect_timeout);
         Self { http, policy }
     }
 }

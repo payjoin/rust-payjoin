@@ -100,14 +100,12 @@ impl JsonReceiverSessionPersisterAsync for Persister {
 }
 
 /// The persister never suspends, so a future here is ready on its first
-/// poll; looping guards against one that is not.
+/// poll, and a pending one is a bug rather than something to wait on.
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
+    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a persister future suspended"),
     }
 }
 
@@ -283,6 +281,9 @@ struct Original {
     min_fee_rate: FeeRate,
     max_fee_rate: FeeRate,
     inputs: Vec<OutPoint>,
+    /// The values of the sender's inputs whose previous output the PSBT
+    /// carries.
+    input_values: Vec<Amount>,
     sequence: Sequence,
 }
 
@@ -307,12 +308,29 @@ impl Original {
 
 /// Rebuild the seed's original proposal with fuzzer-chosen outputs, owned
 /// outputs and sender parameters. The seed's own values are the common case.
+///
+/// The rebuilt original skips the receiver's checklist, so it may hold
+/// states a live sender can't produce, such as outputs above inputs. Triage
+/// crashes accordingly.
 fn original(u: &mut Unstructured) -> arbitrary::Result<Original> {
     let mut log: Vec<String> =
         SESSION.lines().take(EVENTS_TO_OUTPUTS_UNKNOWN).map(str::to_owned).collect();
     let mut retrieved: Value = serde_json::from_str(&log[1]).expect("valid seed");
     let created: Value = serde_json::from_str(&log[0]).expect("valid seed");
     let original = &mut retrieved["RetrievedOriginalPayload"]["original"];
+
+    // As the core's coin selection reads them: the non_witness_utxo first,
+    // since its txid authenticates the output, else the witness_utxo.
+    let seed_psbt = from_value!(Psbt, original["psbt"]);
+    let input_values: Vec<Amount> = seed_psbt
+        .inputs
+        .iter()
+        .zip(&seed_psbt.unsigned_tx.input)
+        .filter_map(|(input, txin)| match &input.non_witness_utxo {
+            Some(tx) => tx.output.get(txin.previous_output.vout as usize).map(|o| o.value),
+            None => input.witness_utxo.as_ref().map(|o| o.value),
+        })
+        .collect();
 
     let mut outputs = from_value!(Vec<TxOut>, original["psbt"]["unsigned_tx"]["output"]);
     if rare(u)? {
@@ -378,6 +396,7 @@ fn original(u: &mut Unstructured) -> arbitrary::Result<Original> {
         min_fee_rate,
         max_fee_rate,
         inputs: unsigned_inputs.iter().map(|txin| txin.previous_output).collect(),
+        input_values,
         sequence: unsigned_inputs[0].sequence,
     })
 }
@@ -423,10 +442,14 @@ fn replacement_accepted(original: &Original, replacements: &[TxOut], drain: &Scr
         }
     }
     // The drain is the receiver's change: it must be one of the replacement
-    // outputs, and never a script a sender output carries, which the core now
+    // outputs, and never a script a sender output carries, which the core
     // rejects as DrainScriptPaysSender even when a receiver output shares it.
+    // No replacement may equal the sender's fee output either, or the
+    // sender's fee contribution could be charged to the receiver's copy.
+    let fee_output = original.fee_contribution.map(|(_, vout)| &original.outputs[vout]);
     replacements.iter().any(|o| o.script_pubkey == *drain)
         && original.sender_outputs().iter().all(|o| o.script_pubkey != *drain)
+        && fee_output.is_none_or(|fee_output| !replacements.contains(fee_output))
 }
 
 fn substitute_outputs(
@@ -442,19 +465,20 @@ fn substitute_outputs(
     for _ in 0..u.int_in_range(0..=MAX_OUTPUT_OPS)? {
         if u.arbitrary()? {
             let script = script(u, &original.outputs)?;
-            // The core keeps the drain output's value, which only the model
-            // of the last substitution knows.
-            let sender_scripts: Vec<_> =
-                original.sender_outputs().into_iter().map(|o| o.script_pubkey).collect();
+            // The core keeps the value of the first output carrying the drain
+            // script, which only the model of the last substitution knows. A
+            // sender output never carries it, so the receiver's outputs decide,
+            // as long as every one of them with that script agrees on the value.
             let value = match &last {
                 None => Some(original.outputs[original.owned[0]].value),
-                Some(last) if last.exact && !sender_scripts.contains(&last.drain) => {
-                    let mut drains =
-                        last.receiver_outputs.iter().filter(|o| o.script_pubkey == last.drain);
-                    match (drains.next(), drains.next()) {
-                        (Some(drain), None) => Some(drain.value),
-                        _ => None,
-                    }
+                Some(last) if last.exact => {
+                    let mut drains = last
+                        .receiver_outputs
+                        .iter()
+                        .filter(|o| o.script_pubkey == last.drain)
+                        .map(|o| o.value);
+                    let first = drains.next();
+                    first.filter(|value| drains.all(|v| v == *value))
                 }
                 Some(_) => None,
             };
@@ -620,6 +644,21 @@ fn outpoint(u: &mut Unstructured, index: usize, taken: &[OutPoint]) -> arbitrary
     Ok(OutPoint { txid: Txid::from_byte_array(txid), vout: u32::from(u.arbitrary::<u8>()?) })
 }
 
+/// A typical input weight, or rarely one at the FFI's bounds, where a few
+/// heavy inputs push the fee arithmetic toward overflow.
+fn weight_units(u: &mut Unstructured) -> arbitrary::Result<u64> {
+    let max = Weight::MAX_BLOCK.to_wu();
+    if !rare(u)? {
+        return u.int_in_range(1..=1_000);
+    }
+    Ok(match u.int_in_range(0..=3u8)? {
+        0 => 0,
+        1 => max,
+        2 => max + 1,
+        _ => u.int_in_range(1..=max)?,
+    })
+}
+
 fn ffi_outpoint(outpoint: &OutPoint) -> payjoin_ffi::OutPoint {
     payjoin_ffi::OutPoint { txid: outpoint.txid.to_string(), vout: outpoint.vout }
 }
@@ -639,9 +678,7 @@ fn candidate(
         ffi_out.txid = ffi_out.txid[..u.int_in_range(0..=63)?].to_string();
     }
     let value = amount(u, 100_000)?;
-    let weight = payjoin_ffi::Weight {
-        weight_units: if rare(u)? { u.arbitrary()? } else { u.int_in_range(1..=1_000)? },
-    };
+    let weight = payjoin_ffi::Weight { weight_units: weight_units(u)? };
     let weight_valid = (1..=Weight::MAX_BLOCK.to_wu()).contains(&weight.weight_units);
 
     let kind = u.int_in_range(0..=5u8)?;
@@ -676,9 +713,17 @@ fn candidate(
                 input: vec![],
                 output: vec![tx_out(value.min(MAX_MONEY), script.clone())],
             };
-            let bytes = if rare(u)? { bytes(u, 64)? } else { serialize(&tx) };
+            let random_bytes = rare(u)?;
+            let bytes = if random_bytes { bytes(u, 64)? } else { serialize(&tx) };
             let outpoint = OutPoint { txid: tx.compute_txid(), vout: 0 };
             let result = InputPair::new_p2pkh(bytes, ffi_outpoint(&outpoint));
+            if !random_bytes {
+                assert_eq!(
+                    result.is_ok(),
+                    script.is_p2pkh(),
+                    "new_p2pkh misjudged the output it spends"
+                );
+            }
             if let Ok(pair) = &result {
                 assert_eq!(pair.outpoint().txid, outpoint.txid.to_string());
             }
@@ -717,10 +762,37 @@ struct Contribution {
     inputs: Vec<Candidate>,
 }
 
+/// The candidate coin selection should pick: with exactly two outputs, the
+/// first whose value keeps the smallest input above the smallest output once
+/// credited to change, avoiding UIH2. Otherwise, or when crediting it would
+/// overflow, the first candidate.
+fn expected_privacy_pick(
+    original: &Original,
+    committed: &[TxOut],
+    change_vout: usize,
+    candidates: &[Candidate],
+) -> usize {
+    if committed.len() != 2 {
+        return 0;
+    }
+    let min_out = committed.iter().map(|o| o.value).min().unwrap_or(Amount::MAX_MONEY);
+    let min_in = original.input_values.iter().copied().min().unwrap_or(Amount::MAX_MONEY);
+    let prior = committed[change_vout].value;
+    for (i, candidate) in candidates.iter().enumerate() {
+        let value = Amount::from_sat(candidate.value);
+        let Some(credited) = prior.checked_add(value) else { return 0 };
+        if min_in.min(value) > min_out.min(credited) {
+            return i;
+        }
+    }
+    0
+}
+
 fn contribute_inputs(
     state: Arc<WantsInputs>,
     original: &Original,
     committed: &[TxOut],
+    change_vout: usize,
     u: &mut Unstructured,
 ) -> arbitrary::Result<(Arc<WantsInputs>, Contribution)> {
     let mut candidates = Vec::new();
@@ -739,14 +811,14 @@ fn contribute_inputs(
         assert_eq!(result.is_ok(), !candidates.is_empty(), "coin selection misjudged its list");
         if let Ok(selected) = result {
             let selected = selected.outpoint();
-            let position = candidates
-                .iter()
-                .position(|c| c.outpoint.txid.to_string() == selected.txid)
-                .expect("coin selection picked an input it was not offered");
-            if committed.len() != 2 {
-                assert_eq!(position, 0, "coin selection without two outputs must take the first");
-            }
-            first = Some(vec![candidates[position].clone()]);
+            let expected =
+                &candidates[expected_privacy_pick(original, committed, change_vout, &candidates)];
+            assert_eq!(
+                (selected.txid.as_str(), selected.vout),
+                (expected.outpoint.txid.to_string().as_str(), expected.outpoint.vout),
+                "coin selection picked the wrong candidate"
+            );
+            first = Some(vec![expected.clone()]);
         }
     }
 
@@ -877,10 +949,26 @@ fn check_committed_inputs(
 // Stage 3: fee range
 // ---------------------------------------------------------------------------
 
+/// Roughly the largest sat/vB the FFI accepts. Validity is decided by
+/// `ffi_valid_fee_rate`, so this only has to land near the edge.
+const FEE_RATE_EDGE_SAT_PER_VB: u64 = (u64::MAX - 999) / 4_000_000 / 250;
+
+/// The FFI accepts a rate whose fee for a full block fits a u64.
+fn ffi_valid_fee_rate(sat_per_vb: u64) -> bool {
+    FeeRate::from_sat_per_vb(sat_per_vb)
+        .and_then(|rate| rate.checked_mul_by_weight(Weight::MAX_BLOCK))
+        .is_some()
+}
+
+/// A typical rate, or rarely one at the FFI's limit or past it, where the
+/// core's fee arithmetic is closest to overflowing.
 fn fee_rate_arg(u: &mut Unstructured) -> arbitrary::Result<Option<u64>> {
     Ok(match u.int_in_range(0..=2u8)? {
         0 => None,
-        _ if rare(u)? => Some(u.arbitrary()?),
+        _ if rare(u)? => Some(match u.int_in_range(0..=2u8)? {
+            0 => u.arbitrary()?,
+            _ => FEE_RATE_EDGE_SAT_PER_VB - 2 + u.int_in_range(0..=4)?,
+        }),
         _ => Some(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_VB)?),
     })
 }
@@ -888,7 +976,6 @@ fn fee_rate_arg(u: &mut Unstructured) -> arbitrary::Result<Option<u64>> {
 /// The receiver's additional fee is shared with the sender up to the
 /// sender's contribution, is taken only from the contributing output and
 /// the change output, and never exceeds the receiver's maximum fee rate.
-#[allow(clippy::too_many_arguments)]
 fn check_fee_range(
     original: &Original,
     inputs: &Psbt,
@@ -911,18 +998,25 @@ fn check_fee_range(
         .unwrap_or(FeeRate::BROADCAST_MIN)
         .max(original.min_fee_rate);
     let max_rate = max_vb.and_then(FeeRate::from_sat_per_vb).unwrap_or(original.max_fee_rate);
-    let (Some(input_fee), Some(output_fee), Some(max_fee)) = (
-        min_rate.checked_mul_by_weight(input_weight),
-        min_rate.checked_mul_by_weight(output_weight),
-        max_rate.checked_mul_by_weight(input_weight + output_weight),
-    ) else {
+    // Weights and rates are each bounded by the FFI, but heavy inputs at a
+    // high rate still overflow; the core must refuse those rather than wrap.
+    // The sender's share comes off before the output fee is added, as in the
+    // core, so the sum only overflows where the core's does.
+    let fees = min_rate.checked_mul_by_weight(input_weight).and_then(|input_fee| {
+        let sender_fee = match original.fee_contribution {
+            Some((max, _)) if input_fee >= Amount::ONE_SAT => max.min(input_fee),
+            _ => Amount::ZERO,
+        };
+        let output_fee = min_rate.checked_mul_by_weight(output_weight)?;
+        let receiver_fee = (input_fee - sender_fee).checked_add(output_fee)?;
+        let total_weight = input_weight.checked_add(output_weight)?;
+        let max_fee = max_rate.checked_mul_by_weight(total_weight)?;
+        Some((sender_fee, receiver_fee, max_fee))
+    });
+    let Some((sender_fee, receiver_fee, max_fee)) = fees else {
+        assert_eq!(*outcome, REJECTED, "a fee range whose fees overflow was applied");
         return;
     };
-    let sender_fee = match original.fee_contribution {
-        Some((max, _)) if input_fee >= Amount::ONE_SAT => max.min(input_fee),
-        _ => Amount::ZERO,
-    };
-    let receiver_fee = input_fee + output_fee - sender_fee;
     let change = inputs.unsigned_tx.output[change_vout].value;
     let affordable = receiver_fee <= max_fee && receiver_fee <= change;
 
@@ -952,7 +1046,9 @@ fn check_fee_range(
         );
         paid += before.value - after.value;
     }
-    assert_eq!(paid, input_fee + output_fee, "the fee range charged the wrong total");
+    // Affordable, so the receiver's part is at most the change's value and
+    // the sum cannot overflow.
+    assert_eq!(paid, sender_fee + receiver_fee, "the fee range charged the wrong total");
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,7 +1219,7 @@ fn run(u: &mut Unstructured) -> arbitrary::Result<usize> {
     let state = resume(state, || replayed!(&log, WantsInputs), u)?;
 
     // Stage 2: input contribution.
-    let (state, contribution) = contribute_inputs(state, &original, &outputs, u)?;
+    let (state, contribution) = contribute_inputs(state, &original, &outputs, change_vout, u)?;
     check_failing_store!(&log, u, state.commit_inputs());
     let (next, outcome) = save!(&Store::draw(&log, u)?, state.commit_inputs());
     let inputs_event = event(&outcome, "CommittedInputs");
@@ -1141,7 +1237,10 @@ fn run(u: &mut Unstructured) -> arbitrary::Result<usize> {
         1 => Some(min_vb.unwrap_or(1).saturating_add(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_VB)?)),
         _ => fee_rate_arg(u)?,
     };
-    let Ok(transition) = state.apply_fee_range(min_vb, max_vb) else { return Ok(2) };
+    let result = state.apply_fee_range(min_vb, max_vb);
+    let rates_valid = [min_vb, max_vb].into_iter().flatten().all(ffi_valid_fee_rate);
+    assert_eq!(result.is_ok(), rates_valid, "apply_fee_range misjudged its fee rates");
+    let Ok(transition) = result else { return Ok(2) };
     let (next, outcome) = save!(&Store::draw(&log, u)?, transition);
     check_fee_range(&original, &inputs, &inputs_event, change_vout, min_vb, max_vb, &outcome);
     let replayed = replayed!(&log, WantsFeeRange)

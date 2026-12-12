@@ -8,14 +8,21 @@ impl ImplementationError {
     pub fn new(e: impl error::Error + Send + Sync + 'static) -> Self {
         ImplementationError(Box::new(e))
     }
+
+    /// Returns a reference to the wrapped error.
+    ///
+    /// `source()` skips this error, since `Display` already includes its
+    /// message, so use this to downcast to the application's error type.
+    pub fn get_ref(&self) -> &(dyn error::Error + Send + Sync + 'static) { &*self.0 }
 }
 
 impl fmt::Display for ImplementationError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { std::fmt::Display::fmt(&self.0, f) }
 }
 
+// Display is the wrapped error's, so source() skips to its source.
 impl error::Error for ImplementationError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> { Some(self.0.as_ref()) }
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> { self.0.source() }
 }
 
 impl PartialEq for ImplementationError {
@@ -120,5 +127,25 @@ mod tests {
 
         let other: ReplayError<(), ()> = ReplayError(InternalReplayError::NoEvents);
         assert!(!other.is_expired());
+    }
+
+    #[test]
+    fn implementation_error_is_transparent() {
+        #[derive(Debug)]
+        struct RpcTimeout(std::io::Error);
+
+        impl fmt::Display for RpcTimeout {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "rpc timeout") }
+        }
+
+        impl error::Error for RpcTimeout {
+            fn source(&self) -> Option<&(dyn error::Error + 'static)> { Some(&self.0) }
+        }
+
+        let error =
+            ImplementationError::new(RpcTimeout(std::io::Error::other("connection refused")));
+        assert_eq!(error.to_string(), "rpc timeout");
+        assert_eq!(payjoin_test_utils::format_chain(&error), "rpc timeout: connection refused");
+        assert!(error.get_ref().downcast_ref::<RpcTimeout>().is_some());
     }
 }

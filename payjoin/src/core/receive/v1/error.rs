@@ -40,7 +40,8 @@ impl fmt::Display for RequestError {
             InternalRequestError::MissingHeader(header) => write!(f, "Missing header: {header}"),
             InternalRequestError::InvalidContentType(content_type) =>
                 write!(f, "Invalid content type: {content_type}"),
-            InternalRequestError::InvalidContentLength(e) => write!(f, "{e}"),
+            InternalRequestError::InvalidContentLength(e) =>
+                write!(f, "Invalid Content-Length header: {e}"),
             InternalRequestError::ContentLengthMismatch { expected, actual } =>
                 write!(f, "Content length mismatch: expected {expected}, got {actual}."),
         }
@@ -50,10 +51,28 @@ impl fmt::Display for RequestError {
 impl error::Error for RequestError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self.0 {
-            InternalRequestError::InvalidContentLength(e) => Some(e),
+            // Display includes the parse error, so skip to its source.
+            InternalRequestError::InvalidContentLength(e) => e.source(),
             InternalRequestError::MissingHeader(_) => None,
             InternalRequestError::InvalidContentType(_) => None,
             InternalRequestError::ContentLengthMismatch { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use payjoin_test_utils::format_chain;
+
+    use super::*;
+
+    #[test]
+    fn invalid_content_length_reports_the_cause_once() {
+        let parse_error = "abc".parse::<usize>().unwrap_err();
+        let error = RequestError::from(InternalRequestError::InvalidContentLength(parse_error));
+        assert_eq!(
+            format_chain(&error),
+            "Invalid Content-Length header: invalid digit found in string"
+        );
     }
 }

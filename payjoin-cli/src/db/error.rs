@@ -50,12 +50,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Rusqlite(e) => Some(e),
-            Error::R2d2(e) => Some(e),
+            // Display includes these errors' messages, so skip to their sources.
+            Error::Rusqlite(e) => e.source(),
+            Error::R2d2(e) => e.source(),
             #[cfg(feature = "v2")]
-            Error::Serialize(e) => Some(e),
+            Error::Serialize(e) => e.source(),
             #[cfg(feature = "v2")]
-            Error::Deserialize(e) => Some(e),
+            Error::Deserialize(e) => e.source(),
             #[cfg(feature = "v2")]
             Error::DuplicateSendSession(_) => None,
         }
@@ -84,4 +85,16 @@ impl From<serde_json::Error> for Error {
 
 impl From<Error> for ImplementationError {
     fn from(error: Error) -> Self { ImplementationError::new(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_errors_report_each_cause_once() {
+        let error = Error::Rusqlite(RusqliteError::QueryReturnedNoRows);
+        assert_eq!(error.to_string(), "Database operation failed: Query returned no rows");
+        assert!(std::error::Error::source(&error).is_none());
+    }
 }

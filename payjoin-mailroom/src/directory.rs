@@ -418,7 +418,9 @@ impl<D: Db> Service<D> {
     async fn get_ohttp_keys(&self) -> Result<Response<Body>, HandlerError> {
         let ohttp_keys = self
             .ohttp
-            .config()
+            .configs()
+            .first()
+            .ok_or_else(|| HandlerError::InternalServerError(anyhow::anyhow!("No OHTTP key")))?
             .encode()
             .map_err(|e| HandlerError::InternalServerError(e.into()))?;
         let mut res = Response::new(full(ohttp_keys));
@@ -774,7 +776,7 @@ mod tests {
         svc: &mut Service<D>,
         mut bhttp_req: Vec<u8>,
     ) -> (StatusCode, Vec<u8>) {
-        let encoded_config = svc.ohttp.config().encode().expect("encode key config");
+        let encoded_config = svc.ohttp.configs()[0].encode().expect("encode key config");
         let config = ohttp::KeyConfig::decode(&encoded_config).expect("decode key config");
         if bhttp_req.len() < BHTTP_REQ_BYTES {
             bhttp_req.resize(BHTTP_REQ_BYTES, 0);

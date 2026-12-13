@@ -14,9 +14,9 @@ default = []
 arbitrary = { version = "1.0.1" }
 async-trait = { version = "0.1.89" }
 bhttp = { version = "0.6.1" }
-hpke = { package = "bitcoin-hpke", version = "0.20.0" }
+hpke = { package = "bitcoin-hpke", version = "0.20.1" }
 libfuzzer-sys = { version = "0.4.10" }
-ohttp = { package = "bitcoin-ohttp", version = "0.7.0" }
+ohttp = { package = "bitcoin-ohttp", version = "0.20.0" }
 payjoin = { path = "../payjoin", default-features = false, features = [
   "arbitrary",
   "_core",

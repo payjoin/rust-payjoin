@@ -20,8 +20,6 @@ features = ["wasm-unstable-single-threaded"]
 payjoin = { path = "../../../../payjoin" }
 payjoin-mailroom = { path = "../../../../payjoin-mailroom" }
 payjoin-test-utils = { path = "../../../../payjoin-test-utils" }
-bitcoin-hpke = { git = "https://github.com/payjoin/bitcoin-hpke", rev = "56266619ea706cd87e644b77b2c38a1c6eca907c" }
-bitcoin-ohttp = { git = "https://github.com/payjoin/ohttp", rev = "3e4eef158662b267de4f52a3f8d61b6dc488efe5" }
 
 [patch."https://github.com/payjoin/rust-payjoin.git"]
 payjoin = { path = "../../../../payjoin" }

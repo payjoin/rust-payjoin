@@ -88,8 +88,10 @@ mod tests {
             read_server_config(temp_dir.path()).expect("Failed to read server config");
         assert_eq!(ohttp_config.ikm, ohttp_config_again.ikm);
         assert_eq!(
-            ohttp_config.server.config().encode().expect("Failed to encode server config"),
-            ohttp_config_again.server.config().encode().expect("Failed to encode server config"),
+            ohttp_config.server.configs()[0].encode().expect("Failed to encode server config"),
+            ohttp_config_again.server.configs()[0]
+                .encode()
+                .expect("Failed to encode server config"),
         );
     }
 }

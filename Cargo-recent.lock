@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "bitcoin-ohttp"
 version = "0.7.0"
-source = "git+https://github.com/DanGould/ohttp?rev=a9ab4c1de2f5796470ee31f8372f396ce440836d#a9ab4c1de2f5796470ee31f8372f396ce440836d"
+source = "git+https://github.com/payjoin/ohttp?rev=3e4eef158662b267de4f52a3f8d61b6dc488efe5#3e4eef158662b267de4f52a3f8d61b6dc488efe5"
 dependencies = [
  "bitcoin-hpke",
  "bitcoin_hashes",

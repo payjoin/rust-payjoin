@@ -623,14 +623,17 @@ fn decode_bhttp_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerErro
         .scheme(req.control().scheme().unwrap_or_default())
         .authority(req.control().authority().unwrap_or_default())
         .path_and_query(req.control().path().unwrap_or_default())
-        .build()?;
+        .build()
+        .map_err(|e| HandlerError::BadRequest(e.into()))?;
     let body = req.content().to_vec();
     let mut http_req =
         Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
     for header in req.header().fields() {
         http_req = http_req.header(header.name(), header.value())
     }
-    Ok(http_req.body(full(body))?)
+    // Every part the `http` crate checks comes from the client's bhttp, so a value it refuses,
+    // such as an invalid header name, is a malformed request, not a fault in the directory.
+    http_req.body(full(body)).map_err(|e| HandlerError::BadRequest(e.into()))
 }
 
 /// A request to the gateway itself carrying another encapsulated request.
@@ -1323,6 +1326,47 @@ mod tests {
             let (status, body) = call_gateway_at(&mut svc, path, request).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
             assert!(String::from_utf8(body).unwrap().contains("ohttp-key"), "{path}");
+        }
+    }
+
+    /// Layer 2: a bhttp request the `http` crate won't build, such as one with an invalid header
+    /// name or authority, is the client's error and answered `400`, not `500`. This holds for the
+    /// outer request of a nested request too, which is read before it is known to be nested, so
+    /// it is answered at the size of a request that isn't nested.
+    #[tokio::test]
+    async fn malformed_outer_request_is_a_bad_request() {
+        let (mut svc, classic_pk, _) = keyed_service().await;
+        let mailbox = format!("/{}", valid_short_id_path());
+        let bad_authority = {
+            let mut message = bhttp::Message::request(
+                b"GET".to_vec(),
+                b"https".to_vec(),
+                b"bad host".to_vec(),
+                mailbox.as_bytes().to_vec(),
+            );
+            message.write_content(b"");
+            let mut bhttp = Vec::new();
+            message.write_bhttp(bhttp::Mode::KnownLength, &mut bhttp).unwrap();
+            bhttp
+        };
+
+        for (name, bhttp) in [
+            ("header name", bhttp_request("GET", &mailbox, &[("bad header", "x")], b"")),
+            ("authority", bad_authority),
+            (
+                "header on a nested request",
+                bhttp_request(
+                    "POST",
+                    OHTTP_GATEWAY_PATH,
+                    &[("content-type", "message/ohttp-req"), ("bad header", "x")],
+                    b"",
+                ),
+            ),
+        ] {
+            let (request, secret) = plain_request(&classic_pk, &bhttp);
+            let (status, response) = call_gateway(&mut svc, request).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(answer(&secret, &response), Answer::Plain(400), "{name}");
         }
     }
 

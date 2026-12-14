@@ -48,7 +48,7 @@ use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
-use crate::pq::{ReplySecret, SeededRng};
+use crate::pq::ReplySecret;
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -356,7 +356,8 @@ impl SenderPq {
     }
 }
 
-/// A post-quantum Message A whose ML-KEM encapsulation randomness comes from `seed`.
+/// A post-quantum Message A whose ML-KEM encapsulation randomness comes from `seed`, `body` and
+/// `reply_pk`.
 fn seeded_message_a(
     ek: &[u8],
     seed: [u8; 32],
@@ -364,14 +365,7 @@ fn seeded_message_a(
     reply_pk: &crate::HpkePublicKey,
     receiver_pk: &crate::HpkePublicKey,
 ) -> Result<(Vec<u8>, ReplySecret), crate::hpke::HpkeError> {
-    crate::pq::encrypt_message_a(
-        body,
-        reply_pk,
-        receiver_pk,
-        ek,
-        &mut hpke::rand_core::OsRng,
-        &mut SeededRng::new(seed),
-    )
+    crate::pq::encrypt_message_a(body, reply_pk, receiver_pk, ek, seed, &mut hpke::rand_core::OsRng)
 }
 
 /// Leaves out the encapsulation seed, which opens the post-quantum layer of this session's
@@ -710,17 +704,23 @@ impl Sender<PollingForProposal> {
         let encapsulation = self.session_context.encapsulation();
         let body = match &self.session_context.pq {
             // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
-            // poll looks like any other request, and its randomness must not come from the
-            // session seed, which would reuse the inner key and nonce for a different plaintext.
-            Some(pq) => crate::pq::encrypt_message_a(
-                Vec::new(),
-                &reply_pk,
-                receiver_pk,
-                &pq.ek,
-                &mut hpke::rand_core::OsRng,
-                &mut hpke::rand_core::OsRng,
-            )
-            .map(|(message_a, _)| message_a),
+            // poll looks like any other request, and its randomness comes from a fresh seed, not
+            // the session seed.
+            Some(pq) => {
+                use hpke::rand_core::RngCore;
+
+                let mut seed = [0; 32];
+                hpke::rand_core::OsRng.fill_bytes(&mut seed);
+                crate::pq::encrypt_message_a(
+                    Vec::new(),
+                    &reply_pk,
+                    receiver_pk,
+                    &pq.ek,
+                    seed,
+                    &mut hpke::rand_core::OsRng,
+                )
+                .map(|(message_a, _)| message_a)
+            }
             None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
         }
         .map_err(InternalCreateRequestError::Hpke)?;

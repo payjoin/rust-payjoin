@@ -364,9 +364,30 @@ pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((psbt, &rest[..query_len]))
 }
 
-/// Encrypt a post-quantum Message A. `inner_rng` supplies the ML-KEM encapsulation randomness
-/// and `outer_rng` the secp256k1 ephemeral key.
-pub(crate) fn encrypt_message_a<R1, R2>(
+/// Encrypt a post-quantum Message A. The ML-KEM encapsulation randomness comes from a
+/// [`SeededRng`] over `inner_seed`, `reply_pk` and `body`, and `outer_rng` supplies the
+/// secp256k1 ephemeral key.
+///
+/// A sender stores `inner_seed` with the session, so a resumed or retried request produces the
+/// same inner ciphertext and reply secret, and the reply still opens whichever copy the receiver
+/// read. That holds only if `body` and `reply_pk` are byte for byte the ones first sent, so a
+/// sender has to store the body or rebuild it deterministically. Any other body or reply key
+/// gives a new reply secret.
+pub(crate) fn encrypt_message_a<R: CryptoRng + RngCore>(
+    body: Vec<u8>,
+    reply_pk: &HpkePublicKey,
+    receiver_pk: &HpkePublicKey,
+    ek: &[u8],
+    inner_seed: [u8; 32],
+    outer_rng: &mut R,
+) -> Result<(Vec<u8>, ReplySecret), HpkeError> {
+    let mut inner_rng = SeededRng::new(inner_seed, reply_pk, &body);
+    encrypt_message_a_with_rng(body, reply_pk, receiver_pk, ek, outer_rng, &mut inner_rng)
+}
+
+/// [`encrypt_message_a`] with the ML-KEM encapsulation randomness drawn from `inner_rng`, which
+/// the vectors use to fix it.
+fn encrypt_message_a_with_rng<R1, R2>(
     mut body: Vec<u8>,
     reply_pk: &HpkePublicKey,
     receiver_pk: &HpkePublicKey,
@@ -453,22 +474,27 @@ pub(crate) fn decrypt_message_b(
     open_auth_psk(message_b, receiver_pk, reply_sk, INFO_B_PQ, reply_secret.psk())
 }
 
-/// A deterministic RNG over a 32-byte seed: block `i` is `SHA256(seed || u64be(i))`.
+/// A deterministic RNG over a 32-byte seed and the Message A it encrypts: block `i` is
+/// `SHA256(key || u64be(i))` with `key = SHA256(seed || reply_pk || body)`.
 ///
-/// A sender draws the ML-KEM randomness of its Message A from a seed stored with the session,
-/// so a resumed or retried request produces the same inner ciphertext and the reply key still
-/// matches whichever copy the receiver read. The plaintext is the same each time, so equal
-/// ciphertexts reveal nothing.
-pub(crate) struct SeededRng {
-    seed: [u8; 32],
+/// [`encrypt_message_a`] builds it from the reply key and body it encrypts. A seed reused for a
+/// different Message A therefore gives a different ML-KEM ciphertext and never encrypts two
+/// plaintexts under one inner key and nonce.
+struct SeededRng {
+    key: [u8; 32],
     counter: u64,
     block: [u8; 32],
     used: usize,
 }
 
 impl SeededRng {
-    pub(crate) fn new(seed: [u8; 32]) -> Self {
-        Self { seed, counter: 0, block: [0u8; 32], used: 32 }
+    fn new(seed: [u8; 32], reply_pk: &HpkePublicKey, body: &[u8]) -> Self {
+        let mut engine = sha256::Hash::engine();
+        engine.input(&seed);
+        engine.input(&reply_pk.to_compressed_bytes());
+        engine.input(body);
+        let key = sha256::Hash::from_engine(engine).to_byte_array();
+        Self { key, counter: 0, block: [0u8; 32], used: 32 }
     }
 }
 
@@ -489,7 +515,7 @@ impl RngCore for SeededRng {
         for byte in dest {
             if self.used == self.block.len() {
                 let mut engine = sha256::Hash::engine();
-                engine.input(&self.seed);
+                engine.input(&self.key);
                 engine.input(&self.counter.to_be_bytes());
                 self.block = sha256::Hash::from_engine(engine).to_byte_array();
                 self.counter += 1;

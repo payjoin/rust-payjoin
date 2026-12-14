@@ -595,6 +595,7 @@ dependencies = [
  "ml-kem",
  "rand_core 0.6.4",
  "secp256k1",
+ "shake",
  "subtle",
  "zeroize",
 ]
@@ -2617,6 +2618,7 @@ dependencies = [
  "bitcoin-ohttp",
  "bitcoin-units",
  "bitcoin_uri",
+ "chacha20-poly1305",
  "hkdf",
  "http",
  "http-body",
@@ -2764,8 +2766,10 @@ name = "payjoin-test-utils"
 version = "0.0.1"
 dependencies = [
  "bitcoin",
+ "bitcoin-hpke",
  "bitcoin-ohttp",
  "bitcoind",
+ "chacha20-poly1305",
  "futures",
  "http",
  "once_cell",

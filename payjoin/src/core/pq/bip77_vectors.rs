@@ -78,11 +78,14 @@ fn input(label: &str, len: usize) -> Vec<u8> {
     out
 }
 
-/// Deterministic bytes for padding, which is longer than `input` can produce: the stream of
-/// [`SeededRng`] seeded with `input(label, 32)`. Every vector lists the padded bytes themselves.
+/// Deterministic bytes for padding, which is longer than `input` can produce: the blocks
+/// `SHA256(seed || u64be(i))` with `seed = input(label, 32)`. Every vector lists the padded bytes
+/// themselves.
 fn padding(label: &str, len: usize) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    SeededRng::new(input(label, 32).try_into().unwrap()).fill_bytes(&mut out);
+    let seed: [u8; 32] = input(label, 32).try_into().unwrap();
+    let mut out: Vec<u8> =
+        (0..).map(|i| seeded_block(&seed, i)).take(len.div_ceil(32)).flatten().collect();
+    out.truncate(len);
     out
 }
 
@@ -226,7 +229,7 @@ fn generate() -> Value {
     let body_a = message_a_body(&psbt_a, query_a).unwrap();
     let a_outer_ikm_e = input("message A secp256k1 ikmE", 32);
     let a_inner_ikm_e = input("message A ML-KEM ikmE", 32);
-    let (message_a, sender_secret) = encrypt_message_a(
+    let (message_a, sender_secret) = encrypt_message_a_with_rng(
         body_a.clone(),
         reply.public_key(),
         receiver.public_key(),
@@ -894,9 +897,17 @@ fn write_bip77_pq_vectors() {
     std::fs::write(path, out).unwrap();
 }
 
-/// Block `i` of the [`SeededRng`] stream over `seed`: `SHA256(seed || u64be(i))`.
-fn seeded_block(seed: &[u8; 32], i: u64) -> [u8; 32] {
+/// The [`SeededRng`] key for `seed` and a Message A: `SHA256(seed || reply_pk || body)`.
+fn seeded_key(seed: &[u8; 32], reply_pk: &HpkePublicKey, body: &[u8]) -> [u8; 32] {
     let mut data = seed.to_vec();
+    data.extend_from_slice(&reply_pk.to_compressed_bytes());
+    data.extend_from_slice(body);
+    sha256::Hash::hash(&data).to_byte_array()
+}
+
+/// Block `i` of the [`SeededRng`] stream under `key`: `SHA256(key || u64be(i))`.
+fn seeded_block(key: &[u8; 32], i: u64) -> [u8; 32] {
+    let mut data = key.to_vec();
     data.extend_from_slice(&i.to_be_bytes());
     sha256::Hash::hash(&data).to_byte_array()
 }
@@ -904,14 +915,17 @@ fn seeded_block(seed: &[u8; 32], i: u64) -> [u8; 32] {
 #[test]
 fn seeded_rng_stream() {
     let seed: [u8; 32] = input("seeded RNG seed", 32).try_into().unwrap();
-    let stream: Vec<u8> = (0..4).flat_map(|i| seeded_block(&seed, i)).collect();
+    let (_, reply) = secp_keypair("reply key");
+    let body = b"seeded RNG body";
+    let key = seeded_key(&seed, reply.public_key(), body);
+    let stream: Vec<u8> = (0..4).flat_map(|i| seeded_block(&key, i)).collect();
 
     let mut whole = vec![0u8; stream.len()];
-    SeededRng::new(seed).fill_bytes(&mut whole);
+    SeededRng::new(seed, reply.public_key(), body).fill_bytes(&mut whole);
     assert_eq!(whole, stream);
 
     // Draws of any size continue the stream where the last one stopped, across blocks.
-    let mut rng = SeededRng::new(seed);
+    let mut rng = SeededRng::new(seed, reply.public_key(), body);
     let mut drawn = Vec::new();
     for len in [5, 0, 27, 1, 40, 55] {
         let mut part = vec![0u8; len];
@@ -920,19 +934,61 @@ fn seeded_rng_stream() {
     }
     assert_eq!(drawn, stream);
 
-    let mut other = [0u8; 32];
-    SeededRng::new(input("another seeded RNG seed", 32).try_into().unwrap()).fill_bytes(&mut other);
-    assert_ne!(other[..], stream[..32]);
+    // Another seed, reply key or body gives another stream.
+    let other_seed: [u8; 32] = input("another seeded RNG seed", 32).try_into().unwrap();
+    let (_, other_reply) = secp_keypair("another reply key");
+    for mut rng in [
+        SeededRng::new(other_seed, reply.public_key(), body),
+        SeededRng::new(seed, other_reply.public_key(), body),
+        SeededRng::new(seed, reply.public_key(), b"another seeded RNG body"),
+    ] {
+        let mut other = [0u8; 32];
+        rng.fill_bytes(&mut other);
+        assert_ne!(other[..], stream[..32]);
+    }
 }
 
 #[test]
 fn seeded_rng_integers() {
     let seed: [u8; 32] = input("seeded RNG seed", 32).try_into().unwrap();
-    let block = seeded_block(&seed, 0);
-    let mut rng = SeededRng::new(seed);
+    let (_, reply) = secp_keypair("reply key");
+    let body = b"seeded RNG body";
+    let block = seeded_block(&seeded_key(&seed, reply.public_key(), body), 0);
+    let mut rng = SeededRng::new(seed, reply.public_key(), body);
     assert_eq!(rng.next_u32(), u32::from_le_bytes(block[..4].try_into().unwrap()));
     assert_eq!(rng.next_u64(), u64::from_le_bytes(block[4..12].try_into().unwrap()));
     let mut try_filled = [0u8; 20];
     rng.try_fill_bytes(&mut try_filled).unwrap();
     assert_eq!(try_filled, block[12..]);
+}
+
+/// A seed reused for the same Message A gives the same inner layer, so a retried request still
+/// matches, and reused for another body gives a different ML-KEM ciphertext and reply secret.
+#[test]
+fn seeded_rng_binds_message_a() {
+    let seed: [u8; 32] = input("seeded RNG seed", 32).try_into().unwrap();
+    let (_, receiver) = secp_keypair("receiver key");
+    let (_, reply) = secp_keypair("reply key");
+    let ek = MlKemSecretKey::from_seed(
+        input("receiver ML-KEM seed", MLKEM_SEED_BYTES).try_into().unwrap(),
+    )
+    .encapsulation_key();
+    let encrypt = |body: &[u8]| {
+        let (message_a, secret) = encrypt_message_a(
+            body.to_vec(),
+            reply.public_key(),
+            receiver.public_key(),
+            &ek,
+            seed,
+            &mut hpke::rand_core::OsRng,
+        )
+        .unwrap();
+        (open_base(&message_a, receiver.secret_key(), INFO_A_PQ).unwrap(), secret)
+    };
+
+    let (inner, secret) = encrypt(b"psbt-one");
+    assert_eq!(encrypt(b"psbt-one"), (inner.clone(), secret.clone()));
+    let (other_inner, other_secret) = encrypt(b"psbt-two");
+    assert_ne!(other_inner[..MLKEM_CT_BYTES], inner[..MLKEM_CT_BYTES]);
+    assert_ne!(other_secret, secret);
 }

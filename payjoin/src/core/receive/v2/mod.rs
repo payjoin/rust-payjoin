@@ -4201,7 +4201,7 @@ pub mod test {
             reply.public_key(),
             receiver_key,
             &ek,
-            &mut hpke::rand_core::OsRng,
+            [1; 32],
             &mut hpke::rand_core::OsRng,
         )?;
         let (_, response) =

@@ -48,7 +48,7 @@ use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
-use crate::pq::{ReplySecret, SeededRng};
+use crate::pq::ReplySecret;
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -344,9 +344,9 @@ impl SenderPq {
             body,
             reply_pk,
             receiver_pk,
-            &self.ek,
+            self.ek.as_slice().try_into().expect("checked encapsulation key"),
+            self.encapsulation_seed,
             &mut hpke::rand_core::OsRng,
-            &mut SeededRng::new(self.encapsulation_seed),
         )
     }
 
@@ -683,8 +683,13 @@ impl Sender<PollingForProposal> {
                 Vec::new(),
                 &reply_pk,
                 receiver_pk,
-                &pq.ek,
-                &mut hpke::rand_core::OsRng,
+                pq.ek.as_slice().try_into().expect("checked encapsulation key"),
+                {
+                    use hpke::rand_core::RngCore;
+                    let mut fresh = [0u8; 32];
+                    hpke::rand_core::OsRng.fill_bytes(&mut fresh);
+                    fresh
+                },
                 &mut hpke::rand_core::OsRng,
             )
             .map(|(message_a, _)| message_a),

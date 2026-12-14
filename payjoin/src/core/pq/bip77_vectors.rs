@@ -160,6 +160,7 @@ fn key_message_error(
         Err(KeyMessageError::FieldLength) => "field_length",
         Err(KeyMessageError::TweakMismatch) => "tweak_mismatch",
         Err(KeyMessageError::InvalidEncapsulationKey) => "invalid_encapsulation_key",
+        Err(KeyMessageError::ConfigLength(_)) => "config_length",
         Err(KeyMessageError::Config) => "config",
         Err(KeyMessageError::ConfigNotListed) => "config_not_listed",
     }

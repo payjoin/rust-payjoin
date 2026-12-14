@@ -259,7 +259,7 @@ const MAX_PQ_CONFIG_BYTES: usize = KEY_MESSAGE_PLAINTEXT_BYTES
 /// offers HKDF-SHA256 with ChaCha20Poly1305 and is short enough to fit a key message.
 pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
     if config.len() > MAX_PQ_CONFIG_BYTES {
-        return Err(KeyMessageError::FieldLength);
+        return Err(KeyMessageError::ConfigLength(config.len()));
     }
     // key_id(1) || kem_id(2) || public key(1184) || u16be(suites length) || suites
     let kem_id = config.get(1..CONFIG_HEADER_BYTES).ok_or(KeyMessageError::Config)?;
@@ -579,12 +579,14 @@ pub(crate) enum KeyMessageError {
     Length(usize),
     /// The key message does not decrypt under the key derived from the receiver key.
     Decryption,
-    /// A length field overruns the key message, or a configuration is too long to fit one.
+    /// A length field overruns the key message.
     FieldLength,
     /// The internal key and the keys do not tweak to the URI's receiver key.
     TweakMismatch,
     /// The encapsulation key fails the FIPS 203 encapsulation key check.
     InvalidEncapsulationKey,
+    /// The configuration is too long to fit a key message.
+    ConfigLength(usize),
     /// The ML-KEM-768 configuration is malformed, lists a suite the OHTTP client does not know,
     /// or lacks HKDF-SHA256 with ChaCha20Poly1305.
     Config,
@@ -601,6 +603,10 @@ impl fmt::Display for KeyMessageError {
             FieldLength => write!(f, "key message field overruns the message"),
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
             InvalidEncapsulationKey => write!(f, "invalid ML-KEM-768 encapsulation key"),
+            ConfigLength(len) => write!(
+                f,
+                "key configuration is {len} bytes, more than the {MAX_PQ_CONFIG_BYTES} a key message holds"
+            ),
             Config => write!(
                 f,
                 "key configuration is not ML-KEM-768 with HKDF-SHA256 and ChaCha20Poly1305"
@@ -696,10 +702,13 @@ mod tests {
 
         let mut too_long = longest;
         too_long.push(0);
-        assert_eq!(validate_pq_config(&too_long), Err(KeyMessageError::FieldLength));
+        assert_eq!(
+            validate_pq_config(&too_long),
+            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 1))
+        );
         assert_eq!(
             validate_pq_config(&config_with_suites(1186)),
-            Err(KeyMessageError::FieldLength)
+            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 4))
         );
     }
 

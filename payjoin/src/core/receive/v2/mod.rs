@@ -51,8 +51,8 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse,
+    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpEncapsulationError,
+    OhttpKeys, OhttpResponse,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -890,7 +890,7 @@ impl Receiver<Initialized> {
         }
         let (body, ohttp_ctx) = self.fallback_req_body()?;
         let req = Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ohttp_ctx)))
+        Ok((req, ohttp_ctx))
     }
 
     /// Process the Payjoin directory polling response.
@@ -910,7 +910,7 @@ impl Receiver<Initialized> {
         ProtocolError,
     > {
         let current_state = self.clone();
-        let proposal = match self.inner_process_res(body, context.into_inner()) {
+        let proposal = match self.inner_process_res(body, context) {
             Ok(proposal) => proposal,
             Err(e) => match e {
                 ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
@@ -951,7 +951,7 @@ impl Receiver<Initialized> {
     fn inner_process_res(
         self,
         body: &[u8],
-        context: ohttp::ClientResponse,
+        context: OhttpResponse,
     ) -> Result<Option<(OriginalPayload, Option<HpkePublicKey>)>, ProtocolError> {
         let body = match process_get_res(body, context)
             .map_err(|e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into()))?
@@ -971,17 +971,17 @@ impl Receiver<Initialized> {
         }
     }
 
-    fn fallback_req_body(
-        &self,
-    ) -> Result<
-        ([u8; crate::directory::ENCAPSULATED_MESSAGE_BYTES], ohttp::ClientResponse),
-        OhttpEncapsulationError,
-    > {
+    fn fallback_req_body(&self) -> Result<(Vec<u8>, OhttpResponse), OhttpEncapsulationError> {
         let fallback_target = mailbox_endpoint(
             &self.session_context.directory,
             &self.session_context.proposal_mailbox_id(),
         );
-        ohttp_encapsulate(&self.session_context.ohttp_keys, "GET", fallback_target.as_str(), None)
+        ohttp_encapsulate(
+            Encapsulation::Classic(&self.session_context.ohttp_keys),
+            "GET",
+            fallback_target.as_str(),
+            None,
+        )
     }
 
     fn extract_proposal_from_v1(self, response: &str) -> Result<OriginalPayload, ProtocolError> {
@@ -1931,14 +1931,14 @@ impl Receiver<PayjoinProposal> {
         }
         tracing::trace!("Payjoin PSBT target: {}", target_resource.as_str());
         let (body, ctx) = ohttp_encapsulate(
-            &self.session_context.ohttp_keys,
+            Encapsulation::Classic(&self.session_context.ohttp_keys),
             method,
             target_resource.as_str(),
             Some(&body),
         )?;
 
         let req = Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ctx)))
+        Ok((req, ctx))
     }
 
     /// Process the Payjoin directory response to the posted Payjoin proposal.
@@ -1956,7 +1956,7 @@ impl Receiver<PayjoinProposal> {
         Receiver<PendingFallback>,
         Self,
     > {
-        match process_post_res(res, ohttp_context.into_inner()) {
+        match process_post_res(res, ohttp_context) {
             Ok(_) => MaybeFatalTransition::success(
                 SessionEvent::PostedPayjoinProposal(),
                 Receiver {
@@ -2050,11 +2050,15 @@ impl Receiver<HasReplyableError> {
                 err.to_json().to_string().as_bytes().to_vec()
             }
         };
-        let (body, ohttp_ctx) =
-            ohttp_encapsulate(&session_context.ohttp_keys, "POST", mailbox.as_str(), Some(&body))
-                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        let (body, ohttp_ctx) = ohttp_encapsulate(
+            Encapsulation::Classic(&session_context.ohttp_keys),
+            "POST",
+            mailbox.as_str(),
+            Some(&body),
+        )
+        .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
         let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ohttp_ctx)))
+        Ok((req, ohttp_ctx))
     }
 
     /// Process the Payjoin directory response to the posted replyable error.
@@ -2076,7 +2080,7 @@ impl Receiver<HasReplyableError> {
         let protocol_error =
             |e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
 
-        match (process_post_res(res, ohttp_context.into_inner()), pending) {
+        match (process_post_res(res, ohttp_context), pending) {
             (Ok(_), Some(pending_fallback)) =>
                 MaybeTerminalSuccessTransition::advance(event, pending_fallback),
             (Ok(_), None) => MaybeTerminalSuccessTransition::terminate(event),

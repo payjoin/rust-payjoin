@@ -550,10 +550,14 @@ mod tests {
         let cert_der = cert_key.cert.der().to_vec();
         let key = PrivateKeyDer::try_from(cert_key.signing_key.serialize_der())
             .expect("key should parse");
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
-            .expect("TLS config should build");
+        let config = ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+        .expect("TLS config should build");
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
         let port = listener.local_addr().expect("listener should have an address").port();

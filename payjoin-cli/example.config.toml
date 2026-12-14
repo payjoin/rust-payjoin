@@ -48,8 +48,10 @@ rpcpassword = "password"
 
 # Version 2 Configuration
 # [v2]
-# pj_directories = ["https://payjo.in", "https://lets.payjo.in"]
-# ohttp_relays = ["https://pj.benalleng.com", "https://pj.bobspacebkk.com", "https://payjoin.achow101.com", "https://example.com"]
+# # The defaults: the operators listed at https://payjoin.org/mailroom. A session
+# # never uses a relay and a directory of the same operator.
+# pj_directories = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
+# ohttp_relays = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
 # # Optional: The HPKE keys which need to be fetched ahead of time from the pj_endpoint
 # # for the payjoin packets to be encrypted.
 # # These can now be fetched and no longer need to be configured.

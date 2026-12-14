@@ -22,6 +22,12 @@
 //! body longer than an OHTTP response can be. The library's OHTTP key fetch
 //! sets its own 10 second timeout.
 //!
+//! The relay sees the client's IP address and the directory sees its mailbox,
+//! so an operator running both could link the two. A request never goes
+//! through a relay under the registrable domain of the session's directory,
+//! and a receiver only picks a directory that has a relay under another
+//! domain.
+//!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
 //!
@@ -74,12 +80,26 @@ impl MailroomManager {
         self.failed_directories.lock().expect("Lock should not be poisoned").push(directory);
     }
 
-    /// The configured relays in a new random order.
-    pub fn shuffled_relays(&self) -> Result<Vec<Url>> {
+    /// The configured relays that may carry requests to `directory`, in a new
+    /// random order.
+    ///
+    /// Fails when no relay is configured, or when every configured relay is
+    /// under `directory`'s registrable domain.
+    pub fn relays_for(&self, directory: &Url) -> Result<Vec<Url>> {
         use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
-        let mut relays = self.config.v2()?.ohttp_relays.clone();
-        if relays.is_empty() {
+        let configured = &self.config.v2()?.ohttp_relays;
+        if configured.is_empty() {
             return Err(anyhow!("No OHTTP relays configured"));
+        }
+        let mut relays: Vec<Url> =
+            configured.iter().filter(|r| independent(r, directory)).cloned().collect();
+        if relays.is_empty() {
+            return Err(anyhow!(
+                "Every configured OHTTP relay is run under {}, the domain of directory {directory}. \
+                 A relay and a directory of one operator could link your IP address to your \
+                 mailbox, so add an ohttp_relays entry run by another operator.",
+                registrable_domain(directory).unwrap_or_default()
+            ));
         }
         relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
         Ok(relays)
@@ -96,13 +116,15 @@ impl MailroomManager {
     /// transiently. A transient rejection and a request that every relay
     /// failed both return [`RelayOutcome::Transient`] with the reason, to be
     /// retried later. Returns an error only if building the request fails for
-    /// a reason other than expiry, or if there are no relays.
+    /// a reason other than expiry, or if no relay may carry requests to
+    /// `directory`, the session's directory (see [`Self::relays_for`]).
     pub(crate) async fn post_via_relay<S: RelayExchange>(
         &self,
         state: S,
+        directory: &Url,
         persister: &S::Persister,
     ) -> Result<RelayOutcome<S>> {
-        self.post_via_relays(self.shuffled_relays()?, state, persister).await
+        self.post_via_relays(self.relays_for(directory)?, state, persister).await
     }
 
     /// [`Self::post_via_relay`], trying `relays` in the given order.
@@ -184,16 +206,35 @@ impl MailroomManager {
         }
     }
 
+    /// Pick a directory at random among those that have not failed and have a
+    /// configured relay under another registrable domain.
     pub fn choose_directory(&self) -> Result<Url> {
         use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
-        let directories = &self.config.v2()?.pj_directories;
+        let v2 = self.config.v2()?;
+        if v2.ohttp_relays.is_empty() {
+            return Err(anyhow!("No OHTTP relays configured"));
+        }
         let failed_directories =
             self.failed_directories.lock().expect("Lock should not be poisoned");
-        let remaining_directories: Vec<_> =
-            directories.iter().filter(|d| !failed_directories.contains(d)).cloned().collect();
-
-        if remaining_directories.is_empty() {
+        let working_directories: Vec<_> =
+            v2.pj_directories.iter().filter(|d| !failed_directories.contains(d)).collect();
+        if working_directories.is_empty() {
             return Err(anyhow!("No valid directories available"));
+        }
+        let remaining_directories: Vec<Url> = working_directories
+            .iter()
+            .filter(|d| v2.ohttp_relays.iter().any(|r| independent(r, d)))
+            .map(|d| (*d).clone())
+            .collect();
+        // A directory is left out only when every relay shares its domain, so
+        // when none is left, every relay and directory shares one domain.
+        if remaining_directories.is_empty() {
+            return Err(anyhow!(
+                "Every OHTTP relay and every remaining directory is run under {}. A relay and \
+                 a directory of one operator could link your IP address to your mailbox, so \
+                 add an ohttp_relays entry run by another operator.",
+                registrable_domain(working_directories[0]).unwrap_or_default()
+            ));
         }
 
         remaining_directories
@@ -213,7 +254,7 @@ impl MailroomManager {
     }
 
     async fn fetch_ohttp_keys_from_directory(&self, directory: &Url) -> Result<ValidatedOhttpKeys> {
-        self.fetch_ohttp_keys_via(self.shuffled_relays()?, directory).await
+        self.fetch_ohttp_keys_via(self.relays_for(directory)?, directory).await
     }
 
     /// Fetch OHTTP keys from `directory`, trying `relays` in the given order.
@@ -312,6 +353,37 @@ async fn read_limited_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The directory a session talks to, from a `pj` endpoint: the endpoint
+/// without the mailbox path and the key material in the fragment.
+pub(crate) fn directory_of(endpoint: &str) -> Result<Url> {
+    Url::parse(endpoint)
+        .and_then(|url| url.join("/"))
+        .with_context(|| format!("Invalid payjoin endpoint: {endpoint}"))
+}
+
+/// Whether `relay` may carry requests to `directory`: they must not share a
+/// registrable domain. Hosts without one, such as `localhost` or an IP
+/// address, are never matched.
+fn independent(relay: &Url, directory: &Url) -> bool {
+    match registrable_domain(directory) {
+        Some(domain) => registrable_domain(relay).as_ref() != Some(&domain),
+        None => true,
+    }
+}
+
+/// The last two labels of a URL's host name, standing in for the entity that
+/// operates it. Without a public suffix list this over-matches: it treats
+/// `a.co.uk` and `b.co.uk` as one entity. It never misses a pair under the
+/// same registrable domain, because a registrable domain has at least two
+/// labels. IP addresses and single-label hosts have no registrable domain.
+fn registrable_domain(url: &Url) -> Option<String> {
+    let host = url.domain()?.trim_end_matches('.');
+    let mut labels = host.rsplit('.');
+    let top = labels.next()?;
+    let second = labels.next()?;
+    Some(format!("{second}.{top}").to_ascii_lowercase())
 }
 
 pub(crate) struct ValidatedOhttpKeys {
@@ -966,6 +1038,15 @@ mod tests {
         db: &Arc<Database>,
     ) -> (payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>, ReceiverPersister)
     {
+        receiver_session_on(db, DIRECTORY)
+    }
+
+    /// A receiver session polling `directory` with the test OHTTP keys.
+    fn receiver_session_on(
+        db: &Arc<Database>,
+        directory: &str,
+    ) -> (payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>, ReceiverPersister)
+    {
         let keys = payjoin::OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
             .expect("test keys should decode");
         let address = payjoin::bitcoin::Address::p2wsh(
@@ -973,7 +1054,7 @@ mod tests {
             payjoin::bitcoin::Network::Regtest,
         );
         let persister = ReceiverPersister::new(db.clone()).expect("persister should open");
-        let receiver = payjoin::receive::v2::ReceiverBuilder::new(address, DIRECTORY, keys)
+        let receiver = payjoin::receive::v2::ReceiverBuilder::new(address, directory, keys)
             .expect("builder should accept the directory")
             .build()
             .save(&persister)
@@ -1068,5 +1149,157 @@ mod tests {
         assert!(matches!(outcome, RelayOutcome::Expired));
         assert_eq!(good.requests(), 0);
         assert_eq!(counts(&db, &good), None);
+    }
+
+    /// Mailrooms run by three operators, each serving as relay and directory
+    /// from one URL.
+    const MAILROOMS: [&str; 3] =
+        ["https://pj.one.example", "https://payjoin.lab.two.example", "https://three.example"];
+
+    /// A manager configured with `relays` and `directories` by URL.
+    fn manager_for(relays: &[&str], directories: &[&str], db_dir: &Path) -> MailroomManager {
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--ohttp-relays",
+            &relays.join(","),
+            "--pj-directories",
+            &directories.join(","),
+            "history",
+        ]);
+        let config = Config::new(&cli).expect("config should be valid");
+        let db = Database::create(db_dir.join("payjoin.sqlite")).expect("database should open");
+        MailroomManager::new(config, Arc::new(db))
+    }
+
+    fn url(s: &str) -> Url { Url::parse(s).expect("URL should be valid") }
+
+    /// With every operator running both roles, a session never gets a relay
+    /// of its directory's operator, however the picks fall, and every other
+    /// operator's relay stays in use.
+    #[test]
+    fn relay_of_the_directory_operator_is_never_used() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&MAILROOMS, &MAILROOMS, tmp.path());
+        for _ in 0..200 {
+            let directory = manager.choose_directory().expect("a directory should be chosen");
+            let relays = manager.relays_for(&directory).expect("other operators' relays remain");
+            assert_eq!(relays.len(), MAILROOMS.len() - 1, "{directory}: {relays:?}");
+            for relay in &relays {
+                assert_ne!(registrable_domain(relay), registrable_domain(&directory));
+            }
+        }
+    }
+
+    /// A directory whose operator runs every relay has no relay to use, and
+    /// the error names the shared domain. Nothing is sent.
+    #[tokio::test]
+    async fn no_relay_for_a_directory_of_the_relays_operator() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(
+            &["https://pj.one.example", "https://ohttp.one.example"],
+            &["https://one.example"],
+            tmp.path(),
+        );
+        let directory = url("https://one.example");
+
+        let err = manager.relays_for(&directory).expect_err("every relay is the directory's");
+        assert!(err.to_string().contains("run under one.example"), "unexpected error: {err}");
+        let err = manager
+            .post_via_relay(MockSession { expired: false }, &directory, &())
+            .await
+            .err()
+            .expect("there is no relay to post through");
+        assert!(err.to_string().contains("run under one.example"), "unexpected error: {err}");
+        let err = manager
+            .fetch_ohttp_keys_from_directory(&directory)
+            .await
+            .err()
+            .expect("there is no relay to fetch keys through");
+        assert!(err.to_string().contains("run under one.example"), "unexpected error: {err}");
+    }
+
+    /// A receiver only picks a directory it has an independent relay for,
+    /// and fails, naming the domain, when there is none.
+    #[test]
+    fn receiver_skips_directories_of_the_relays_operator() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&[MAILROOMS[0]], &MAILROOMS[..2], tmp.path());
+        for _ in 0..100 {
+            assert_eq!(manager.choose_directory().unwrap(), url(MAILROOMS[1]));
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&[MAILROOMS[0]], &[MAILROOMS[0]], tmp.path());
+        let err = manager.choose_directory().expect_err("the only directory shares the relay");
+        assert!(err.to_string().contains("run under one.example"), "unexpected error: {err}");
+    }
+
+    /// A resumed receiver and the sender both recover the directory from the
+    /// session's Payjoin URI, so neither gets a relay of its operator.
+    #[test]
+    fn session_directory_comes_from_the_payjoin_uri() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&MAILROOMS, &MAILROOMS, tmp.path());
+        let db = Arc::new(
+            Database::create(tmp.path().join("sessions.sqlite")).expect("database should open"),
+        );
+        let (receiver, persister) = receiver_session_on(&db, MAILROOMS[0]);
+        let shared_uri = receiver.pj_uri().to_string();
+        drop(receiver);
+
+        let (_, history) =
+            payjoin::receive::v2::replay_event_log(&persister).expect("the session should replay");
+        let resumed = directory_of(&history.pj_uri().extras().endpoint()).unwrap();
+        let sender_uri = payjoin::Uri::try_from(shared_uri.as_str())
+            .expect("the URI should parse")
+            .assume_checked()
+            .check_pj_supported()
+            .expect("the URI should support Payjoin");
+        let sent_to = directory_of(&sender_uri.extras().endpoint()).unwrap();
+
+        // The shared URI is upper case, so only the domain, which is
+        // compared case-insensitively, is the same.
+        assert_eq!(registrable_domain(&resumed).as_deref(), Some("one.example"));
+        assert_eq!(registrable_domain(&sent_to).as_deref(), Some("one.example"));
+        for _ in 0..100 {
+            let relays = manager.relays_for(&resumed).unwrap();
+            assert!(!relays.contains(&url(MAILROOMS[0])), "{relays:?}");
+        }
+    }
+
+    /// Every default directory keeps the relays of the other default
+    /// operators.
+    #[test]
+    fn default_relays_pair_with_every_default_directory() {
+        use crate::app::config::DEFAULT_MAILROOMS;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&DEFAULT_MAILROOMS, &DEFAULT_MAILROOMS, tmp.path());
+        for directory in DEFAULT_MAILROOMS {
+            let relays = manager.relays_for(&url(directory)).expect("other operators remain");
+            assert_eq!(relays.len(), DEFAULT_MAILROOMS.len() - 1, "{directory}: {relays:?}");
+        }
+    }
+
+    #[test]
+    fn registrable_domain_is_the_last_two_host_labels() {
+        let domain = |s| registrable_domain(&url(s));
+        assert_eq!(
+            domain("https://pj.pow.plan-b.foundation").as_deref(),
+            Some("plan-b.foundation")
+        );
+        assert_eq!(domain("https://a.b.Example.COM.").as_deref(), Some("example.com"));
+        assert_eq!(domain("https://example.com").as_deref(), Some("example.com"));
+        assert_eq!(domain("https://localhost:8080"), None);
+        assert_eq!(domain("http://127.0.0.1:8080"), None);
+        assert_eq!(domain("http://[::1]:8080"), None);
+    }
+
+    /// Hosts without a registrable domain, as in local test setups, are
+    /// never paired by the rule.
+    #[test]
+    fn hosts_without_a_registrable_domain_are_independent() {
+        assert!(independent(&url("http://localhost:1234"), &url("https://localhost:4443")));
+        assert!(independent(&url("http://127.0.0.1:1234"), &url("https://127.0.0.1:4443")));
+        assert!(independent(&url("http://127.0.0.1:1234"), &url("https://one.example")));
     }
 }

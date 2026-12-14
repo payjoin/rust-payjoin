@@ -320,12 +320,22 @@ fn add_v1_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
         .set_override_option("v1.pj_endpoint", pj_endpoint)
 }
 
+/// The mailrooms listed at <https://payjoin.org/mailroom>, each run by a
+/// different operator that serves both an OHTTP relay and a payjoin
+/// directory from one URL. They are the default `pj_directories`.
+#[cfg(feature = "v2")]
+pub(crate) const DEFAULT_MAILROOMS: [&str; 3] = [
+    "https://pj.pow.plan-b.foundation",
+    "https://payjoin.lab.vinteum.org",
+    "https://pj.bobspacebkk.com",
+];
+
 /// Set up default values and CLI overrides for v2-specific settings
 #[cfg(feature = "v2")]
 fn add_v2_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
     // Set default values
     let config = config
-        .set_default("v2.pj_directories", vec!["https://payjo.in", "https://lets.payjo.in"])?
+        .set_default("v2.pj_directories", DEFAULT_MAILROOMS.to_vec())?
         .set_default("v2.ohttp_keys", None::<String>)?;
 
     // Override config values with command line arguments if applicable
@@ -470,5 +480,41 @@ mod tests {
     #[test]
     fn accepts_explicit_port_with_different_explicit_endpoint_port() {
         Config::new(&cli("3000", "https://example.com:443/")).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "v2"))]
+mod v2_tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::Cli;
+
+    #[test]
+    fn default_directories() {
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--bip77",
+            "--ohttp-relays",
+            "https://pj.benalleng.com",
+            "receive",
+            "50000",
+        ]);
+        let directories: Vec<String> = Config::new(&cli)
+            .unwrap()
+            .v2()
+            .unwrap()
+            .pj_directories
+            .iter()
+            .map(|url| url.to_string())
+            .collect();
+        assert_eq!(
+            directories,
+            [
+                "https://pj.pow.plan-b.foundation/",
+                "https://payjoin.lab.vinteum.org/",
+                "https://pj.bobspacebkk.com/",
+            ]
+        );
     }
 }

@@ -1267,6 +1267,19 @@ mod tests {
         }
     }
 
+    /// Every default directory keeps the relays of the other default
+    /// operators.
+    #[test]
+    fn default_relays_pair_with_every_default_directory() {
+        use crate::app::config::DEFAULT_MAILROOMS;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&DEFAULT_MAILROOMS, &DEFAULT_MAILROOMS, tmp.path());
+        for directory in DEFAULT_MAILROOMS {
+            let relays = manager.relays_for(&url(directory)).expect("other operators remain");
+            assert_eq!(relays.len(), DEFAULT_MAILROOMS.len() - 1, "{directory}: {relays:?}");
+        }
+    }
+
     #[test]
     fn registrable_domain_is_the_last_two_host_labels() {
         let domain = |s| registrable_domain(&url(s));

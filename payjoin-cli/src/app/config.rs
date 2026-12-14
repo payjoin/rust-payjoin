@@ -322,7 +322,11 @@ fn add_v1_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
 
 /// The mailrooms listed at <https://payjoin.org/mailroom>, each run by a
 /// different operator that serves both an OHTTP relay and a payjoin
-/// directory from one URL. They are the default `pj_directories`.
+/// directory from one URL. They are the default `pj_directories` and
+/// `ohttp_relays`. Every operator is used so that the client is not
+/// fingerprinted by a subset, and a session never pairs a relay with a
+/// directory of the same operator, which leaves two relays for each
+/// directory.
 #[cfg(feature = "v2")]
 pub(crate) const DEFAULT_MAILROOMS: [&str; 3] = [
     "https://pj.pow.plan-b.foundation",
@@ -336,6 +340,7 @@ fn add_v2_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
     // Set default values
     let config = config
         .set_default("v2.pj_directories", DEFAULT_MAILROOMS.to_vec())?
+        .set_default("v2.ohttp_relays", DEFAULT_MAILROOMS.to_vec())?
         .set_default("v2.ohttp_keys", None::<String>)?;
 
     // Override config values with command line arguments if applicable
@@ -516,5 +521,20 @@ mod v2_tests {
                 "https://pj.bobspacebkk.com/",
             ]
         );
+    }
+
+    #[test]
+    fn default_relays_are_the_default_directories() {
+        let cli = Cli::parse_from(["payjoin-cli", "--bip77", "receive", "50000"]);
+        let config = Config::new(&cli).unwrap();
+        let v2 = config.v2().unwrap();
+        let strings = |urls: &[Url]| urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
+        let mailrooms = [
+            "https://pj.pow.plan-b.foundation/",
+            "https://payjoin.lab.vinteum.org/",
+            "https://pj.bobspacebkk.com/",
+        ];
+        assert_eq!(strings(&v2.ohttp_relays), mailrooms);
+        assert_eq!(strings(&v2.pj_directories), mailrooms);
     }
 }

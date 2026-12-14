@@ -739,4 +739,22 @@ mod tests {
             assert!(keys.key_config().is_ok(), "{suites}");
         }
     }
+
+    /// A receiver that offered the post-quantum layer still opens a classic Message A, from a
+    /// sender that does not implement it, and gets no reply secret.
+    #[test]
+    fn decrypt_message_a_accepts_classic() {
+        let receiver = HpkeKeyPair::gen_keypair();
+        let reply = HpkeKeyPair::gen_keypair();
+        let mlkem_key = MlKemSecretKey::from_seed([3; MLKEM_SEED_BYTES]);
+        let body = b"classic body".to_vec();
+        let message_a =
+            crate::hpke::encrypt_message_a(body.clone(), reply.public_key(), receiver.public_key())
+                .unwrap();
+        let (opened, reply_pk, secret) =
+            decrypt_message_a(&message_a, receiver.secret_key(), &mlkem_key).unwrap();
+        assert_eq!(&opened[..body.len()], &body[..]);
+        assert_eq!(&reply_pk, reply.public_key());
+        assert_eq!(secret, None);
+    }
 }

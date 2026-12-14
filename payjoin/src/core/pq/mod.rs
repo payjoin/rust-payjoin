@@ -759,4 +759,17 @@ mod tests {
         assert_eq!(&reply_pk, reply.public_key());
         assert_eq!(secret, None);
     }
+
+    /// A stored ML-KEM key deserializes to the same seed, and a seed of any other length is
+    /// refused.
+    #[test]
+    fn mlkem_secret_key_serde() {
+        let key = MlKemSecretKey::from_seed(std::array::from_fn(|i| i as u8));
+        let json = serde_json::to_string(&key).unwrap();
+        assert_eq!(serde_json::from_str::<MlKemSecretKey>(&json).unwrap(), key);
+        for len in [0, MLKEM_SEED_BYTES - 1, MLKEM_SEED_BYTES + 1] {
+            let json = serde_json::to_string(&vec![0u8; len]).unwrap();
+            assert!(serde_json::from_str::<MlKemSecretKey>(&json).is_err(), "{len}");
+        }
+    }
 }

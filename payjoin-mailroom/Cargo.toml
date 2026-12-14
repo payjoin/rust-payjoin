@@ -113,3 +113,6 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = [
   "aws_lc_rs",
 ] }
 uuid = { version = "1.18.0", features = ["v4"] }
+
+[lints]
+workspace = true

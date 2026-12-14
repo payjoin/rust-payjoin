@@ -1221,6 +1221,44 @@ mod tests {
         assert!(String::from_utf8(body).unwrap().contains("ohttp-key"));
     }
 
+    /// The gateway checks only the KEM a request's header names, so the `ohttp` crate must refuse
+    /// a request whose key ID belongs to a configuration with another KEM. Otherwise an outer
+    /// request naming the secp256k1 KEM but sealed to the ML-KEM-768 key would rest on ML-KEM
+    /// alone, and an inner request could do the reverse.
+    #[tokio::test]
+    async fn gateway_refuses_a_header_kem_that_does_not_match_the_key_id() {
+        use payjoin_test_utils::rfc9458;
+        let (mut svc, classic_pk, pq_pk) = keyed_service().await;
+
+        let (request, _) = rfc9458::encapsulate_request_with_header_kem(
+            2,
+            rfc9458::KEM_SECP256K1,
+            rfc9458::KEM_ML_KEM_768,
+            &pq_pk,
+            &[1; 32],
+            &mailbox_get(),
+        );
+        let (status, body) = call_gateway(&mut svc, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8(body).unwrap().contains("ohttp-key"));
+
+        let (inner_req, _) = rfc9458::encapsulate_request_with_header_kem(
+            1,
+            rfc9458::KEM_ML_KEM_768,
+            rfc9458::KEM_SECP256K1,
+            &classic_pk,
+            &[1; 32],
+            &mailbox_get(),
+        );
+        let (request, secret) = nested_request(&classic_pk, &inner_req);
+        let (status, response) = call_gateway(&mut svc, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer(&secret, &response), Answer::Nested(400));
+        let outer = open_bhttp_response(&secret, &response);
+        assert_eq!(outer.header().get(b"content-type"), Some(&b"application/problem+json"[..]));
+        assert!(String::from_utf8(outer.content().to_vec()).unwrap().contains("ohttp-key"));
+    }
+
     /// The inner request of a nested request must use the ML-KEM-768 key. One sealed to the
     /// secp256k1 key is refused.
     #[tokio::test]

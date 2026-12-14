@@ -72,8 +72,21 @@ pub fn encapsulate_request(
     ikm_e: &[u8],
     bhttp: &[u8],
 ) -> (Vec<u8>, ResponseSecret) {
-    let hdr = header(key_id, kem);
-    let info = info(&hdr);
+    encapsulate_request_with_header_kem(key_id, kem, kem, pk, ikm_e, bhttp)
+}
+
+/// Like [`encapsulate_request`], but the header sent names `header_kem` while the request is
+/// sealed with `kem` and bound to a header naming `kem`, as a client trying to slip past a
+/// gateway's KEM checks would send it.
+pub fn encapsulate_request_with_header_kem(
+    key_id: u8,
+    header_kem: u16,
+    kem: u16,
+    pk: &[u8],
+    ikm_e: &[u8],
+    bhttp: &[u8],
+) -> (Vec<u8>, ResponseSecret) {
+    let info = info(&header(key_id, kem));
     let mut rng = FixedRng(ikm_e.to_vec());
     let (enc, ct, secret) = match kem {
         KEM_SECP256K1 => {
@@ -106,7 +119,7 @@ pub fn encapsulate_request(
         }
         other => panic!("unsupported KEM {other:#06x}"),
     };
-    let mut request = hdr;
+    let mut request = header(key_id, header_kem);
     request.extend_from_slice(&enc);
     request.extend_from_slice(&ct);
     (request, ResponseSecret { secret, enc })

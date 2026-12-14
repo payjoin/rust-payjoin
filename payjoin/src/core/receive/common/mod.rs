@@ -6,8 +6,8 @@ use std::cmp::{max, min};
 use std::collections::HashSet;
 
 use bitcoin::psbt::Psbt;
+use bitcoin::secp256k1::rand;
 use bitcoin::secp256k1::rand::seq::SliceRandom;
-use bitcoin::secp256k1::rand::{self, Rng};
 use bitcoin::{Amount, FeeRate, Script, TxIn, TxOut, Weight};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,15 @@ impl OriginalContext {
         }
         Self { original_psbt, params }
     }
+}
+
+/// The fee rate `fee` pays for `weight`, saturating at the maximum rate.
+///
+/// `Amount / Weight` multiplies the fee by 1000 unchecked, which overflows for
+/// the fees a receiver's input weights and fee rates can produce.
+fn proposed_fee_rate(fee: Amount, weight: Weight) -> FeeRate {
+    let sat_per_kwu = u128::from(fee.to_sat()) * 1000 / u128::from(weight.to_wu().max(1));
+    FeeRate::from_sat_per_kwu(u64::try_from(sat_per_kwu).unwrap_or(u64::MAX))
 }
 
 /// The RNG-mutated state under construction. Commit events persist each step's
@@ -158,6 +167,19 @@ impl WantsOutputs {
             });
         if drain_pays_sender {
             return Err(InternalOutputSubstitutionError::DrainScriptPaysSender.into());
+        }
+        // The sender's fee output is found again by value and script, so a
+        // receiver output identical to it could be charged the sender's fee
+        // contribution in its place. Sanitized params guarantee the index
+        // points at a sender output.
+        let duplicates_sender_fee_output = self
+            .original
+            .params
+            .additional_fee_contribution
+            .and_then(|(_, index)| self.original.original_psbt.unsigned_tx.output.get(index))
+            .is_some_and(|fee_output| replacement_outputs.contains(fee_output));
+        if duplicates_sender_fee_output {
+            return Err(InternalOutputSubstitutionError::DuplicatesSenderFeeOutput.into());
         }
         // Substitute the existing receiver outputs, keeping the sender/receiver output ordering
         for (i, original_output) in
@@ -304,13 +326,17 @@ impl WantsInputs {
             return Err(InternalCoinSelectionError::UnsupportedOutputLength.into());
         }
 
+        // The receiver output grows by the candidate's value, so only the
+        // other output keeps its current value after the contribution.
         let min_out_sats = self
             .proposal
             .payjoin_psbt
             .unsigned_tx
             .output
             .iter()
-            .map(|output| output.value)
+            .enumerate()
+            .filter(|(vout, _)| *vout != self.proposal.change_vout)
+            .map(|(_, output)| output.value)
             .min()
             .unwrap_or(Amount::MAX_MONEY);
 
@@ -362,6 +388,16 @@ impl WantsInputs {
         self,
         inputs: impl IntoIterator<Item = InputPair>,
     ) -> Result<WantsInputs, InputContributionError> {
+        self.contribute_inputs_with_rng(inputs, &mut rand::thread_rng())
+    }
+
+    /// [`contribute_inputs`](Self::contribute_inputs) with the insertion `rng`
+    /// injected, so tests can seed it.
+    pub(crate) fn contribute_inputs_with_rng<R: rand::Rng>(
+        self,
+        inputs: impl IntoIterator<Item = InputPair>,
+        rng: &mut R,
+    ) -> Result<WantsInputs, InputContributionError> {
         let mut payjoin_psbt = self.proposal.payjoin_psbt.clone();
         // The payjoin proposal must not introduce mixed input sequence numbers
         let original_sequence = self
@@ -393,11 +429,12 @@ impl WantsInputs {
         }
 
         // Insert contributions at random indices for privacy
-        let mut rng = rand::thread_rng();
         let receiver_input_amount =
             checked_sum(inputs.iter().map(|input_pair| input_pair.previous_txout().value))?;
         for input_pair in inputs.clone() {
-            let index = rng.gen_range(0..=self.proposal.payjoin_psbt.unsigned_tx.input.len());
+            // Draw from the growing PSBT, or later contributions could only
+            // land among the first inputs.
+            let index = rng.gen_range(0..=payjoin_psbt.unsigned_tx.input.len());
             payjoin_psbt.inputs.insert(index, input_pair.psbtin);
             // A scriptSig or witness on the TxIn only informs the weight estimate.
             // An unsigned transaction carries neither, or the PSBT stops parsing.
@@ -505,8 +542,12 @@ impl WantsFeeRange {
         // If the sender specified a fee contribution, the receiver is allowed to decrease the
         // sender's fee output to pay for additional input fees. Any fees in excess of
         // `max_additional_fee_contribution` must be covered by the receiver.
+        // The receiver supplies input weights and fee rates, so the products
+        // below can overflow.
+        let overflow = || InternalPayloadError::FeeCalculationOverflow;
         let input_contribution_weight = self.additional_input_weight();
-        let additional_fee = input_contribution_weight * min_fee_rate;
+        let additional_fee =
+            min_fee_rate.checked_mul_by_weight(input_contribution_weight).ok_or_else(overflow)?;
         tracing::trace!("additional_fee: {additional_fee}");
         let mut receiver_additional_fee = additional_fee;
         if additional_fee >= Amount::ONE_SAT {
@@ -541,16 +582,23 @@ impl WantsFeeRange {
         // The sender's fee contribution can only be used to pay for additional input weight, so
         // any additional outputs must be paid for by the receiver.
         let output_contribution_weight = self.additional_output_weight();
-        receiver_additional_fee += output_contribution_weight * min_fee_rate;
+        let output_fee =
+            min_fee_rate.checked_mul_by_weight(output_contribution_weight).ok_or_else(overflow)?;
+        receiver_additional_fee =
+            receiver_additional_fee.checked_add(output_fee).ok_or_else(overflow)?;
         tracing::trace!("receiver_additional_fee: {receiver_additional_fee}");
         // Ensure that the receiver does not pay more in fees
         // than they would by building a separate transaction at max_effective_fee_rate instead.
-        let max_fee = (input_contribution_weight + output_contribution_weight) * max_fee_rate;
+        let total_weight = input_contribution_weight
+            .checked_add(output_contribution_weight)
+            .ok_or_else(overflow)?;
+        let max_fee = max_fee_rate.checked_mul_by_weight(total_weight).ok_or_else(overflow)?;
         tracing::trace!("max_fee: {max_fee}");
         if receiver_additional_fee > max_fee {
-            let proposed_fee_rate =
-                receiver_additional_fee / (input_contribution_weight + output_contribution_weight);
-            return Err(InternalPayloadError::FeeTooHigh(proposed_fee_rate, max_fee_rate));
+            return Err(InternalPayloadError::FeeTooHigh(
+                proposed_fee_rate(receiver_additional_fee, total_weight),
+                max_fee_rate,
+            ));
         }
         if receiver_additional_fee >= Amount::ONE_SAT {
             // Remove additional miner fee from the receiver's specified output.
@@ -560,8 +608,7 @@ impl WantsFeeRange {
             change_output.value =
                 change_output.value.checked_sub(receiver_additional_fee).ok_or_else(|| {
                     InternalPayloadError::FeeTooHigh(
-                        receiver_additional_fee
-                            / (input_contribution_weight + output_contribution_weight),
+                        proposed_fee_rate(receiver_additional_fee, total_weight),
                         max_fee_rate,
                     )
                 })?;
@@ -750,6 +797,20 @@ mod tests {
     }
 
     #[test]
+    fn avoid_uih_counts_the_receiver_output_after_contribution() {
+        let original = original_from_test_vector();
+        // Output 1 pays the receiver 2_000_000 sats and is the smaller output.
+        let wants_inputs = WantsOutputs::new(original, vec![1]).commit_outputs();
+        let outputs = &wants_inputs.proposal.payjoin_psbt.unsigned_tx.output;
+        assert!(outputs[1].value < outputs[0].value);
+        // Contributing it raises the receiver output to 4_000_001 sats, above
+        // the candidate, so the smallest input stays below the smallest output.
+        let candidate = candidate_input_from_test_vector(Amount::from_sat(2_000_001));
+        let result = wants_inputs.avoid_uih(std::slice::from_ref(&candidate));
+        assert_eq!(result, Err(InternalCoinSelectionError::NotFound.into()));
+    }
+
+    #[test]
     fn try_preserving_privacy_falls_back_when_min_in_equals_min_out() {
         let original = original_from_test_vector();
         let wants_inputs = WantsOutputs::new(original, vec![0]).commit_outputs();
@@ -879,6 +940,23 @@ mod tests {
     fn output_sum(psbt: &Psbt) -> Amount { psbt.unsigned_tx.output.iter().map(|o| o.value).sum() }
 
     #[test]
+    fn contributed_inputs_can_land_after_earlier_contributions() {
+        let original = original_from_test_vector();
+        let last_lands_last = (0..64).any(|seed| {
+            let wants_inputs = WantsOutputs::new(original.clone(), vec![1]).commit_outputs();
+            let inputs: Vec<_> =
+                (0..3).map(|vout| p2wpkh_input(vout, Amount::from_sat(100_000))).collect();
+            let last = inputs[2].txin.previous_output;
+            let contributed = wants_inputs
+                .contribute_inputs_with_rng(inputs, &mut StdRng::seed_from_u64(seed))
+                .expect("contribution should succeed");
+            let txins = &contributed.proposal.payjoin_psbt.unsigned_tx.input;
+            txins.last().map(|txin| txin.previous_output) == Some(last)
+        });
+        assert!(last_lands_last, "the last contribution never landed at the end");
+    }
+
+    #[test]
     fn every_contribution_is_credited_to_change() {
         let original = original_from_test_vector();
         let original_sum = output_sum(&original.psbt);
@@ -930,6 +1008,47 @@ mod tests {
             .replace_receiver_outputs([receiver_output], &unknown_script)
             .expect_err("the drain must be a replacement output");
         assert_eq!(err, InternalOutputSubstitutionError::InvalidDrainScript.into());
+    }
+
+    #[test]
+    fn replacement_must_not_duplicate_the_sender_fee_output() {
+        let original = original_from_test_vector();
+        // The test vector's fee contribution points at the sender output 0.
+        assert_eq!(original.params.additional_fee_contribution.map(|(_, i)| i), Some(0));
+        let fee_output = original.psbt.unsigned_tx.output[0].clone();
+        let wants_outputs = WantsOutputs::new(original.clone(), vec![1]);
+        let receiver_output = wants_outputs.payjoin_psbt.unsigned_tx.output[1].clone();
+
+        // The sender's fee contribution is taken from the first output equal
+        // to the fee output, which could be the receiver's copy.
+        let err = wants_outputs
+            .clone()
+            .replace_receiver_outputs(
+                [receiver_output.clone(), fee_output.clone()],
+                &receiver_output.script_pubkey,
+            )
+            .expect_err("a receiver output cannot duplicate the sender's fee output");
+        assert_eq!(err, InternalOutputSubstitutionError::DuplicatesSenderFeeOutput.into());
+
+        // The same script at another value is a distinct output.
+        let other_value = TxOut { value: fee_output.value + Amount::ONE_SAT, ..fee_output.clone() };
+        wants_outputs
+            .replace_receiver_outputs(
+                [receiver_output.clone(), other_value],
+                &receiver_output.script_pubkey,
+            )
+            .expect("an output differing from the fee output is accepted");
+
+        // Without a fee contribution no output is searched for, so a copy of
+        // a sender output is accepted.
+        let mut original = original;
+        original.params.additional_fee_contribution = None;
+        WantsOutputs::new(original, vec![1])
+            .replace_receiver_outputs(
+                [receiver_output.clone(), fee_output],
+                &receiver_output.script_pubkey,
+            )
+            .expect("a copy of a sender output is accepted without a fee contribution");
     }
 
     #[test]
@@ -1604,6 +1723,73 @@ mod tests {
             .calculate_psbt_with_fee_range(Some(fee_rate), Some(fee_rate))
             .expect("change covering the fee exactly must not error");
         assert_eq!(psbt.unsigned_tx.output[0].value, Amount::ZERO);
+    }
+
+    // Each input weight and fee rate fits a block on its own, but the sum of
+    // several heavy inputs times a high rate overflows u64 sats. That must
+    // error rather than panic, or wrap to a tiny fee in release builds.
+    #[test]
+    fn heavy_inputs_at_high_fee_rate_do_not_overflow() {
+        use crate::receive::InternalPayloadError;
+
+        let original = original_from_test_vector();
+        let mut wants_fee_range =
+            WantsOutputs::new(original, vec![0]).commit_outputs().commit_inputs();
+        for vout in 0..2 {
+            let mut input = p2wpkh_input(vout, Amount::from_sat(100_000));
+            input.expected_weight = Weight::MAX_BLOCK;
+            wants_fee_range.proposal.receiver_inputs.push(input);
+        }
+        // The highest rate whose fee for a single block still fits a u64.
+        let fee_rate = FeeRate::from_sat_per_kwu((u64::MAX - 999) / Weight::MAX_BLOCK.to_wu());
+        assert!(fee_rate.checked_mul_by_weight(Weight::MAX_BLOCK).is_some());
+
+        let result = wants_fee_range.calculate_psbt_with_fee_range(Some(fee_rate), Some(fee_rate));
+        assert!(
+            matches!(result, Err(InternalPayloadError::FeeCalculationOverflow)),
+            "expected FeeCalculationOverflow, got {result:?}"
+        );
+    }
+
+    // The input fee and the output fee each fit u64 sats, but `Amount / Weight`
+    // multiplies their sum by 1000 to report the proposed rate. Reporting
+    // FeeTooHigh must not overflow there.
+    #[test]
+    fn fee_too_high_rate_does_not_overflow() {
+        use crate::receive::InternalPayloadError;
+
+        let original = original_from_test_vector();
+        let wants_outputs = WantsOutputs::new(original, vec![1]);
+        let receiver_output = wants_outputs.payjoin_psbt.unsigned_tx.output[1].clone();
+        let extra_output = TxOut { value: Amount::ONE_SAT, ..receiver_output.clone() };
+        let mut wants_fee_range = wants_outputs
+            .replace_receiver_outputs(
+                [receiver_output.clone(), extra_output],
+                &receiver_output.script_pubkey,
+            )
+            .expect("substitution should succeed")
+            .commit_outputs()
+            .commit_inputs();
+        let mut input = p2wpkh_input(0, Amount::from_sat(100_000));
+        input.expected_weight = Weight::MAX_BLOCK;
+        wants_fee_range.proposal.receiver_inputs.push(input);
+        // The highest rate whose fee for a single block still fits a u64, so
+        // the input fee alone is within 1000 sats of u64::MAX / 1000.
+        let min_rate = FeeRate::from_sat_per_kwu((u64::MAX - 999) / Weight::MAX_BLOCK.to_wu());
+
+        let result = wants_fee_range
+            .calculate_psbt_with_fee_range(Some(min_rate), Some(FeeRate::BROADCAST_MIN));
+        // The sender's contribution and rounding keep the reported rate within
+        // a sat/kwu of the min rate; an overflow would wrap it far below.
+        assert!(
+            matches!(
+                result,
+                Err(InternalPayloadError::FeeTooHigh(rate, max))
+                    if rate.to_sat_per_kwu().abs_diff(min_rate.to_sat_per_kwu()) <= 1
+                        && max == FeeRate::BROADCAST_MIN
+            ),
+            "expected FeeTooHigh at the min rate, got {result:?}"
+        );
     }
 
     // Substituting a receiver output script smaller than the original shrinks

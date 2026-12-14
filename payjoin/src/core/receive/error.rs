@@ -337,6 +337,8 @@ pub(crate) enum InternalOutputSubstitutionError {
     InvalidDrainScript,
     /// The drain script is the script of one of the sender's outputs
     DrainScriptPaysSender,
+    /// A replacement output is identical to the sender's fee output
+    DuplicatesSenderFeeOutput,
 }
 
 impl fmt::Display for OutputSubstitutionError {
@@ -352,6 +354,8 @@ impl fmt::Display for OutputSubstitutionError {
                 write!(f, "The provided drain script could not be identified in the provided replacement outputs"),
             InternalOutputSubstitutionError::DrainScriptPaysSender =>
                 write!(f, "The drain script pays a script that one of the sender's outputs already uses"),
+            InternalOutputSubstitutionError::DuplicatesSenderFeeOutput =>
+                write!(f, "A replacement output is identical to the sender's fee output"),
         }
     }
 }
@@ -368,6 +372,7 @@ impl std::error::Error for OutputSubstitutionError {
             InternalOutputSubstitutionError::NotEnoughOutputs => None,
             InternalOutputSubstitutionError::InvalidDrainScript => None,
             InternalOutputSubstitutionError::DrainScriptPaysSender => None,
+            InternalOutputSubstitutionError::DuplicatesSenderFeeOutput => None,
         }
     }
 }

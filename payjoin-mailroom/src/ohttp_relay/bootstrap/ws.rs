@@ -18,6 +18,7 @@ use tokio_tungstenite::{tungstenite, WebSocketStream};
 use tracing::{debug, error, instrument};
 
 use crate::metrics::MetricsService;
+use crate::ohttp_relay::address::AddressPolicy;
 use crate::ohttp_relay::bootstrap::{run_tunnel_within, TunnelGuard, TunnelLimits};
 use crate::ohttp_relay::empty;
 use crate::ohttp_relay::error::Error;
@@ -55,6 +56,7 @@ pub(crate) fn is_websocket_request<B>(req: &Request<B>) -> bool {
 pub(crate) async fn try_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
+    address_policy: AddressPolicy,
     limits: &TunnelLimits,
     metrics: &MetricsService,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
@@ -86,7 +88,12 @@ where
     let guard = TunnelGuard::open(metrics.clone());
     tokio::spawn(async move {
         let _guard = guard;
-        match run_tunnel_within(timeout, serve_after_upgrade(req, gateway_origin, permit)).await {
+        match run_tunnel_within(
+            timeout,
+            serve_after_upgrade(req, gateway_origin, address_policy, permit),
+        )
+        .await
+        {
             Some(Ok(())) => {}
             Some(Err(e)) => error!("Error in websocket connection: {e}"),
             None => debug!("websocket tunnel exceeded {timeout:?}, closing"),
@@ -107,6 +114,7 @@ where
 async fn serve_after_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
+    address_policy: AddressPolicy,
     permit: OwnedSemaphorePermit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>>
 where
@@ -115,9 +123,7 @@ where
     // Hold the permit for the entire tunnel lifecycle: DNS, HTTP upgrade,
     // outbound connect, and byte proxying.
     let _permit = permit;
-    let gateway_addr = gateway_origin.to_socket_addr().await?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "gateway resolved to no addresses")
-    })?;
+    let gateway_addr = gateway_origin.resolve(address_policy).await?;
     let upgraded = hyper::upgrade::on(req).await?;
     let ws_stream = WebSocketStream::from_raw_socket(
         TokioIo::new(upgraded),

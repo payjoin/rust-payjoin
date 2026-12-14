@@ -6,24 +6,31 @@ use axum::response::Response;
 use crate::directory::GatewayResponseExt;
 use crate::metrics::MetricsService;
 
-#[cfg(feature = "access-control")]
+/// The peer address of a connection, if it has one: listeners on Unix
+/// sockets do not.
 #[derive(Clone, Debug)]
 pub struct MaybePeerIp(pub Option<std::net::IpAddr>);
 
+/// The address of the peer that sent a request, from whichever connect info
+/// the serving path attached.
+pub(crate) fn peer_ip(extensions: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    use axum::extract::ConnectInfo;
+
+    match extensions.get::<ConnectInfo<MaybePeerIp>>() {
+        Some(ConnectInfo(MaybePeerIp(ip))) => *ip,
+        None => extensions.get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()),
+    }
+}
+
 #[cfg(feature = "access-control")]
 pub async fn check_geoip(req: Request, next: Next) -> Response {
-    use axum::extract::ConnectInfo;
     use axum::http::StatusCode;
 
     let extensions = req.extensions();
     let geoip = extensions.get::<Option<std::sync::Arc<crate::access_control::IpFilter>>>();
 
     if let Some(Some(geoip)) = geoip {
-        let peer_ip = match extensions.get::<ConnectInfo<MaybePeerIp>>() {
-            Some(ConnectInfo(MaybePeerIp(ip))) => *ip,
-            None => extensions.get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()),
-        };
-        if let Some(ip) = peer_ip {
+        if let Some(ip) = peer_ip(extensions) {
             if !geoip.check_ip(ip) {
                 tracing::warn!("Blocked request from {ip} due to GeoIP policy");
                 return Response::builder()

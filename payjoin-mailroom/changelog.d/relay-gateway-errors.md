@@ -1,0 +1,3 @@
+- Log a warning naming the gateway and the reason when the relay cannot reach a gateway, where it used to answer `502` without logging why
+- Stop logging the relay's whole gateway cache and the client's request headers with every warning or error the relay logs while handling a request
+- Answer `503` with `Retry-After` when a gateway's opt-in probe fails with `429`, a `5xx`, a timeout or a connection error, where the relay used to answer `404` as if the gateway had refused. `Retry-After` is the time until the gateway is probed again, which follows the gateway's own `Retry-After`. A gateway that answers its probe without opting in is still answered with `404`

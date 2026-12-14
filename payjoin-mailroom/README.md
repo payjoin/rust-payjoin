@@ -145,6 +145,43 @@ protocol's traffic can list its purposes under `extra_allowed_purposes` in the
 protocol then shares the relay, so each protocol's users blend in with the
 others'.
 
+The relay keeps a bounded cache of probe results and limits how many probes
+run at once, so requests naming many gateways can push others out of the cache
+or delay their probes. Gateways listed under `pinned_gateways` are forwarded to
+without a probe and are never evicted, so such requests cannot affect them.
+Pinning skips the opt-in check, so list only gateways you trust to accept the
+traffic. Unlisted gateways are still reached through the opt-in.
+
+Pin the directories your users' wallets name. The public mailrooms listed at
+<https://payjoin.org/mailroom> are a good start. The list can be set as one
+comma-separated environment variable, which is easy to keep in sync with that
+page:
+
+```sh
+PJ_OHTTP_RELAY__PINNED_GATEWAYS="https://pj.bobspacebkk.com,https://pj.pow.plan-b.foundation,https://payjoin.lab.vinteum.org"
+```
+
+The variable replaces any `pinned_gateways` set in the config file.
+`https://payjo.in` shuts down at the end of 2026; keep it pinned only until
+then. Restart the mailroom to apply a changed list.
+
+Each client may have two probes in flight at once; a request that would start
+a third gets `503 Service Unavailable` with a short `Retry-After`. Clients are
+told apart by the public peer address of their connection, with all addresses
+in one IPv6 /64 counted as one client. The mailroom does not read the PROXY
+protocol or forwarding headers, so behind a reverse proxy (such as the nginx
+`stream` setup in `nginx.conf.template`) every connection has the proxy's
+address. Peers on loopback or private addresses, and requests over a Unix
+socket, are therefore not limited per client, only by the relay-wide number of
+probes. If your proxy connects from a public address, all clients share that
+address's limit of two probes. A probe gives up after 3 seconds, or 2 seconds
+if it cannot connect.
+
+The relay connects only to publicly routable gateway addresses, for probes,
+forwarded requests and bootstrap tunnels alike, so clients cannot use it to
+reach the relay's own host or private networks. This includes pinned gateways:
+a gateway on a private network cannot be relayed to.
+
 ## Access Control
 
 Build with `--features access-control` to enable:

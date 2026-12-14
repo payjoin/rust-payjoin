@@ -19,12 +19,10 @@
 //! aws-lc-rs. To run the mailroom with a different provider, build your own
 //! binary on this library that installs the provider before serving.
 
-#[cfg(feature = "access-control")]
 use axum::extract::connect_info::Connected;
 use axum::extract::State;
 use axum::http::Method;
 use axum::response::{IntoResponse, Response};
-#[cfg(feature = "access-control")]
 use axum::serve::IncomingStream;
 use axum::Router;
 use config::Config;
@@ -156,9 +154,8 @@ pub async fn serve(config: Config, meter_provider: Option<SdkMeterProvider>) -> 
         geoip,
     };
 
-    let app = build_app(services);
-    #[cfg(feature = "access-control")]
-    let app = app.into_make_service_with_connect_info::<middleware::MaybePeerIp>();
+    pin_gateways(&services.relay, &config).await;
+    let app = build_app(services).into_make_service_with_connect_info::<middleware::MaybePeerIp>();
 
     // EMFILE/ENFILE (file-descriptor exhaustion) is transient. Without
     // sleep_on_errors, tokio_listener treats it as fatal and the axum08
@@ -220,6 +217,7 @@ pub async fn serve_manual_tls(
         #[cfg(feature = "access-control")]
         geoip,
     };
+    pin_gateways(&services.relay, &config).await;
     let app = build_app(services);
 
     let addr: SocketAddr = config
@@ -294,6 +292,7 @@ pub async fn serve_acme(
         #[cfg(feature = "access-control")]
         geoip,
     };
+    pin_gateways(&services.relay, &config).await;
     let app = build_app(services);
 
     let addr: SocketAddr = config
@@ -365,6 +364,15 @@ fn spawn_heartbeat(metrics: MetricsService) {
     tokio::spawn(heartbeat::run(metrics, || tokio::time::sleep(heartbeat::HEARTBEAT_INTERVAL)));
 }
 
+/// Pin the configured gateways on `relay`, before it serves any request.
+async fn pin_gateways(relay: &crate::ohttp_relay::Service, config: &Config) {
+    let pinned = &config.ohttp_relay.pinned_gateways;
+    if !pinned.is_empty() {
+        info!("Pinning OHTTP gateways: {pinned:?}");
+    }
+    relay.pin_gateways(pinned).await;
+}
+
 /// The gateway purposes the relay forwards to: BIP77 plus any configured.
 fn relay_purposes(config: &Config) -> anyhow::Result<crate::ohttp_relay::AllowedPurposes> {
     Ok(crate::ohttp_relay::AllowedPurposes::new(&config.ohttp_relay.extra_allowed_purposes)?)
@@ -396,7 +404,6 @@ async fn shutdown_signal() {
     }
 }
 
-#[cfg(feature = "access-control")]
 impl Connected<IncomingStream<'_, Listener>> for middleware::MaybePeerIp {
     fn connect_info(stream: IncomingStream<'_, Listener>) -> Self {
         let ip = match stream.remote_addr() {
@@ -582,9 +589,12 @@ fn build_app(services: Services) -> Router {
 
 async fn route_request(
     State(mut services): State<Services>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
 ) -> Response {
     if is_relay_request(&req) {
+        if let Some(ip) = middleware::peer_ip(req.extensions()) {
+            req.extensions_mut().insert(crate::ohttp_relay::ClientAddr(ip));
+        }
         match services.relay.call(req).await {
             Ok(res) => res.into_response(),
             Err(e) => (axum::http::StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
@@ -900,6 +910,140 @@ mod tests {
         let (status, reached) = relay_to_gateway_declaring_other_purpose(Vec::new()).await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
         assert!(!reached, "without the setting, only BIP77 gateways are reached");
+    }
+
+    /// Relays one request to a mock gateway that does not opt in, from an
+    /// instance that pins it or not. Returns the relay's status and whether
+    /// the request reached the gateway.
+    async fn relay_to_gateway_without_opt_in(pin: bool) -> (axum::http::StatusCode, bool) {
+        let mut gateway = mockito::Server::new_async().await;
+        let _probe = gateway
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_status(404)
+            .create_async()
+            .await;
+        let relayed = gateway
+            .mock("POST", "/.well-known/ohttp-gateway")
+            .with_header("content-type", "message/ohttp-res")
+            .with_body("response")
+            .create_async()
+            .await;
+
+        let cert = local_cert_key();
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+        let tempdir = tempdir().unwrap();
+        let mut config = test_config(tempdir.path());
+        if pin {
+            config.ohttp_relay.pinned_gateways = vec![gateway.url().parse().unwrap()];
+        }
+        let tls_config = test_tls_config(cert_der.clone(), key_der);
+        let mut root_store = RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
+        let (port, _handle) =
+            serve_manual_tls(config, Some(tls_config), root_store, None).await.unwrap();
+
+        let client = Arc::new(http_agent(cert_der).unwrap());
+        let relay_url = format!("https://localhost:{port}");
+        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
+
+        let status = client
+            .post(format!("{relay_url}/{}", gateway.url()))
+            .header("Content-Type", "message/ohttp-req")
+            .body(vec![0u8; 100])
+            .send()
+            .await
+            .expect("request should complete")
+            .status();
+        (status, relayed.matched_async().await)
+    }
+
+    #[tokio::test]
+    async fn pinned_gateways_are_relayed_without_opting_in() {
+        let (status, reached) = relay_to_gateway_without_opt_in(true).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(reached, "a pinned gateway must be reached");
+
+        let (status, reached) = relay_to_gateway_without_opt_in(false).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(!reached, "an unpinned gateway that does not opt in must not be reached");
+    }
+
+    /// A client with as many probes in flight as one client may have is
+    /// refused a third probe, even of a gateway that opts in, and told to
+    /// retry shortly. The relay tells clients apart by the peer address the
+    /// listener attached to the request.
+    #[tokio::test]
+    async fn one_client_is_limited_in_how_many_probes_it_runs() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let mut gateway = mockito::Server::new_async().await;
+        let _probe = gateway
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .with_header("content-type", "application/x-ohttp-allowed-purposes")
+            .with_body(b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e")
+            .create_async()
+            .await;
+
+        let tempdir = tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        let sentinel_tag = generate_sentinel_tag();
+        let metrics = MetricsService::new(None);
+        // A relay built with its own roots reaches gateways on loopback.
+        let relay = crate::ohttp_relay::Service::new_with_roots(
+            sentinel_tag,
+            RootCertStore::empty(),
+            None,
+            metrics.clone(),
+            crate::ohttp_relay::AllowedPurposes::default(),
+        )
+        .await
+        .unwrap();
+        let app = build_app(Services {
+            directory: init_directory(&config, sentinel_tag, &metrics).await.unwrap(),
+            relay,
+            metrics,
+            #[cfg(feature = "access-control")]
+            geoip: None,
+        });
+
+        let relay = |gateway: String| {
+            let app = app.clone();
+            let peer: std::net::SocketAddr = "8.8.8.8:40000".parse().unwrap();
+            let mut req = Request::post(format!("/{gateway}"))
+                .header("Content-Type", "message/ohttp-req")
+                .body(Body::from(vec![0u8; 100]))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            ServiceExt::<Request<Body>>::oneshot(app, req)
+        };
+
+        let mut silent = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            silent.push(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            }));
+            tokio::spawn(relay(url));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let res = relay(gateway.url()).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after: u64 = res.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((1..=5).contains(&retry_after), "retry shortly, not after {retry_after} s");
+        for task in silent {
+            task.abort();
+        }
     }
 
     #[tokio::test]

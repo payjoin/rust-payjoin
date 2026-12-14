@@ -1,0 +1,1 @@
+- Document how to keep `pinned_gateways` in sync with the public mailroom list as one comma-separated `PJ_OHTTP_RELAY__PINNED_GATEWAYS` environment variable

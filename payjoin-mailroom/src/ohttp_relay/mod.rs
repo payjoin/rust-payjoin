@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use gateway_prober::OptIn;
 pub(crate) use gateway_prober::Prober;
 pub use gateway_prober::{AllowedPurposes, InvalidPurpose};
 pub use gateway_uri::GatewayUri;
@@ -16,19 +17,19 @@ use hyper::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, CONTENT_TYPE,
 };
 use hyper::{Method, Request, Response};
-use hyper_rustls::builderstates::WantsSchemes;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use tracing::instrument;
 
+mod address;
 pub mod error;
 mod gateway_prober;
 mod gateway_uri;
 pub mod sentinel;
 pub use sentinel::SentinelTag;
 
+use self::address::{AddressPolicy, PolicyConnector};
 use self::error::{BoxError, Error};
 use crate::metrics::MetricsService;
 
@@ -37,6 +38,17 @@ pub mod bootstrap;
 
 pub const EXPECTED_MEDIA_TYPE: HeaderValue = HeaderValue::from_static("message/ohttp-req");
 pub const DEFAULT_GATEWAY: &str = "https://payjo.in";
+
+/// The address a request came from, as the relay's listener saw it, set as a
+/// request extension by whoever accepts the connection.
+///
+/// Each client may have only a few gateway probes in flight at once.
+/// Requests without this extension are subject only to the relay-wide probe
+/// limit. Behind a TCP proxy that does not pass on client addresses, every
+/// request comes from the proxy, so the per-client limit is in effect a
+/// relay-wide one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClientAddr(pub(crate) std::net::IpAddr);
 
 #[derive(Debug)]
 struct RelayConfig {
@@ -117,10 +129,27 @@ impl Service {
     ) -> Result<Self, rustls::Error> {
         let gateway_origin = default_gateway
             .unwrap_or_else(|| GatewayUri::from_str(DEFAULT_GATEWAY).expect("valid gateway uri"));
-        let client = HttpClient::try_from(root_store)?;
+        // Relays built with their own roots serve local test networks, where
+        // gateways listen on loopback and private addresses.
+        let client = HttpClient::with_roots(root_store, AddressPolicy::Any)?;
         let config = RelayConfig::new(gateway_origin, client, sentinel_tag, metrics, purposes);
         config.prober.assert_opt_in(&config.default_gateway).await;
         Ok(Self { config: Arc::new(config) })
+    }
+
+    /// Always forward to `gateways`, without probing their opt-in, the way
+    /// the default gateway is. Pinned gateways are never evicted from the
+    /// gateway cache and never wait for a probe, so requests for other
+    /// gateways cannot affect them.
+    ///
+    /// Call this before serving requests: a gateway already cached from a
+    /// probe stays unpinned. Each gateway is still probed once in the
+    /// background, and a warning logged if it does not opt in.
+    pub async fn pin_gateways(&self, gateways: &[GatewayUri]) {
+        for gateway in gateways {
+            self.config.prober.assert_opt_in(gateway).await;
+            tokio::spawn(self.config.prober.check_pinned(gateway.clone()));
+        }
     }
 }
 
@@ -144,32 +173,80 @@ where
     }
 }
 
+/// The client the relay probes and forwards to gateways with.
 #[derive(Debug, Clone)]
-pub(crate) struct HttpClient(
-    hyper_util::client::legacy::Client<HttpsConnector<HttpConnector>, BoxBody<Bytes, hyper::Error>>,
-);
-
-impl std::ops::Deref for HttpClient {
-    type Target = hyper_util::client::legacy::Client<
-        HttpsConnector<HttpConnector>,
-        BoxBody<Bytes, hyper::Error>,
-    >;
-    fn deref(&self) -> &Self::Target { &self.0 }
+pub(crate) struct HttpClient {
+    client: Client<HttpsConnector<PolicyConnector>, BoxBody<Bytes, hyper::Error>>,
+    tls_config: rustls::ClientConfig,
+    address_policy: AddressPolicy,
 }
 
-impl From<HttpsConnectorBuilder<WantsSchemes>> for HttpClient {
-    fn from(builder: HttpsConnectorBuilder<WantsSchemes>) -> Self {
+impl std::ops::Deref for HttpClient {
+    type Target = Client<HttpsConnector<PolicyConnector>, BoxBody<Bytes, hyper::Error>>;
+    fn deref(&self) -> &Self::Target { &self.client }
+}
+
+impl HttpClient {
+    fn new(tls_config: rustls::ClientConfig, address_policy: AddressPolicy) -> Self {
+        Self::build(tls_config, address_policy, None)
+    }
+
+    fn build(
+        tls_config: rustls::ClientConfig,
+        address_policy: AddressPolicy,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> Self {
         // Enable HTTP/2 so concurrent relayed requests (notably long-poll
         // mailbox reads) multiplex over a single connection to the gateway
         // instead of pinning one file descriptor each. Falls back to HTTP/1.1
         // when the gateway does not negotiate h2 via ALPN.
-        let https = builder.https_or_http().enable_http1().enable_http2().build();
-        Self(Client::builder(TokioExecutor::new()).build(https))
+        let https = HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config.clone())
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(PolicyConnector::new(address_policy, connect_timeout));
+        Self {
+            client: Client::builder(TokioExecutor::new()).build(https),
+            tls_config,
+            address_policy,
+        }
+    }
+
+    /// A client with the same TLS roots and address policy that gives up on
+    /// a TCP connection attempt after `timeout`.
+    pub(crate) fn with_connect_timeout(&self, timeout: std::time::Duration) -> Self {
+        Self::build(self.tls_config.clone(), self.address_policy, Some(timeout))
+    }
+
+    #[cfg(feature = "_manual-tls")]
+    fn with_roots(
+        root_store: rustls::RootCertStore,
+        address_policy: AddressPolicy,
+    ) -> Result<Self, rustls::Error> {
+        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Self::new(tls_config, address_policy))
+    }
+
+    #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
+    /// Which addresses this client, and the relay's tunnels, may connect to.
+    pub(crate) fn address_policy(&self) -> AddressPolicy { self.address_policy }
+
+    /// A client trusting the webpki roots that connects to any address, for
+    /// tests whose gateways listen on loopback.
+    #[cfg(test)]
+    pub(crate) fn reaching_any_address() -> Self {
+        let tls_config = crate::webpki_client_config().expect("default TLS config");
+        Self::new(tls_config, AddressPolicy::Any)
     }
 }
 
 impl Default for HttpClient {
-    /// An HTTPS client trusting the webpki roots.
+    /// An HTTPS client trusting the webpki roots that connects only to
+    /// publicly routable addresses.
     ///
     /// `crate::crypto_provider` only returns a provider that supports
     /// rustls's safe default protocol versions, falling back to aws-lc-rs
@@ -178,23 +255,11 @@ impl Default for HttpClient {
     fn default() -> Self {
         let tls_config = crate::webpki_client_config()
             .expect("crypto_provider returns a provider supporting the safe default versions");
-        HttpsConnectorBuilder::new().with_tls_config(tls_config).into()
+        Self::new(tls_config, AddressPolicy::PublicOnly)
     }
 }
 
-impl TryFrom<rustls::RootCertStore> for HttpClient {
-    type Error = rustls::Error;
-
-    fn try_from(root_store: rustls::RootCertStore) -> Result<Self, Self::Error> {
-        let tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(HttpsConnectorBuilder::new().with_tls_config(tls_config).into())
-    }
-}
-
-#[instrument]
+#[instrument(skip_all)]
 async fn serve_ohttp_relay<B>(
     req: Request<B>,
     config: &RelayConfig,
@@ -206,21 +271,24 @@ where
     let method = req.method().clone();
     let path = req.uri().path();
     let authority = req.uri().authority().cloned();
+    let client = req.extensions().get::<ClientAddr>().map(|addr| addr.0);
 
     let mut res = match (&method, path) {
         (&Method::OPTIONS, _) => Ok(handle_preflight()),
         (&Method::GET, "/health") => Ok(health_check().await),
-        (&Method::POST, _) => match parse_gateway_uri(&method, path, authority, config).await {
-            Ok(gateway_uri) => handle_ohttp_relay(req, config, gateway_uri).await,
-            Err(e) => Err(e),
-        },
+        (&Method::POST, _) =>
+            match parse_gateway_uri(&method, path, authority, client, config).await {
+                Ok(gateway_uri) => handle_ohttp_relay(req, config, gateway_uri).await,
+                Err(e) => Err(e),
+            },
         #[cfg(any(feature = "connect-bootstrap", feature = "ws-bootstrap"))]
         (&Method::GET, _) | (&Method::CONNECT, _) => {
-            match parse_gateway_uri(&method, path, authority, config).await {
+            match parse_gateway_uri(&method, path, authority, client, config).await {
                 Ok(gateway_uri) =>
                     bootstrap::handle_ohttp_keys(
                         req,
                         gateway_uri,
+                        config.client.address_policy(),
                         &config.tunnel_limits,
                         &config.metrics,
                     )
@@ -239,6 +307,7 @@ async fn parse_gateway_uri(
     method: &Method,
     path: &str,
     authority: Option<Authority>,
+    client: Option<std::net::IpAddr>,
     config: &RelayConfig,
 ) -> Result<GatewayUri, Error> {
     // for POST and GET (websockets), the gateway URI is provided in the path
@@ -249,20 +318,31 @@ async fn parse_gateway_uri(
     }
     .ok_or_else(|| Error::BadRequest("Invalid gateway".to_string()))?;
 
-    let policy = match config.prober.check_opt_in(&gateway_uri).await {
-        Some(policy) => Ok(policy),
-        None => Err(Error::Unavailable(config.prober.unavailable_for().await)),
-    }?;
+    let policy = config.prober.check_opt_in_for(&gateway_uri, client).await.map_err(|reason| {
+        let retry_after = reason.retry_after();
+        tracing::warn!(
+            gateway = ?gateway_uri,
+            %reason,
+            retry_after_secs = retry_after.as_secs(),
+            "relay unavailable: could not determine gateway opt-in"
+        );
+        Error::Unavailable(retry_after)
+    })?;
 
-    if policy.opted_in {
-        Ok(gateway_uri)
-    } else {
+    match policy.opt_in {
+        OptIn::Yes => Ok(gateway_uri),
         // TODO Cache-Control header for error based on policy.expires
-        // is not found the right error? maybe forbidden or bad gateway?
-        // prober policy judgement can be an enum instead of a bool to
-        // distinguish 4xx vs. 5xx failures, 4xx being an explicit opt out and
-        // 5xx for IO errors etc
-        Err(Error::NotFound)
+        // is not found the right error? maybe forbidden?
+        OptIn::No => Err(Error::NotFound),
+        OptIn::Unknown => {
+            let retry_after = policy.retry_after();
+            tracing::warn!(
+                gateway = ?gateway_uri,
+                retry_after_secs = retry_after.as_secs(),
+                "relay unavailable: gateway could not be asked whether it opts in"
+            );
+            Err(Error::Unavailable(retry_after))
+        }
     }
 }
 
@@ -297,7 +377,7 @@ fn handle_preflight() -> Response<BoxBody<Bytes, hyper::Error>> {
 
 async fn health_check() -> Response<BoxBody<Bytes, hyper::Error>> { Response::new(empty()) }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn handle_ohttp_relay<B>(
     req: Request<B>,
     config: &RelayConfig,
@@ -307,9 +387,9 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Debug + 'static,
     B::Error: Into<BoxError>,
 {
-    let fwd_req = into_forward_req(req, gateway, &config.sentinel_tag).await?;
+    let fwd_req = into_forward_req(req, gateway.clone(), &config.sentinel_tag).await?;
 
-    forward_request(fwd_req, config).await.map(|res| {
+    forward_request(fwd_req, config, &gateway).await.map(|res| {
         let (parts, body) = res.into_parts();
         let boxed_body = BoxBody::new(body);
         Response::from_parts(parts, boxed_body)
@@ -317,7 +397,7 @@ where
 }
 
 /// Convert an incoming request into a request to forward to the target gateway server.
-#[instrument]
+#[instrument(skip_all)]
 async fn into_forward_req<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
@@ -354,12 +434,18 @@ where
     builder.body(full(bytes)).map_err(|e| Error::InternalServerError(Box::new(e)))
 }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn forward_request(
     req: Request<BoxBody<Bytes, hyper::Error>>,
     config: &RelayConfig,
+    gateway: &GatewayUri,
 ) -> Result<Response<Incoming>, Error> {
-    config.client.request(req).await.map_err(|_| Error::BadGateway)
+    config.client.request(req).await.map_err(|e| {
+        // Only failures are logged, and without the client's address, so
+        // the relay keeps no record of which gateway a client reached.
+        tracing::warn!(gateway = %gateway.to_uri(), error = ?e, "relay failed to reach gateway");
+        Error::BadGateway
+    })
 }
 
 pub(crate) fn empty() -> BoxBody<Bytes, hyper::Error> {
@@ -372,7 +458,200 @@ pub(crate) fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Collects everything a `tracing_subscriber::fmt` layer writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("capture lock").clone()).expect("utf8")
+        }
+    }
+
+    /// A relay config whose client reaches gateways on loopback, where test
+    /// gateways listen.
+    fn local_relay_config() -> RelayConfig {
+        RelayConfig::new(
+            GatewayUri::from_static(DEFAULT_GATEWAY),
+            HttpClient::reaching_any_address(),
+            SentinelTag::new([0; 32]),
+            MetricsService::new(None),
+            AllowedPurposes::default(),
+        )
+    }
+
+    /// A gateway that resolves to a loopback address is neither probed nor
+    /// forwarded to by a relay serving the public internet, whether named by
+    /// address or by a host name, and even if it is known to opt in.
+    #[tokio::test]
+    async fn gateways_on_loopback_are_not_reached() {
+        let mut server = mockito::Server::new_async().await;
+        let port = server.socket_address().port();
+        let probe = server
+            .mock("GET", "/.well-known/ohttp-gateway")
+            .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let relayed =
+            server.mock("POST", "/.well-known/ohttp-gateway").expect(0).create_async().await;
+
+        let config = RelayConfig::new_with_default_client(
+            GatewayUri::from_static(DEFAULT_GATEWAY),
+            SentinelTag::new([0; 32]),
+            MetricsService::new(None),
+            AllowedPurposes::default(),
+        );
+        let probed = GatewayUri::from_str(&format!("http://127.0.0.1:{port}")).unwrap();
+        let pinned = GatewayUri::from_str(&format!("http://localhost:{port}")).unwrap();
+        let pinned_v6 = GatewayUri::from_str(&format!("http://[::1]:{port}")).unwrap();
+        config.prober.assert_opt_in(&pinned).await.expect("gateway pinned");
+        config.prober.assert_opt_in(&pinned_v6).await.expect("gateway pinned");
+
+        for (gateway, want) in [
+            (&probed, hyper::StatusCode::SERVICE_UNAVAILABLE),
+            (&pinned, hyper::StatusCode::BAD_GATEWAY),
+            (&pinned_v6, hyper::StatusCode::BAD_GATEWAY),
+        ] {
+            let req = Request::post(format!("/{}", gateway.to_uri()))
+                .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+                .body(full(vec![0u8; 8]))
+                .unwrap();
+            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            assert_eq!(res.status(), want, "{gateway:?}");
+        }
+        probe.assert_async().await;
+        relayed.assert_async().await;
+    }
+
+    /// A CONNECT tunnel to a gateway known to opt in is not opened when its
+    /// name resolves to a loopback address, as a name rebound after the
+    /// gateway's opt-in would.
+    #[cfg(feature = "connect-bootstrap")]
+    #[tokio::test]
+    async fn tunnels_do_not_reach_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let internal = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+        let port = internal.local_addr().unwrap().port();
+        let service = Service::new(SentinelTag::new([0; 32]), MetricsService::new(None)).await;
+        let gateway = GatewayUri::from_str(&format!("https://localhost:{port}")).unwrap();
+        service.config.prober.assert_opt_in(&gateway).await.expect("gateway pinned");
+
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (io, _) = relay.accept().await.unwrap();
+            let service = hyper_util::service::TowerToHyperService::new(service);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+                .with_upgrades()
+                .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(relay_addr).await.unwrap();
+        let connect =
+            format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let mut response = [0u8; 256];
+        let _ = client.read(&mut response).await.unwrap();
+
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_secs(1), internal.accept()).await;
+        server.abort();
+        assert!(reached.is_err(), "the tunnel must not connect to loopback");
+    }
+
+    /// A gateway that cannot be reached is logged, with the gateway and the
+    /// reason, at the default level, and without dumping relay state.
+    #[tokio::test]
+    async fn unreachable_gateway_is_logged() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = GatewayUri::from_str(&format!("http://{}", closed.local_addr().unwrap()))
+            .expect("valid gateway");
+        drop(closed);
+
+        let config = local_relay_config();
+        config.prober.assert_opt_in(&gateway).await.expect("gateway pinned");
+
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let req = Request::post(format!("/{}", gateway.to_uri()))
+            .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+            .body(full(vec![0u8; 8]))
+            .unwrap();
+        let res = serve_ohttp_relay(req, &config).await.unwrap();
+        assert_eq!(res.status(), hyper::StatusCode::BAD_GATEWAY);
+
+        let log = captured.text();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("relay failed to reach gateway"), "{log}");
+        assert!(log.contains(&gateway.to_uri().to_string()), "gateway missing: {log}");
+        assert!(log.contains("ConnectionRefused"), "reason missing: {log}");
+        // Span fields must not dump relay state, such as every cached
+        // gateway, or the client's request headers.
+        assert!(!log.contains("KnownGateways"), "relay state must not be logged: {log}");
+        assert!(!log.contains("message/ohttp-req"), "request headers must not be logged: {log}");
+    }
+
+    /// A gateway that refuses its probe is reported as not found, while one
+    /// that answers it with an error is reported as unavailable, passing on
+    /// when to retry, so clients can tell a refusal from a transient failure.
+    #[tokio::test]
+    async fn gateway_probe_errors_are_passed_to_clients() {
+        for (probe_status, probe_retry_after, want_status, want_retry_after) in [
+            (404, None, hyper::StatusCode::NOT_FOUND, None),
+            (429, Some("120"), hyper::StatusCode::SERVICE_UNAVAILABLE, Some("120")),
+            (503, Some("30"), hyper::StatusCode::SERVICE_UNAVAILABLE, Some("30")),
+            (500, None, hyper::StatusCode::SERVICE_UNAVAILABLE, Some("5")),
+        ] {
+            let mut gateway = mockito::Server::new_async().await;
+            let mut probe = gateway
+                .mock("GET", "/.well-known/ohttp-gateway")
+                .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
+                .with_status(probe_status);
+            if let Some(retry_after) = probe_retry_after {
+                probe = probe.with_header("Retry-After", retry_after);
+            }
+            let probe = probe.create_async().await;
+            let gateway = GatewayUri::from_str(&gateway.url()).expect("valid gateway");
+
+            let config = local_relay_config();
+            let req = Request::post(format!("/{}", gateway.to_uri()))
+                .header(CONTENT_TYPE, EXPECTED_MEDIA_TYPE)
+                .body(full(vec![0u8; 8]))
+                .unwrap();
+            let res = serve_ohttp_relay(req, &config).await.unwrap();
+            probe.assert_async().await;
+
+            assert_eq!(res.status(), want_status, "gateway answered its probe {probe_status}");
+            assert_eq!(
+                res.headers().get(hyper::header::RETRY_AFTER).map(|v| v.to_str().unwrap()),
+                want_retry_after,
+                "gateway answered its probe {probe_status}"
+            );
+        }
+    }
 
     #[test]
     fn gateway_path_whose_host_is_not_an_authority_returns_error() {

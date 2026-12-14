@@ -62,6 +62,13 @@ pub struct OhttpRelayConfig {
     /// response lists BIP77 or one of these. Each must be 1 to 255 bytes.
     #[serde(deserialize_with = "deserialize_purposes")]
     pub extra_allowed_purposes: Vec<String>,
+    /// Gateways the relay always forwards to, without probing their opt-in.
+    /// They are never evicted from the relay's gateway cache and never wait
+    /// for a probe, so a flood of other gateway names cannot affect them.
+    /// Each is an `http` or `https` origin, such as `https://payjo.in`, and
+    /// is matched by scheme, host and port.
+    #[serde(deserialize_with = "deserialize_gateways")]
+    pub pinned_gateways: Vec<crate::ohttp_relay::GatewayUri>,
 }
 
 #[cfg(feature = "telemetry")]
@@ -239,6 +246,25 @@ where
     let purposes = deserialize_string_list(deserializer)?;
     crate::ohttp_relay::AllowedPurposes::new(&purposes).map_err(D::Error::custom)?;
     Ok(purposes)
+}
+
+fn deserialize_gateways<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::ohttp_relay::GatewayUri>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_string_list(deserializer)?
+        .iter()
+        .map(|entry| {
+            let entry = entry.trim();
+            entry.parse().map_err(|e| {
+                D::Error::custom(format!(
+                    "{entry:?} is not a gateway origin such as \"https://payjo.in\": {e}"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Like [`deserialize_string_list`], with whitespace trimmed from each entry
@@ -460,6 +486,59 @@ mod tests {
         assert!(purposes(&"a".repeat(255)).is_ok());
         assert_rejects(purposes("a,"), "ohttp_relay.extra_allowed_purposes");
         assert_rejects(purposes(&"a".repeat(256)), "ohttp_relay.extra_allowed_purposes");
+    }
+
+    #[test]
+    fn readme_pinned_gateways_example_loads() {
+        let readme = include_str!("../README.md");
+        let value = readme
+            .lines()
+            .find_map(|line| line.strip_prefix("PJ_OHTTP_RELAY__PINNED_GATEWAYS="))
+            .expect("README shows the pinned gateways variable")
+            .trim_matches('"');
+        let config =
+            load("", &[("PJ_OHTTP_RELAY__PINNED_GATEWAYS", value)]).expect("README example loads");
+        assert_eq!(config.ohttp_relay.pinned_gateways.len(), value.split(',').count());
+    }
+
+    #[test]
+    fn pinned_gateways_parse_as_gateway_origins() {
+        use crate::ohttp_relay::GatewayUri;
+
+        assert!(parse("").ohttp_relay.pinned_gateways.is_empty());
+
+        let config = parse(
+            "[ohttp_relay]\npinned_gateways = [\"https://payjo.in\", \"http://a.example:8080/\"]",
+        );
+        assert_eq!(
+            config.ohttp_relay.pinned_gateways,
+            [
+                GatewayUri::from_static("https://payjo.in"),
+                GatewayUri::from_static("http://a.example:8080")
+            ]
+        );
+
+        let pinned = |value: &str| load("", &[("PJ_OHTTP_RELAY__PINNED_GATEWAYS", value)]);
+        assert_eq!(
+            pinned(" https://payjo.in , https://a.example")
+                .expect("loads")
+                .ohttp_relay
+                .pinned_gateways,
+            [
+                GatewayUri::from_static("https://payjo.in"),
+                GatewayUri::from_static("https://a.example")
+            ],
+            "env entries are split on commas and trimmed"
+        );
+        for bad in [
+            "payjo.in",
+            "ftp://payjo.in",
+            "https://payjo.in/path",
+            "https://user@payjo.in",
+            "https://payjo.in,",
+        ] {
+            assert_rejects(pinned(bad), "ohttp_relay.pinned_gateways");
+        }
     }
 
     #[test]

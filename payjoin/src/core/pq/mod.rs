@@ -201,6 +201,11 @@ pub(crate) fn open_key_message(
     if tweaked.as_ref() != Some(receiver_key) {
         return Err(KeyMessageError::TweakMismatch);
     }
+    // The tweak covers only the preimage, so require the zero padding that
+    // `seal_key_message` writes and keep the key message encoding canonical.
+    if fields.iter().any(|&b| b != 0) {
+        return Err(KeyMessageError::Padding);
+    }
 
     if kem_id != KEM_ML_KEM_768 {
         return Ok(None);
@@ -583,6 +588,8 @@ pub(crate) enum KeyMessageError {
     FieldLength,
     /// The internal key and the keys do not tweak to the URI's receiver key.
     TweakMismatch,
+    /// The key message plaintext after the preimage is not all zeros.
+    Padding,
     /// The encapsulation key fails the FIPS 203 encapsulation key check.
     InvalidEncapsulationKey,
     /// The configuration is too long to fit a key message.
@@ -602,6 +609,7 @@ impl fmt::Display for KeyMessageError {
             Decryption => write!(f, "key message does not decrypt under the URI's receiver key"),
             FieldLength => write!(f, "key message field overruns the message"),
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
+            Padding => write!(f, "key message padding is not zero"),
             InvalidEncapsulationKey => write!(f, "invalid ML-KEM-768 encapsulation key"),
             ConfigLength(len) => write!(
                 f,

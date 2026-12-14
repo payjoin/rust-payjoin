@@ -159,6 +159,7 @@ fn key_message_error(
         Err(KeyMessageError::Decryption) => "decryption",
         Err(KeyMessageError::FieldLength) => "field_length",
         Err(KeyMessageError::TweakMismatch) => "tweak_mismatch",
+        Err(KeyMessageError::Padding) => "padding",
         Err(KeyMessageError::InvalidEncapsulationKey) => "invalid_encapsulation_key",
         Err(KeyMessageError::ConfigLength(_)) => "config_length",
         Err(KeyMessageError::Config) => "config",
@@ -720,14 +721,18 @@ fn negative_vectors(
 
     // Key messages whose receiver key is the internal key tweaked by their own preimage, so they
     // pass the tweak check and exercise the checks after it.
-    let mut keyed = |name: &str, preimage: Vec<u8>, expected: &str| {
+    let mut keyed_padded = |name: &str, preimage: Vec<u8>, padding: &[u8], expected: &str| {
         let rk = internal_pk.add_tweak(&tweak(&preimage)).unwrap();
-        let message = seal_raw_key_message(&rk, preimage);
+        let message = seal_raw_key_message(&rk, [&preimage[..], padding].concat());
         assert_eq!(key_message_error(&message, &rk, listed), expected, "{name}");
         cases.push(json!({"name": name, "kind": "key_message",
             "receiver_secp256k1_pk": hex(&rk.to_compressed_bytes()),
             "key_message": hex(&message), "expected": expected}));
     };
+    // A nonzero byte where the zero padding starts, after a preimage the tweak matches.
+    keyed_padded("key_message_nonzero_padding", preimage(internal_pk, ek, config), &[1], "padding");
+    let mut keyed =
+        |name: &str, preimage: Vec<u8>, expected: &str| keyed_padded(name, preimage, &[], expected);
     keyed(
         "kem_id_unknown",
         key_message_preimage(

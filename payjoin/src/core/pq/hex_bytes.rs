@@ -311,6 +311,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wrong_type_names_what_is_expected() {
+        let error = serde_json::from_str::<Field<Vec<u8>>>("[1,2]").unwrap_err().to_string();
+        assert!(error.contains("expected a hex string or a byte string"), "{error}");
+    }
+
+    #[test]
+    fn boxed_arrays_store_their_bytes() {
+        let boxed = Field(Box::new([0xab; 32]));
+        let json = serde_json::to_string(&boxed).unwrap();
+        assert_eq!(json, format!("\"{}\"", "ab".repeat(32)));
+        assert_eq!(serde_json::from_str::<Field<Box<[u8; 32]>>>(&json).unwrap(), boxed);
+
+        let stored = binary::to_bytes(&boxed).unwrap();
+        assert_eq!(stored, [0xab; 32]);
+        assert_eq!(binary::from_bytes::<Field<Box<[u8; 32]>>>(&stored).unwrap(), boxed);
+    }
+
     /// An array, inline or boxed, refuses another length and names the one it holds.
     #[test]
     fn arrays_reject_another_length() {

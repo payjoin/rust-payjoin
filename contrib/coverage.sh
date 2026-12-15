@@ -12,4 +12,4 @@ cargo llvm-cov --locked --no-report --workspace --all-features --exclude payjoin
 # Explicitly run payjoin-cli v1 e2e tests
 cargo llvm-cov --locked --no-report --package payjoin-cli --no-default-features --features=v1,_manual-tls
 # generate report without tests
-cargo llvm-cov report --lcov --output-path lcov.info
+cargo llvm-cov report --lcov --output-path lcov.info --fail-under-lines 90

@@ -724,7 +724,7 @@ impl AppTrait for App {
             let recv_persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
             match replay_receiver_event_log(&recv_persister) {
                 Ok((receiver_state, history)) => {
-                    let address = history.pj_uri().address().clone();
+                    let address = history.address();
                     tasks.push((
                         (Role::Receiver, session_id),
                         tokio::spawn(async move {

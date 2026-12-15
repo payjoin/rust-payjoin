@@ -58,6 +58,11 @@ class TestReceiverPersistence(unittest.TestCase):
         ).build().save(persister)
         result = payjoin.replay_receiver_event_log(persister)
         self.assertTrue(result.state().is_INITIALIZED())
+        history = result.session_history()
+        self.assertIsNotNone(history.pj_uri())
+        self.assertEqual(
+            history.address(), "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4"
+        )
 
 
 # A consensus-encoded transaction with one input and one output. It spends

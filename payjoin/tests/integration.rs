@@ -1929,9 +1929,18 @@ mod integration {
                     other => panic!("the test directory serves a post-quantum key, got {other:?}"),
                 };
                 // Someone who learned the URI early, from a receiver that shared it before its
-                // key message was stored, knows the receiver key. The session history has the
-                // URI from the start.
-                let pj_uri = parse_pj_uri(&replay_receiver_event_log(&recv_persister)?.1.pj_uri())?;
+                // key message was stored, knows the receiver key. The session history withholds
+                // the URI until then, so this copy of the log claims the key message is stored.
+                let leaked = InMemoryPersister::default();
+                for event in recv_persister.load()? {
+                    leaked.save_event(event)?;
+                }
+                leaked.save_event(payjoin::receive::v2::SessionEvent::PublishedPqKey())?;
+                let pj_uri = replay_receiver_event_log(&leaked)?
+                    .1
+                    .pj_uri()
+                    .expect("the copied log claims the key message is stored");
+                let pj_uri = parse_pj_uri(&pj_uri)?;
 
                 let forged = vec![7u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES - 1024];
                 classic_post(services, &ohttp_keys, &key_mailbox(&receiver_key(&pj_uri)), &forged)

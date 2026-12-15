@@ -989,10 +989,9 @@ impl ReceiverBuilder {
     /// key configuration.
     ///
     /// The session then starts in [`Receiver<PublishingPqKey>`], which stores the key message at
-    /// the directory. Its Payjoin URI is offered only after that, by
-    /// [`Receiver<Initialized>::pj_uri`], because a sender that finds no key message can't
-    /// complete the session. [`SessionHistory::pj_uri`] returns the URI from the start, and it
-    /// must not be shared before then either.
+    /// the directory. Its Payjoin URI is available only after that, from
+    /// [`Receiver<Initialized>::pj_uri`], and [`SessionHistory::pj_uri`] returns `None` until
+    /// then, because a sender that finds no key message can't complete the session.
     ///
     /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
     /// A key configuration list obtained another way can be read with

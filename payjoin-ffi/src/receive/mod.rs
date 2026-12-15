@@ -495,11 +495,16 @@ impl From<payjoin::receive::v2::SessionHistory> for ReceiverSessionHistory {
 
 #[uniffi::export]
 impl ReceiverSessionHistory {
-    /// Receiver session Payjoin URI
+    /// Receiver session Payjoin URI, once it can be shared.
     ///
-    /// A session that offers BIP 77's post-quantum layer must not share it before its key message
-    /// is published, that is before the receiver is `Initialized`.
-    pub fn pj_uri(&self) -> Arc<crate::PjUri> { Arc::new(self.0.pj_uri().into()) }
+    /// A session that offers BIP 77's post-quantum layer has none until its key message is
+    /// published.
+    pub fn pj_uri(&self) -> Option<Arc<crate::PjUri>> {
+        self.0.pj_uri().map(|uri| Arc::new(uri.into()))
+    }
+
+    /// The address the session's Payjoin URI pays.
+    pub fn address(&self) -> String { self.0.address().to_string() }
 
     /// Fallback transaction from the session if present
     pub fn fallback_tx(&self) -> Option<Vec<u8>> {

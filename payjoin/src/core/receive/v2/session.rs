@@ -108,22 +108,23 @@ impl SessionHistory {
         Self { events }
     }
 
-    /// Receiver session Payjoin URI
+    /// Receiver session Payjoin URI, once it can be shared.
     ///
-    /// A session that offers BIP 77's post-quantum layer has its URI from the start, but the URI
-    /// must not be shared before the session's key message is published, that is before the
-    /// receiver is [`Initialized`](super::Initialized): whoever posts to the key mailbox first
-    /// decides what it holds, and a sender needs the receiver's key message.
-    pub fn pj_uri(&self) -> PjUri {
-        self.events
-            .iter()
-            .find_map(|event| match event {
-                SessionEvent::Created(session_context) =>
-                    Some(crate::receive::v2::pj_uri(session_context, OutputSubstitution::Disabled)),
-                _ => None,
-            })
-            .expect("Session event log must contain at least one event with pj_uri")
+    /// A session that offers BIP 77's post-quantum layer has none until
+    /// [`SessionEvent::PublishedPqKey`] is in its log: a sender needs the key message, and
+    /// whoever posts to the key mailbox first decides what it holds.
+    pub fn pj_uri(&self) -> Option<PjUri> {
+        let session_context = self.session_context();
+        if session_context.pq.is_some()
+            && !self.events.iter().any(|event| matches!(event, SessionEvent::PublishedPqKey()))
+        {
+            return None;
+        }
+        Some(crate::receive::v2::pj_uri(&session_context, OutputSubstitution::Disabled))
     }
+
+    /// The address the session's Payjoin URI pays.
+    pub fn address(&self) -> bitcoin::Address { self.session_context().address }
 
     fn get_unchecked_proposal(&self) -> Option<OriginalPayload> {
         self.events.iter().find_map(|event| match event {
@@ -1286,28 +1287,36 @@ mod tests {
         let session_context = SHARED_CONTEXT.clone();
         let events = vec![SessionEvent::Created(session_context.clone())];
 
-        let uri = SessionHistory { events }.pj_uri();
+        let history = SessionHistory { events };
+        let uri = history.pj_uri().expect("a classic session's URI can be shared at once");
 
         assert_ne!(uri.extras().pj_param().endpoint().as_str(), EXAMPLE_URL);
         assert_eq!(uri.extras().output_substitution(), OutputSubstitution::Disabled);
+        assert_eq!(history.address(), session_context.address);
 
         Ok(())
     }
 
-    /// A post-quantum session's history has its URI before the key message is published, and
-    /// the same URI after.
+    /// A post-quantum session's URI can be shared only once its key message is published, while
+    /// its address is known from the start.
     #[test]
-    fn test_session_history_pq_uri() {
+    fn test_session_history_pq_uri_after_published_key() {
         let (_, _, session_context) = crate::receive::v2::test::pq_session();
-        let expected =
-            crate::receive::v2::pj_uri(&session_context, OutputSubstitution::Disabled).to_string();
-        assert!(expected.contains("-PQ1"), "{expected}");
+        let mut events = vec![SessionEvent::Created(session_context.clone())];
 
-        let mut events = vec![SessionEvent::Created(session_context)];
-        assert_eq!(SessionHistory { events: events.clone() }.pj_uri().to_string(), expected);
+        let history = SessionHistory { events: events.clone() };
+        assert!(history.pj_uri().is_none());
+        assert_eq!(history.address(), session_context.address);
 
         events.push(SessionEvent::PublishedPqKey());
-        assert_eq!(SessionHistory { events }.pj_uri().to_string(), expected);
+        let uri = SessionHistory { events }
+            .pj_uri()
+            .expect("the URI can be shared once the key message is published");
+        assert_eq!(
+            uri.to_string(),
+            crate::receive::v2::pj_uri(&session_context, OutputSubstitution::Disabled).to_string()
+        );
+        assert!(uri.to_string().contains("-PQ1"), "{uri}");
     }
 
     #[test]

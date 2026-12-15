@@ -176,9 +176,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             .save(recv_persister)
         )
         self.assertTrue(initial_receiver.is_PUBLISHING_PQ_KEY())
-        self.assertTrue(
-            replay_receiver_event_log(recv_persister).state().is_PUBLISHING_PQ_KEY()
-        )
+        replayed = replay_receiver_event_log(recv_persister)
+        self.assertTrue(replayed.state().is_PUBLISHING_PQ_KEY())
+        self.assertIsNone(replayed.session_history().pj_uri())
+        self.assertEqual(replayed.session_history().address(), address)
         publishing: PublishingPqKey = initial_receiver.inner
         agent = httpx2.AsyncClient()
         request: RequestResponse = publishing.create_pq_key_request(ohttp_relay)
@@ -187,9 +188,12 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             headers={"Content-Type": request.request.content_type},
             content=request.request.body,
         )
-        return publishing.process_response(
+        initialized = publishing.process_response(
             response.content, request.client_response
         ).save(recv_persister)
+        history = replay_receiver_event_log(recv_persister).session_history()
+        self.assertIsNotNone(history.pj_uri())
+        return initialized
 
     async def retrieve_receiver_proposal(
         self,

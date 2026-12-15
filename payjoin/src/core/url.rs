@@ -436,6 +436,9 @@ fn parse_host(input: &str) -> Result<(&str, Host), ParseError> {
         let end = input.find(']').ok_or(ParseError::InvalidHost)?;
         let ipv6_str = &input[1..end];
         let rest = &input[end + 1..];
+        if !(rest.is_empty() || rest.starts_with([':', '/', '?', '#'])) {
+            return Err(ParseError::InvalidHost);
+        }
         return Ok((rest, parse_ipv6(ipv6_str)?));
     }
 
@@ -450,66 +453,49 @@ fn parse_host(input: &str) -> Result<(&str, Host), ParseError> {
     let host_str = &input[..end];
     let rest = &input[end..];
 
-    if let Some(host) = try_parse_ipv4(host_str) {
-        return Ok((rest, host));
-    }
-
     if host_str.is_empty() {
         return Err(ParseError::EmptyHost);
     }
+
+    if let Ok(addr) = host_str.parse::<core::net::Ipv4Addr>() {
+        return Ok((rest, Host::Ipv4(addr.octets())));
+    }
+
     if !host_str.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        return Err(ParseError::InvalidHost);
+    }
+    // Anything that is not a canonical dotted-quad but that a WHATWG parser
+    // or inet_aton would still read as an IPv4 address (`0177.0.0.1`,
+    // `127.1`, `0x7f.0.0.1`, `2130706433`) must not be passed through as a
+    // domain, or this parser and the HTTP client would disagree on the host.
+    if ends_in_a_number(host_str) {
         return Err(ParseError::InvalidHost);
     }
 
     Ok((rest, Host::Domain(host_str.to_string())))
 }
 
-fn try_parse_ipv4(s: &str) -> Option<Host> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 {
-        return None;
+/// The WHATWG URL "ends in a number" check: true when the last non-empty
+/// dot-separated label is all ASCII digits or a `0x`-prefixed hex number.
+fn ends_in_a_number(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or("");
+    if last.is_empty() {
+        return false;
     }
-    let octets: [u8; 4] = [
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-        parts[3].parse().ok()?,
-    ];
-    Some(Host::Ipv4(octets))
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    match last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => false,
+    }
 }
 
 fn parse_ipv6(s: &str) -> Result<Host, ParseError> {
-    let mut groups = [0u16; 8];
-    if let Some((left, right)) = s.split_once("::") {
-        let left_parts = parse_ipv6_groups(left)?;
-        let right_parts = parse_ipv6_groups(right)?;
-        if left_parts.len() + right_parts.len() > 7 {
-            return Err(ParseError::InvalidHost);
-        }
-        for (i, &v) in left_parts.iter().enumerate() {
-            groups[i] = v;
-        }
-        let offset = 8 - right_parts.len();
-        for (i, &v) in right_parts.iter().enumerate() {
-            groups[offset + i] = v;
-        }
-    } else {
-        let parts = parse_ipv6_groups(s)?;
-        if parts.len() != 8 {
-            return Err(ParseError::InvalidHost);
-        }
-        for (i, &v) in parts.iter().enumerate() {
-            groups[i] = v;
-        }
-    }
-    Ok(Host::Ipv6(groups))
-}
-
-fn parse_ipv6_groups(s: &str) -> Result<Vec<u16>, ParseError> {
-    if s.is_empty() {
-        return Ok(vec![]);
-    }
-    s.split(':').map(|p| u16::from_str_radix(p, 16).map_err(|_| ParseError::InvalidHost)).collect()
+    s.parse::<core::net::Ipv6Addr>()
+        .map(|addr| Host::Ipv6(addr.segments()))
+        .map_err(|_| ParseError::InvalidHost)
 }
 
 fn parse_port(input: &str) -> Result<(&str, Option<u16>), ParseError> {
@@ -790,6 +776,74 @@ mod tests {
         let url = Url::parse("http://255.255.255.255/").unwrap();
         let std_addr: std::net::Ipv4Addr = "255.255.255.255".parse().unwrap();
         assert_eq!(url.host, Host::Ipv4(std_addr.octets()));
+    }
+
+    #[test]
+    fn test_non_canonical_ip_literals_rejected() {
+        // Hosts that core::net rejects but that a WHATWG parser or
+        // inet_aton may interpret as a different address must not parse.
+        for input in [
+            // leading-zero (octal to WHATWG/inet_aton) octets
+            "http://0177.0.0.1/",
+            "http://127.0.0.01/",
+            // sign prefixes
+            "http://+127.0.0.1/",
+            "http://127.0.0.+1/",
+            // shorthand / hex / single-integer IPv4 forms
+            "http://127.1/",
+            "http://0x7f.0.0.1/",
+            "http://127.0.0.0x1/",
+            "http://2130706433/",
+            "http://example.123/",
+            "http://example.0x1f./",
+            // out of range octet would otherwise fall through to a domain
+            "http://256.0.0.1/",
+            // IPv6 sign prefix and over-long zero-padded groups
+            "http://[::+1]/",
+            "http://[00001::1]/",
+            "http://[::00001]/",
+            // IPv6 zone identifiers
+            "http://[fe80::1%25eth0]/",
+        ] {
+            assert!(
+                matches!(Url::parse(input), Err(ParseError::InvalidHost)),
+                "{input} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_numeric_looking_domains_still_allowed() {
+        // Labels that merely contain digits are fine as long as the final
+        // label is not numeric.
+        for host in ["1.example.com", "123abc.com", "0x7f.example", "example.com."] {
+            let url = Url::parse(&format!("http://{host}/")).unwrap();
+            assert_eq!(url.domain(), Some(host));
+        }
+    }
+
+    #[test]
+    fn test_ipv6_embedded_ipv4() {
+        let url = Url::parse("http://[::ffff:192.0.2.1]/").unwrap();
+        let std_addr: std::net::Ipv6Addr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(url.host, Host::Ipv6(std_addr.segments()));
+    }
+
+    #[test]
+    fn test_ipv6_literal_must_end_authority_or_precede_port() {
+        // After `]` only a port or the end of the authority may follow.
+        for input in ["http://[::1]evil/", "http://[::1]evil.com", "http://[::1].com/"] {
+            assert!(
+                matches!(Url::parse(input), Err(ParseError::InvalidHost)),
+                "{input} must be rejected"
+            );
+        }
+
+        for input in
+            ["http://[::1]", "http://[::1]:80", "http://[::1]/", "http://[::1]?q", "http://[::1]#f"]
+        {
+            assert!(Url::parse(input).is_ok(), "{input} must be accepted");
+        }
     }
 
     #[test]

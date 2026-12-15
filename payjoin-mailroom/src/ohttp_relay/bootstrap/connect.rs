@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use http_body_util::combinators::BoxBody;
 use hyper::body::Bytes;
@@ -7,12 +7,13 @@ use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, instrument};
 
 use crate::metrics::MetricsService;
 use crate::ohttp_relay::address::AddressPolicy;
-use crate::ohttp_relay::bootstrap::{run_tunnel_within, TunnelGuard, TunnelLimits};
+use crate::ohttp_relay::bootstrap::{
+    acquire_tunnel, run_tunnel_within, TunnelGuard, TunnelLimits, TunnelPermit,
+};
 use crate::ohttp_relay::error::Error;
 use crate::ohttp_relay::{empty, GatewayUri};
 
@@ -25,20 +26,15 @@ pub(crate) async fn try_upgrade<B>(
     address_policy: AddressPolicy,
     limits: &TunnelLimits,
     metrics: &MetricsService,
+    client: Option<IpAddr>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
 where
     B: Send + Debug + 'static,
 {
-    // Reject before doing any work (including DNS resolution) when the tunnel
-    // budget is exhausted, so a flood of bootstrap requests cannot pin an
-    // unbounded number of file descriptors.
-    let permit = match limits.semaphore.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            metrics.record_tunnel_shed();
-            return Err(Error::Unavailable(limits.timeout));
-        }
-    };
+    // Reject before doing any work (including DNS resolution) when the
+    // client's or the relay's tunnel budget is exhausted, so a flood of
+    // bootstrap requests cannot pin an unbounded number of file descriptors.
+    let permit = acquire_tunnel(limits, client, metrics)?;
 
     let timeout = limits.timeout;
     let guard = TunnelGuard::open(metrics.clone());
@@ -63,7 +59,7 @@ async fn tunnel_after_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
     address_policy: AddressPolicy,
-    permit: OwnedSemaphorePermit,
+    permit: TunnelPermit,
 ) -> std::io::Result<()>
 where
     B: Send + Debug + 'static,
@@ -108,6 +104,7 @@ mod tests {
         let limits = TunnelLimits {
             semaphore: Arc::new(Semaphore::new(0)),
             timeout: Duration::from_secs(60),
+            by_client: Default::default(),
         };
         let metrics = MetricsService::new(None);
         let req = Request::builder()
@@ -117,7 +114,7 @@ mod tests {
             .expect("valid request");
         let gateway = GatewayUri::from_str("https://example.com").expect("valid gateway");
 
-        let err = try_upgrade(req, gateway, AddressPolicy::PublicOnly, &limits, &metrics)
+        let err = try_upgrade(req, gateway, AddressPolicy::PublicOnly, &limits, &metrics, None)
             .await
             .expect_err("should be rejected");
 

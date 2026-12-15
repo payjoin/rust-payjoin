@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -11,7 +11,6 @@ use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::OwnedSemaphorePermit;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{tungstenite, WebSocketStream};
@@ -19,7 +18,9 @@ use tracing::{debug, error, instrument};
 
 use crate::metrics::MetricsService;
 use crate::ohttp_relay::address::AddressPolicy;
-use crate::ohttp_relay::bootstrap::{run_tunnel_within, TunnelGuard, TunnelLimits};
+use crate::ohttp_relay::bootstrap::{
+    acquire_tunnel, run_tunnel_within, TunnelGuard, TunnelLimits, TunnelPermit,
+};
 use crate::ohttp_relay::empty;
 use crate::ohttp_relay::error::Error;
 use crate::ohttp_relay::gateway_uri::GatewayUri;
@@ -114,20 +115,15 @@ pub(crate) async fn try_upgrade<B>(
     address_policy: AddressPolicy,
     limits: &TunnelLimits,
     metrics: &MetricsService,
+    client: Option<IpAddr>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Error>
 where
     B: Send + Debug + 'static,
 {
-    // Reject before doing any work when the tunnel budget is exhausted, so a
-    // flood of bootstrap requests cannot pin an unbounded number of file
-    // descriptors.
-    let permit = match limits.semaphore.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            metrics.record_tunnel_shed();
-            return Err(Error::Unavailable(limits.timeout));
-        }
-    };
+    // Reject before doing any work when the client's or the relay's tunnel
+    // budget is exhausted, so a flood of bootstrap requests cannot pin an
+    // unbounded number of file descriptors.
+    let permit = acquire_tunnel(limits, client, metrics)?;
 
     let key = req
         .headers()
@@ -170,7 +166,7 @@ async fn serve_after_upgrade<B>(
     req: Request<B>,
     gateway_origin: GatewayUri,
     address_policy: AddressPolicy,
-    permit: OwnedSemaphorePermit,
+    permit: TunnelPermit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>>
 where
     B: Send + Debug + 'static,

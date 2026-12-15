@@ -180,18 +180,18 @@ pub(crate) struct Prober {
 
 /// How many probes each client has in flight.
 #[derive(Debug, Clone, Default)]
-struct ClientProbes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub(super) struct ClientProbes(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 impl ClientProbes {
-    /// The key a client's probes are counted under, or `None` if its address
-    /// does not identify one client.
+    /// The key a client's probes, and its bootstrap tunnels, are counted
+    /// under, or `None` if its address does not identify one client.
     ///
     /// An IPv6 client usually controls a whole /64, so all of its addresses
     /// count as one client. A peer on a loopback or private address is most
     /// likely a reverse proxy or container gateway that every client's
     /// connection passes through, and limiting it would limit the whole
     /// relay to a client's share of probes.
-    fn key(ip: IpAddr) -> Option<IpAddr> {
+    pub(super) fn key(ip: IpAddr) -> Option<IpAddr> {
         if !super::address::is_public(ip) {
             return None;
         }

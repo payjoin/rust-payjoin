@@ -37,6 +37,8 @@ pub(crate) enum InternalSessionError {
     Hpke(HpkeError),
     /// The directory returned a bad response
     DirectoryResponse(DirectoryResponseError),
+    /// A session offering the post-quantum layer received a plaintext BIP 78 body
+    Bip78Refused,
 }
 
 impl fmt::Display for SessionError {
@@ -47,6 +49,8 @@ impl fmt::Display for SessionError {
             ParseUrl(e) => write!(f, "URL parsing failed: {e}"),
             Hpke(e) => write!(f, "Hpke decryption failed: {e}"),
             DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
+            Bip78Refused =>
+                write!(f, "BIP 78 request refused by a session offering post-quantum encryption"),
         }
     }
 }
@@ -59,6 +63,7 @@ impl error::Error for SessionError {
             ParseUrl(e) => Some(e),
             Hpke(e) => Some(e),
             DirectoryResponse(e) => Some(e),
+            Bip78Refused => None,
         }
     }
 }

@@ -172,6 +172,52 @@ public class PersistenceTests
     }
 }
 
+public class PostQuantumTests
+{
+    private static readonly byte[] OhttpKeysData = new byte[]
+    {
+        0x01, 0x00, 0x16, 0x04, 0xba, 0x48, 0xc4, 0x9c, 0x3d, 0x4a,
+        0x92, 0xa3, 0xad, 0x00, 0xec, 0xc6, 0x3a, 0x02, 0x4d, 0xa1,
+        0x0c, 0xed, 0x02, 0x18, 0x0c, 0x73, 0xec, 0x12, 0xd8, 0xa7,
+        0xad, 0x2c, 0xc9, 0x1b, 0xb4, 0x83, 0x82, 0x4f, 0xe2, 0xbe,
+        0xe8, 0xd2, 0x8b, 0xfe, 0x2e, 0xb2, 0xfc, 0x64, 0x53, 0xbc,
+        0x4d, 0x31, 0xcd, 0x85, 0x1e, 0x8a, 0x65, 0x40, 0xe8, 0x6c,
+        0x53, 0x82, 0xaf, 0x58, 0x8d, 0x37, 0x09, 0x57, 0x00, 0x04,
+        0x00, 0x01, 0x00, 0x03,
+    };
+
+    // A directory's ML-KEM-768 key configuration.
+    private static byte[] PqConfig()
+    {
+        var pqConfig = new byte[3 + 1184 + 6];
+        new byte[] { 0x01, 0x00, 0x41 }.CopyTo(pqConfig, 0);
+        new byte[] { 0x00, 0x04, 0x00, 0x01, 0x00, 0x03 }.CopyTo(pqConfig, 3 + 1184);
+        return pqConfig;
+    }
+
+    private static ReceiverBuilder NewReceiverBuilder() =>
+        new("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4", "https://example.com", OhttpKeys.Decode(OhttpKeysData));
+
+    [Fact]
+    public void PqOhttpKeysRoundTrip()
+    {
+        Assert.Equal(PqConfig(), PqOhttpKeys.Decode(PqConfig()).Encode());
+    }
+
+    [Fact]
+    public void RetryCarriesTheError()
+    {
+        var pqOhttpKeys = PqOhttpKeys.Decode(PqConfig());
+        var pqBuilder = NewReceiverBuilder().WithPostQuantum(pqOhttpKeys);
+        var request = pqBuilder.CreateKeyRequest("https://example.com");
+        var step = pqBuilder.ProcessKeyResponse(new byte[1], request.ClientResponse);
+        var retry = Assert.IsType<PqKeyPostStep.Retry>(step);
+        Assert.True(retry.Inner.IsOhttpDecapsulationFailure());
+        // The builder is still there to ask again.
+        pqBuilder.CreateKeyRequest("https://example.com");
+    }
+}
+
 public class CancelTests
 {
     private static readonly byte[] OhttpKeysData = new byte[]

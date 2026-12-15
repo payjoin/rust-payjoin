@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE};
+use axum::http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, ALLOW, CONTENT_TYPE};
 use axum::http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
 use payjoin::directory::{
@@ -197,6 +197,9 @@ impl<D: Db> Service<D> {
             (Method::POST, ["", id]) => self.handle_post_v1(id, query, body).await,
             (Method::GET, ["", "health"]) => self.health_check().await,
             (Method::GET, ["", ""]) => handle_directory_home_path().await,
+            (Method::GET, ["", id]) if ShortId::from_str(id).is_ok() =>
+                handle_mailbox_browser_get().await,
+            (Method::GET, _) => handle_not_found_page().await,
             _ => Ok(not_found()),
         }
         .unwrap_or_else(|e| e.to_response());
@@ -656,22 +659,47 @@ fn is_mailbox_request(req: &Request<Body>) -> bool {
         && matches!(path_segments.as_slice(), ["", id] if !id.is_empty() && !id.starts_with('.'))
 }
 
-fn landing_page_html() -> String {
+/// The landing page's "What is this?" card, served on `/`.
+const ABOUT_CARD: &str = include_str!("../static/about.html");
+/// Shown to a browser that opens the `pj` URL of a Payjoin URI.
+const MAILBOX_CARD: &str = include_str!("../static/mailbox.html");
+const NOT_FOUND_CARD: &str = include_str!("../static/not-found.html");
+
+/// Fill the landing page frame with `card`.
+fn landing_page_html(card: &str) -> String {
     const TEMPLATE: &str = include_str!("../static/index.html");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let version_string = match option_env!("GIT_COMMIT") {
         Some(commit) => format!("payjoin-mailroom-v{VERSION} @ {commit}"),
         None => format!("payjoin-mailroom-v{VERSION}"),
     };
-    TEMPLATE.replace("{{VERSION_STRING}}", &version_string)
+    TEMPLATE.replace("{{VERSION_STRING}}", &version_string).replace("{{CARD}}", card)
 }
 
 async fn handle_directory_home_path() -> Result<Response<Body>, HandlerError> {
-    let html = landing_page_html();
+    let html = landing_page_html(ABOUT_CARD);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html")
         .body(full(html))?)
+}
+
+/// A browser GET on a mailbox. Senders and receivers only reach a mailbox
+/// with POST or through OHTTP, so a GET here is someone who opened the `pj`
+/// URL. Answer 405 with a page that explains what they opened.
+async fn handle_mailbox_browser_get() -> Result<Response<Body>, HandlerError> {
+    Ok(Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(ALLOW, "POST")
+        .header(CONTENT_TYPE, "text/html")
+        .body(full(landing_page_html(MAILBOX_CARD)))?)
+}
+
+async fn handle_not_found_page() -> Result<Response<Body>, HandlerError> {
+    Ok(Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(CONTENT_TYPE, "text/html")
+        .body(full(landing_page_html(NOT_FOUND_CARD)))?)
 }
 
 #[derive(Debug)]
@@ -1904,8 +1932,44 @@ mod tests {
 
     #[test]
     fn landing_page_contains_version() {
-        let html = landing_page_html();
+        let html = landing_page_html(ABOUT_CARD);
         assert!(!html.contains("{{VERSION_STRING}}"));
+        assert!(!html.contains("{{CARD}}"));
+        assert!(html.contains("What is this?"));
+    }
+
+    #[tokio::test]
+    async fn browser_get_on_mailbox_explains_payjoin_url() {
+        let mut svc = test_service(None).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://localhost/{}", valid_short_id_path()))
+            .body(Body::empty())
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        assert_eq!(res.headers().get(ALLOW).unwrap(), "POST");
+        assert_eq!(res.headers().get(CONTENT_TYPE).unwrap(), "text/html");
+        let (status, body) = collect_body(res).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body.contains("You opened a Payjoin URL"));
+        assert!(!body.contains("What is this?"));
+    }
+
+    #[tokio::test]
+    async fn browser_get_on_unknown_path_shows_not_found_page() {
+        let mut svc = test_service(None).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://localhost/favicon.ico")
+            .body(Body::empty())
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        assert_eq!(res.headers().get(CONTENT_TYPE).unwrap(), "text/html");
+        let (status, body) = collect_body(res).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("Page not found"));
     }
 
     // MetricsDb decorator

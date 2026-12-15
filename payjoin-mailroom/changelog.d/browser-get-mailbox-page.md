@@ -1,0 +1,1 @@
+- Answer a browser that opens a mailbox URL, the `pj` URL of a Payjoin URI, with `405 Method Not Allowed`, `Allow: POST` and a page saying the URL is meant for a wallet supporting payjoin, instead of an empty `404`. Other unknown `GET` paths get a "Page not found" page, and the "Payjoin Mailroom" name at the top of each page now links to `/` (#55)

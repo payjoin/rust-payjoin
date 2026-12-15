@@ -254,22 +254,6 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
-        let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
-
-        // Only reveal scheme and authority to the relay
-        let directory_base = self
-            .pj_param
-            .endpoint()
-            .join("/")
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-
-        // Append that information as a path to the relay URL
-        relay_base
-            .join(&format!("/{directory_base}"))
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))
-    }
-
     /// The key configurations every request of this session is encapsulated to: nested inside
     /// the committed post-quantum configuration when the session uses the post-quantum layer.
     fn encapsulation(&self) -> Encapsulation<'_> {
@@ -278,6 +262,22 @@ impl SessionContext {
             None => Encapsulation::Classic(self.pj_param.ohttp_keys()),
         }
     }
+}
+
+fn full_relay_url(
+    pj_param: &PjParam,
+    ohttp_relay: impl IntoUrl,
+) -> Result<Url, InternalCreateRequestError> {
+    let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+
+    // Only reveal scheme and authority to the relay
+    let directory_base =
+        pj_param.endpoint().join("/").map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+
+    // Append that information as a path to the relay URL
+    relay_base
+        .join(&format!("/{directory_base}"))
+        .map_err(|e| InternalCreateRequestError::Url(e.into()))
 }
 
 /// The receiver's post-quantum keys, as checked against the URI's receiver key: its ML-KEM-768
@@ -561,7 +561,7 @@ pub(crate) fn extract_request(
         Some(&body),
     )
     .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
-    let full_relay_url = session_context.full_relay_url(ohttp_relay)?;
+    let full_relay_url = full_relay_url(&session_context.pj_param, ohttp_relay)?;
     tracing::debug!("ohttp_relay_url: {full_relay_url:?}");
     let request = Request::new_v2(&full_relay_url, &body);
     Ok((request, ohttp_ctx))
@@ -656,7 +656,10 @@ impl Sender<PollingForProposal> {
         let (body, ohttp_ctx) = ohttp_encapsulate(encapsulation, "GET", url.as_str(), Some(&body))
             .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
-        Ok((Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body), ohttp_ctx))
+        Ok((
+            Request::new_v2(&full_relay_url(&self.session_context.pj_param, ohttp_relay)?, &body),
+            ohttp_ctx,
+        ))
     }
 
     /// Process the Payjoin directory polling response.

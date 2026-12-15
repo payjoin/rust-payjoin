@@ -954,6 +954,11 @@ impl ReceiverBuilder {
     /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
     /// A key configuration list obtained another way can be read with
     /// [`PqOhttpKeys::from_config_list`]. A session built without this call is classic.
+    ///
+    /// The session can't be downgraded: its requests to the directory stay nested in post-quantum
+    /// OHTTP, also when a classic BIP 77 sender pays it, and a plaintext BIP 78 Original PSBT is
+    /// refused and closes it. To offer a classic session instead, start from a new
+    /// [`ReceiverBuilder`].
     pub fn with_post_quantum(self, pq_ohttp_keys: PqOhttpKeys) -> PqReceiverBuilder {
         let internal_key = self.0.receiver_key.clone();
         let config = pq_ohttp_keys.encode();
@@ -1163,6 +1168,11 @@ impl Receiver<Initialized> {
             None => return Ok(None),
         };
         match std::str::from_utf8(&body) {
+            // A receiver that offers the post-quantum layer should not also accept BIP 78
+            // requests. A plaintext body is readable by the directory and anyone who recorded it,
+            // which would defeat the encryption the URI promises.
+            Ok(_) if self.session_context.pq.is_some() =>
+                Err(ProtocolError::V2(InternalSessionError::Bip78Refused.into())),
             // V1 response bodies are utf8 plaintext
             Ok(response) =>
                 Ok(Some(self.extract_proposal_from_v1(response).map(|original| (original, None))?)),
@@ -4144,6 +4154,55 @@ pub mod test {
 
         let (replayed, _) = replay_event_log(&persister)?;
         assert_eq!(replayed, ReceiveSession::UncheckedOriginalPayload(unchecked));
+        Ok(())
+    }
+
+    /// A BIP 78 request body: the base64 Original PSBT and the query parameters, in plaintext.
+    fn bip78_body() -> Vec<u8> { format!("{ORIGINAL_PSBT}\n{QUERY_PARAMS}").into_bytes() }
+
+    /// A session offering the post-quantum layer refuses a plaintext BIP 78 body and closes.
+    #[test]
+    fn pq_session_refuses_bip78_body() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+
+        let (gateway, _, session_context) = pq_session();
+        let receiver = Receiver { state: Initialized {}, session_context };
+        let (request, ohttp_ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+        let (_, response) =
+            answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &bip78_body()));
+
+        let persister = InMemoryPersister::default();
+        let err = receiver
+            .process_response(&response, ohttp_ctx)
+            .save(&persister)
+            .expect_err("a post-quantum session refuses a BIP 78 body");
+        assert!(err.is_fatal(), "{err:?}");
+        assert!(matches!(
+            err.api_error_ref(),
+            Some(ProtocolError::V2(SessionError(InternalSessionError::Bip78Refused)))
+        ));
+        assert_events(&persister, &[SessionEvent::Closed(SessionOutcome::Aborted)], true);
+        Ok(())
+    }
+
+    /// A classic session still accepts a plaintext BIP 78 body.
+    #[test]
+    fn classic_session_accepts_bip78_body() -> Result<(), BoxError> {
+        let receiver = receiver(Initialized {});
+        let (request, ohttp_ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+        let mut message = bhttp::Message::response(bhttp::StatusCode::OK);
+        message.write_content(bip78_body());
+        let mut bhttp = Vec::new();
+        message.write_bhttp(bhttp::Mode::KnownLength, &mut bhttp)?;
+        let response = payjoin_test_utils::ohttp_gateway_response(&request.body, &bhttp);
+
+        let persister = InMemoryPersister::default();
+        let unchecked = match receiver.process_response(&response, ohttp_ctx).save(&persister)? {
+            OptionalTransitionOutcome::Progress(unchecked) => unchecked,
+            OptionalTransitionOutcome::Stasis(_) => panic!("the mailbox holds a BIP 78 body"),
+        };
+        assert_eq!(unchecked.state.original.psbt, PARSED_ORIGINAL_PSBT.clone());
+        assert_eq!(unchecked.session_context.reply_key, None);
         Ok(())
     }
 

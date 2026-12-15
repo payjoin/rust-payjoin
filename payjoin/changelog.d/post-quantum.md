@@ -9,7 +9,8 @@
   ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
   receiver's key message at the directory and then gives back the
   `ReceiverBuilder` in a `PqKeyPostStep`. A session that offers the
-  layer still accepts and answers classic BIP 77 messages.
+  layer still accepts and answers classic BIP 77 messages, and refuses
+  a plaintext BIP 78 Original PSBT and closes.
 - A session that offers the post-quantum layer sends nested requests of
   9728 bytes and gets responses of 8320, where classic ones are 8192
   bytes each, so a relay or HTTP client that caps messages at 8192

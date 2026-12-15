@@ -304,11 +304,13 @@ impl<D: Db> Service<D> {
     /// the encapsulated response.
     ///
     /// Nesting is one level deep: the inner request must use a post-quantum key configuration
-    /// and target a mailbox. A request that breaks these rules or can't be decapsulated is
-    /// refused on the outer response, so an outer response is always the same size. One the
-    /// gateway can't open with the key configuration it names is refused with the RFC 9458 key
-    /// rejection. Once the inner request is decapsulated, the mailbox's errors, including a response
-    /// too large to encode, go in the inner response, as for a request that is not nested.
+    /// and target a mailbox. An inner request the gateway can't open with the key configuration
+    /// it names is refused on the outer response with the RFC 9458 key rejection, since there is
+    /// no inner response to put the refusal in. Once the inner request is decapsulated, every
+    /// refusal goes in the inner response, as RFC 9458 section 5.2 requires for a request the
+    /// gateway has opened: one that isn't a mailbox request, and the mailbox's errors, including
+    /// a response too large to encode, as for a request that is not nested. Either way the outer
+    /// response is the same size.
     async fn handle_nested_request(
         &self,
         body: Body,
@@ -330,16 +332,11 @@ impl<D: Db> Service<D> {
             .ohttp
             .decapsulate(&inner)
             .map_err(|e| HandlerError::OhttpKeyRejection(e.into()))?;
-        let request = decode_bhttp_request(bhttp_req)?;
-        if !is_mailbox_request(&request) {
-            // The path can hold a mailbox ID, which the inner request keeps from the outer layer.
-            return Err(HandlerError::BadRequest(anyhow::anyhow!(
-                "inner {} request is not a mailbox request",
-                request.method()
-            )));
+        let response = match decode_inner_request(bhttp_req) {
+            Ok(request) => self.handle_decapsulated_request(request).await,
+            Err(e) => Err(e),
         }
-        let response =
-            self.handle_decapsulated_request(request).await.unwrap_or_else(|e| e.to_response());
+        .unwrap_or_else(|e| e.to_response());
         let (status, bhttp_bytes) = encode_bhttp_response_or_error(response).await?;
         let inner_res = res_ctx
             .encapsulate(&bhttp_bytes)
@@ -654,6 +651,19 @@ fn decode_bhttp_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerErro
     // Every part the `http` crate checks comes from the client's bhttp, so a value it refuses,
     // such as an invalid header name, is a malformed request, not a fault in the directory.
     http_req.body(full(body)).map_err(|e| HandlerError::BadRequest(e.into()))
+}
+
+/// Decode the decapsulated inner request of a nested request, which must be a mailbox request.
+fn decode_inner_request(bhttp_req: Vec<u8>) -> Result<Request<Body>, HandlerError> {
+    let request = decode_bhttp_request(bhttp_req)?;
+    if !is_mailbox_request(&request) {
+        // The path can hold a mailbox ID, which the inner request keeps from the outer layer.
+        return Err(HandlerError::BadRequest(anyhow::anyhow!(
+            "inner {} request is not a mailbox request",
+            request.method()
+        )));
+    }
+    Ok(request)
 }
 
 /// A request to the gateway itself carrying another encapsulated request.
@@ -1236,9 +1246,10 @@ mod tests {
         assert_eq!(nested_outer_status(&secret, &response), 400);
     }
 
-    /// A refused nested request is answered with a bare outer status, so the gateway gives the
-    /// reason to `HandlerError::to_response`, which logs it: at warn for a request the client
-    /// got wrong, and without the inner request's path.
+    /// The gateway gives the reason for refusing a nested request to `HandlerError::to_response`,
+    /// which logs it: at warn for a request the client got wrong, and without the inner request's
+    /// path. A refusal of an inner request the gateway can't open is returned for the outer
+    /// response, and one it has opened is answered in the inner response.
     #[tokio::test]
     async fn nested_request_refusals_give_their_reason() {
         use payjoin_test_utils::rfc9458;
@@ -1246,8 +1257,12 @@ mod tests {
         let refuse = async |inner: Vec<u8>| {
             svc.handle_nested_request(Body::from(inner)).await.expect_err("refused")
         };
-        let to_pq_key = |bhttp: &[u8]| {
-            rfc9458::encapsulate_request(2, rfc9458::KEM_ML_KEM_768, &pq_pk, &[1; 32], bhttp).0
+        let refuse_inside = async |bhttp: &[u8]| {
+            let (inner, _) =
+                rfc9458::encapsulate_request(2, rfc9458::KEM_ML_KEM_768, &pq_pk, &[1; 32], bhttp);
+            let (status, _) =
+                svc.handle_nested_request(Body::from(inner)).await.expect("answered inside");
+            status
         };
 
         let (to_classic_key, _) = rfc9458::encapsulate_request(
@@ -1265,25 +1280,30 @@ mod tests {
             e => panic!("{e:?}"),
         }
 
-        let delete = bhttp_request("DELETE", &format!("/{}", valid_short_id_path()), &[], b"");
-        match refuse(to_pq_key(&delete)).await {
-            HandlerError::BadRequest(e) =>
+        let mailbox = format!("/{}", valid_short_id_path());
+        let delete = bhttp_request("DELETE", &mailbox, &[], b"");
+        match decode_inner_request(delete.clone()) {
+            Err(HandlerError::BadRequest(e)) =>
                 assert_eq!(e.to_string(), "inner DELETE request is not a mailbox request"),
-            e => panic!("{e:?}"),
+            r => panic!("{r:?}"),
         }
+        assert_eq!(refuse_inside(&delete).await, StatusCode::BAD_REQUEST);
 
-        // An inner request the `http` crate won't build is the client's error.
-        let bad_header = bhttp_request("GET", "/", &[("bad header", "x")], b"");
-        match refuse(to_pq_key(&bad_header)).await {
-            HandlerError::BadRequest(_) => {}
-            e => panic!("{e:?}"),
+        // An inner request the `http` crate won't build is the client's error. Its path is a
+        // mailbox's, so only the header can be refused.
+        let bad_header = bhttp_request("GET", &mailbox, &[("bad header", "x")], b"");
+        match decode_inner_request(bad_header.clone()) {
+            Err(HandlerError::BadRequest(e)) =>
+                assert_ne!(e.to_string(), "inner GET request is not a mailbox request"),
+            r => panic!("{r:?}"),
         }
+        assert_eq!(refuse_inside(&bad_header).await, StatusCode::BAD_REQUEST);
     }
 
     /// A nested request whose inner request the gateway can't open with the key configuration it
     /// names is refused with the RFC 9458 key rejection, as an outer request is, marking the
-    /// client's ML-KEM-768 configuration as outdated or incorrect. Other refusals carry no
-    /// problem document.
+    /// client's ML-KEM-768 configuration as outdated or incorrect. An inner request it opens but
+    /// won't serve is refused in the inner response, with no problem document.
     #[tokio::test]
     async fn nested_refusal_of_the_inner_key_is_a_key_rejection() {
         use payjoin_test_utils::rfc9458;
@@ -1317,9 +1337,14 @@ mod tests {
         }
 
         let delete = bhttp_request("DELETE", &format!("/{}", valid_short_id_path()), &[], b"");
-        let (request, secret, _) = nested_pq_request(&classic_pk, &pq_pk, &delete);
+        let (request, outer_secret, inner_secret) = nested_pq_request(&classic_pk, &pq_pk, &delete);
         let (_, response) = call_gateway(&mut svc, request).await;
-        assert_eq!(refusal(&secret, &response), (None, vec![]));
+        assert_eq!(answer(&outer_secret, &response), Answer::Nested(200));
+        let outer = open_bhttp_response(&outer_secret, &response);
+        let inner = open_bhttp_response(&inner_secret, outer.content());
+        assert_eq!(bhttp_status(&inner), 400);
+        assert_eq!(inner.header().get(b"content-type"), None);
+        assert_eq!(inner.content(), b"");
     }
 
     // Gateway layers
@@ -1537,7 +1562,7 @@ mod tests {
     }
 
     /// Layer 3: the inner request of a nested request is a mailbox request, which the mailbox
-    /// handler answers inside the inner response. Anything else is refused with an outer `400`.
+    /// handler answers inside the inner response. Anything else is refused with an inner `400`.
     #[tokio::test]
     async fn inner_request_must_be_a_mailbox_request() {
         use payjoin_test_utils::rfc9458;
@@ -1551,19 +1576,22 @@ mod tests {
         );
         let id_path = format!("/{}", valid_short_id_path());
 
-        // `Some((status, content))` is the inner response to an answered request, `None` an
-        // outer refusal.
+        // The inner response's status and content.
         let cases = [
             // Mailbox requests. The POST stores a payload the GET after it returns.
-            (bhttp_request("POST", &id_path, &[], b"payload"), Some((200, &b""[..]))),
-            (bhttp_request("GET", &id_path, &[], b""), Some((200, &b"payload"[..]))),
+            (bhttp_request("POST", &id_path, &[], b"payload"), 200, &b""[..]),
+            (bhttp_request("GET", &id_path, &[], b""), 200, &b"payload"[..]),
             // PUT is a mailbox request, served only with v1 enabled
-            (bhttp_request("PUT", &id_path, &[], b"payload"), Some((404, &b""[..]))),
+            (bhttp_request("PUT", &id_path, &[], b"payload"), 404, &b""[..]),
             // Not mailbox requests
-            (bhttp_request("DELETE", &id_path, &[], b""), None),
-            (bhttp_request("POST", "/", &[], b"payload"), None),
-            (bhttp_request("GET", "/?config_list", &[], b""), None),
-            (bhttp_request("GET", "/.well-known/ohttp-gateway?config_list", &[], b""), None),
+            (bhttp_request("DELETE", &id_path, &[], b""), 400, &b""[..]),
+            (bhttp_request("POST", "/", &[], b"payload"), 400, &b""[..]),
+            (bhttp_request("GET", "/?config_list", &[], b""), 400, &b""[..]),
+            (
+                bhttp_request("GET", "/.well-known/ohttp-gateway?config_list", &[], b""),
+                400,
+                &b""[..],
+            ),
             (
                 bhttp_request(
                     "POST",
@@ -1571,26 +1599,21 @@ mod tests {
                     &[("content-type", "message/ohttp-req")],
                     &innermost_req,
                 ),
-                None,
+                400,
+                &b""[..],
             ),
         ];
 
-        for (i, (inner_bhttp, expected)) in cases.into_iter().enumerate() {
+        for (i, (inner_bhttp, inner_status, content)) in cases.into_iter().enumerate() {
             let (request, outer_secret, inner_secret) =
                 nested_pq_request(&classic_pk, &pq_pk, &inner_bhttp);
             let (status, response) = call_gateway(&mut svc, request).await;
             assert_eq!(status, StatusCode::OK, "case {i}");
-            match expected {
-                Some((inner_status, content)) => {
-                    assert_eq!(answer(&outer_secret, &response), Answer::Nested(200), "case {i}");
-                    let outer = open_bhttp_response(&outer_secret, &response);
-                    let inner = open_bhttp_response(&inner_secret, outer.content());
-                    assert_eq!(bhttp_status(&inner), inner_status, "case {i}");
-                    assert_eq!(inner.content(), content, "case {i}");
-                }
-                None =>
-                    assert_eq!(answer(&outer_secret, &response), Answer::Nested(400), "case {i}"),
-            }
+            assert_eq!(answer(&outer_secret, &response), Answer::Nested(200), "case {i}");
+            let outer = open_bhttp_response(&outer_secret, &response);
+            let inner = open_bhttp_response(&inner_secret, outer.content());
+            assert_eq!(bhttp_status(&inner), inner_status, "case {i}");
+            assert_eq!(inner.content(), content, "case {i}");
         }
     }
 

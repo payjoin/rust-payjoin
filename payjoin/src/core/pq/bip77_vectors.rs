@@ -330,10 +330,8 @@ fn generate() -> Value {
 
 /// The gateway's half of a nested exchange, framed as payjoin-mailroom frames it.
 enum Answer {
-    /// The mailbox handler's status and body, wrapped in a `200` outer response.
+    /// The inner response's status and body, wrapped in a `200` outer response.
     Inner(u16, Vec<u8>),
-    /// A refused inner request: the outer response carries only this status.
-    Outer(u16),
     /// An inner request the gateway can't open with the key configuration it names: an outer
     /// `400` carrying the RFC 9458 key rejection problem document.
     KeyRejection,
@@ -412,7 +410,6 @@ fn nested_exchange(
     let outer_res_nonce = input(&format!("{label} outer response nonce"), 32);
     let outer_status = match answer {
         Answer::Inner(..) => 200,
-        Answer::Outer(status) => status,
         Answer::KeyRejection => 400,
     };
     let (inner_res_bhttp, inner_response, outer_res_bhttp) = match answer {
@@ -432,7 +429,6 @@ fn nested_exchange(
             );
             (Some(inner_res_bhttp), Some(inner_response), outer_res_bhttp)
         }
-        Answer::Outer(status) => (None, None, bhttp_response(status, None, &[], 8272)),
         Answer::KeyRejection => (
             None,
             None,
@@ -471,8 +467,9 @@ fn nested_exchange(
 }
 
 /// Nested OHTTP exchanges: a mailbox POST, a GET answered with `200` and with `202`, and inner
-/// requests the gateway must refuse with a same-size outer `400`. The refusal of an inner request
-/// the gateway can't open with the key configuration it names carries the RFC 9458 key rejection.
+/// requests the gateway must refuse. One the gateway can't open with the key configuration it
+/// names is refused with a same-size outer `400` carrying the RFC 9458 key rejection. One it opens
+/// but won't serve is refused with an inner `400`, as the mailbox's errors are.
 fn ohttp_vectors(
     classic_ikm: &[u8],
     pq_ikm: &[u8],
@@ -567,7 +564,7 @@ fn ohttp_vectors(
                 Some(OHTTP_REQ_CONTENT_TYPE),
                 Some(&[0u8; 16]),
             ),
-            Answer::Outer(400),
+            Answer::Inner(400, vec![]),
             &server,
         ),
     ];

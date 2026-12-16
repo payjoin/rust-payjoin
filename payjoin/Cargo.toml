@@ -46,10 +46,10 @@ v2 = [
 io = [
   "v2",
   "reqwest/rustls-tls-webpki-roots-no-provider",
-  "dep:rustls",
+  "rustls",
   "dep:webpki-roots",
 ]
-_manual-tls = ["dep:rustls"]
+_manual-tls = ["rustls"]
 arbitrary = ["dep:arbitrary", "bitcoin/arbitrary"]
 
 [dependencies]

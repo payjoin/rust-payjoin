@@ -16,7 +16,9 @@
 - A session that offers the post-quantum layer sends nested requests of
   9728 bytes and gets responses of 8320, where classic ones are 8192
   bytes each, so a relay or HTTP client that caps messages at 8192
-  bytes fails it.
+  bytes fails it. A post-quantum Message A carries the Original PSBT in
+  BIP 174 binary form, where a classic one carries it in base64.
+  Classic sessions keep their sizes and format.
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
   nested post-quantum OHTTP request and response.

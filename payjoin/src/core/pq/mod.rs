@@ -110,7 +110,6 @@ fn tweak(preimage: &[u8]) -> [u8; 32] {
 /// Fails with [`KeyMessageError::TweakMismatch`] in the negligible case that the tweak is not
 /// below the curve order or cancels the internal key. A fresh ML-KEM key then gives another
 /// tweak.
-#[allow(dead_code)]
 pub(crate) fn tweak_receiver_key(
     internal_key: &HpkeKeyPair,
     ek: &[u8; EK_BYTES],
@@ -128,7 +127,6 @@ fn key_message_prk(receiver_key: &HpkePublicKey) -> [u8; 32] {
 }
 
 /// The mailbox holding the key message of the session whose receiver key is `receiver_key`.
-#[allow(dead_code)]
 pub(crate) fn key_mailbox_id(receiver_key: &HpkePublicKey) -> crate::uri::ShortId {
     let mut id = [0u8; 8];
     hkdf_expand(&key_message_prk(receiver_key), INFO_KEY_MAILBOX, &mut id);
@@ -144,7 +142,6 @@ fn key_message_key(receiver_key: &HpkePublicKey) -> [u8; 32] {
 /// Seal the key message for an ML-KEM-768 key, zero-padded, under a key derived from the
 /// tweaked receiver key, so the directory holding it can't read it. Returns that receiver key
 /// and the message.
-#[allow(dead_code)]
 pub(crate) fn seal_key_message(
     internal_key: &HpkePublicKey,
     ek: &[u8; EK_BYTES],
@@ -225,6 +222,20 @@ pub(crate) fn open_key_message(
     Ok(Some(OpenedKeyMessage { ek, config }))
 }
 
+/// The internal key a key message reveals to anyone who holds the URI's receiver key.
+#[cfg(test)]
+pub(crate) fn key_message_internal_key(
+    message: &[u8],
+    receiver_key: &HpkePublicKey,
+) -> Result<HpkePublicKey, KeyMessageError> {
+    let (ciphertext, tag) = message.split_at(KEY_MESSAGE_PLAINTEXT_BYTES);
+    let mut plaintext = ciphertext.to_vec();
+    aead_open(&key_message_key(receiver_key), &[0u8; 12], &mut plaintext, tag)
+        .map_err(|_| KeyMessageError::Decryption)?;
+    HpkePublicKey::from_compressed_bytes(&plaintext[..COMPRESSED_KEY_BYTES])
+        .map_err(|_| KeyMessageError::TweakMismatch)
+}
+
 fn take<'a>(fields: &mut &'a [u8], len: usize) -> Result<&'a [u8], KeyMessageError> {
     let (field, rest) = fields.split_at_checked(len).ok_or(KeyMessageError::FieldLength)?;
     *fields = rest;
@@ -270,7 +281,6 @@ pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
 pub(crate) struct MlKemSecretKey([u8; MLKEM_SEED_BYTES]);
 
 impl MlKemSecretKey {
-    #[allow(dead_code)]
     pub(crate) fn generate() -> Self {
         let mut seed = [0u8; MLKEM_SEED_BYTES];
         hpke::rand_core::OsRng.fill_bytes(&mut seed);
@@ -284,7 +294,6 @@ impl MlKemSecretKey {
         MlKemPrivateKey::from_bytes(&self.0).expect("every 64-byte seed is a valid private key")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn encapsulation_key(&self) -> [u8; EK_BYTES] {
         let pk = <MlKem768 as Kem>::sk_to_pk(&self.private_key());
         let mut ek = [0u8; EK_BYTES];
@@ -348,7 +357,6 @@ pub(crate) fn message_a_body(psbt: &[u8], query: &str) -> Result<Vec<u8>, HpkeEr
 /// string. A query string has no zero byte, so it ends where the zero padding starts.
 ///
 /// Returns `None` if the PSBT length runs past the end of the plaintext.
-#[allow(dead_code)]
 pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = body.split_first_chunk::<LEN_PREFIX_BYTES>()?;
     let (psbt, rest) = rest.split_at_checked(u16::from_be_bytes(*len) as usize)?;
@@ -393,7 +401,6 @@ where
 ///
 /// The post-quantum form is tried first. A message whose post-quantum outer layer opens but
 /// whose inner layer does not is rejected, never retried as classic.
-#[allow(dead_code)]
 pub(crate) fn decrypt_message_a(
     message_a: &[u8],
     receiver_sk: &HpkeSecretKey,
@@ -425,7 +432,6 @@ pub(crate) fn decrypt_message_a(
 }
 
 /// Encrypt a post-quantum Message B, the form every reply to a post-quantum Message A takes.
-#[allow(dead_code)]
 pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
     mut body: Vec<u8>,
     reply_secret: &ReplySecret,

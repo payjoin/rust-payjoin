@@ -31,7 +31,6 @@ pub(crate) enum Encapsulation<'a> {
     Classic(&'a OhttpKeys),
     /// An RFC 9458 request to the directory's ML-KEM-768 key configuration, carried as the
     /// content of a request to the gateway itself under the secp256k1 key configuration.
-    #[allow(dead_code)]
     Nested(&'a OhttpKeys, &'a PqOhttpKeys),
 }
 
@@ -278,7 +277,6 @@ pub(crate) fn process_post_res(
 ///
 /// A directory that predates post-quantum OHTTP answers with `404`, which reads as offering no
 /// post-quantum configuration, like a list that has none.
-#[allow(dead_code)]
 pub(crate) fn process_config_list_res(
     res: &[u8],
     ohttp_context: OhttpResponse,
@@ -447,6 +445,11 @@ impl OhttpKeys {
 }
 
 /// A directory's post-quantum OHTTP key configuration.
+///
+/// One RFC 9458 key configuration whose KEM is ML-KEM-768 (0x0041) and which offers
+/// HKDF-SHA256 with ChaCha20Poly1305. A receiver that passes it to
+/// [`ReceiverBuilder::with_post_quantum`](crate::receive::v2::ReceiverBuilder::with_post_quantum)
+/// commits its Payjoin URI to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqOhttpKeys(Vec<u8>);
 
@@ -465,7 +468,6 @@ impl PqOhttpKeys {
     ///
     /// Returns `None` when the bytes are not such a list or the list has no usable
     /// post-quantum configuration, which means the directory does not offer post-quantum OHTTP.
-    #[allow(dead_code)]
     pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
         Self::all_from_config_list(bytes).into_iter().next()
     }
@@ -485,7 +487,6 @@ impl PqOhttpKeys {
     }
 
     /// The RFC 9458 encoding of this key configuration.
-    #[allow(dead_code)]
     pub fn encode(&self) -> Vec<u8> { self.0.clone() }
 
     pub(crate) fn key_config(&self) -> Result<ohttp::KeyConfig, OhttpEncapsulationError> {
@@ -879,7 +880,7 @@ pub(crate) mod test {
     }
 
     /// An `application/ohttp-keys` list of `configs`, each prefixed by its 2-byte length.
-    fn config_list(configs: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn config_list(configs: &[&[u8]]) -> Vec<u8> {
         let mut list = Vec::new();
         for config in configs {
             list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
@@ -1062,6 +1063,36 @@ pub(crate) mod test {
         let response = outer_server.encapsulate(&outer_response).unwrap();
         assert_eq!(response.len(), NESTED_RESPONSE_BYTES);
         (inner_request, response)
+    }
+
+    /// Open a classic `request` at `server` and answer it with `status` and `body`. Returns the
+    /// BHTTP request and the encapsulated response.
+    pub(crate) fn answer_classic(
+        server: &ohttp::Server,
+        request: &[u8],
+        status: u16,
+        body: &[u8],
+    ) -> (bhttp::Message, Vec<u8>) {
+        assert_eq!(request.len(), ENCAPSULATED_MESSAGE_BYTES);
+        let (bhttp_request, server_response) = server.decapsulate(request).unwrap();
+        let bhttp_request =
+            bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&bhttp_request)).unwrap();
+        let response = bhttp_response(status, None, body, ENCAPSULATED_MESSAGE_BYTES - 32 - N_T);
+        let response = server_response.encapsulate(&response).unwrap();
+        assert_eq!(response.len(), ENCAPSULATED_MESSAGE_BYTES);
+        (bhttp_request, response)
+    }
+
+    /// What a relay can do to a directory's response: replace it with one of another size, or
+    /// alter it so that it fails OHTTP decapsulation.
+    pub(crate) fn relay_corruptions() -> [fn(Vec<u8>) -> Vec<u8>; 2] {
+        [
+            |_| vec![0],
+            |mut response| {
+                *response.last_mut().expect("a response has content") ^= 1;
+                response
+            },
+        ]
     }
 
     /// Encapsulate a nested GET of a mailbox and have the gateway answer it.

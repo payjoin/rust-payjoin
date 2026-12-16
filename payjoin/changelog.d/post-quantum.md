@@ -1,5 +1,22 @@
 ### API Additions
 
+- Add BIP 77's post-quantum layer to the `v2` receiver, for callers
+  that ask for it. `ReceiverBuilder::create_pq_config_request` and
+  `ReceiverBuilder::process_pq_config_response` learn whether the
+  directory offers a post-quantum OHTTP key configuration,
+  `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` gives the
+  session a fresh receiver key, tweaked to commit to it and to a fresh
+  ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
+  receiver's key message at the directory and then gives back the
+  session's initial state transition in a `PqKeyPostStep`. The amount,
+  expiration and maximum fee rate are set on the `ReceiverBuilder`
+  before `with_post_quantum`. A session that offers the
+  layer still accepts and answers classic BIP 77 messages, and refuses
+  a plaintext BIP 78 Original PSBT and closes.
+- A session that offers the post-quantum layer sends nested requests of
+  9728 bytes and gets responses of 8320, where classic ones are 8192
+  bytes each, so a relay or HTTP client that caps messages at 8192
+  bytes fails it.
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
   nested post-quantum OHTTP request and response.

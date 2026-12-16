@@ -250,6 +250,74 @@ mod e2e {
         Ok(())
     }
 
+    /// A browser opening the receiver's `pj` URL gets the explanation page,
+    /// while `GET /bip21` still reaches its own handler.
+    #[cfg(feature = "v1")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v1_receiver_routes_get_requests() -> Result<(), BoxError> {
+        use payjoin_test_utils::{http_agent, local_cert_key};
+
+        let (bitcoind, _sender, _receiver) = init_bitcoind_sender_receiver(None, None)?;
+        let temp_dir = tempdir()?;
+        let receiver_rpchost = format!("http://{}/wallet/receiver", bitcoind.params.rpc_socket);
+
+        let cert = local_cert_key();
+        let cert_path = temp_dir.path().join("localhost.crt");
+        tokio::fs::write(&cert_path, cert.cert.der().to_vec()).await?;
+        let key_path = temp_dir.path().join("localhost.key");
+        tokio::fs::write(&key_path, cert.signing_key.serialize_der()).await?;
+
+        let mut cli_receiver = Command::new(env!("CARGO_BIN_EXE_payjoin-cli"))
+            .arg("--root-certificate")
+            .arg(&cert_path)
+            .arg("--certificate-key")
+            .arg(&key_path)
+            .arg("--bip78")
+            .arg("--rpchost")
+            .arg(&receiver_rpchost)
+            .arg("--cookie-file")
+            .arg(&bitcoind.params.cookie_file)
+            .arg("--db-path")
+            .arg(temp_dir.path().join("receiver_db"))
+            .arg("receive")
+            .arg(RECEIVE_SATS)
+            .arg("--port")
+            .arg("0")
+            .arg("--pj-endpoint")
+            .arg("https://localhost")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            // A failed assertion must not leave the receiver running.
+            .kill_on_drop(true)
+            .spawn()?;
+
+        // "Listening at 0.0.0.0:<port>. Configured to accept payjoin at ..."
+        let mut stdout = cli_receiver.stdout.take().expect("receiver stdout is piped");
+        let listening = wait_for_stdout_match(&mut stdout, |line| line.starts_with("Listening at"))
+            .await
+            .expect("receiver should print its listening address");
+        let port = listening
+            .split(':')
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .expect("listening line should contain a port");
+        let base = format!("https://localhost:{port}");
+        let agent = http_agent(cert.cert.der().to_vec()).expect("test HTTP client should build");
+
+        let bip21 = agent.get(format!("{base}/bip21")).send().await?;
+        assert_eq!(bip21.status().as_u16(), 200);
+        assert!(bip21.text().await?.to_ascii_uppercase().starts_with("BITCOIN:"));
+
+        let page = agent.get(format!("{base}/anything")).send().await?;
+        assert_eq!(page.status().as_u16(), 405);
+        assert_eq!(page.headers()["allow"], "POST");
+        assert_eq!(page.headers()["content-type"], "text/html");
+        assert!(page.text().await?.contains("You opened a Payjoin URL"));
+
+        terminate(cli_receiver).await?;
+        Ok(())
+    }
+
     #[cfg(feature = "v2")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn send_receive_payjoin_v2() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

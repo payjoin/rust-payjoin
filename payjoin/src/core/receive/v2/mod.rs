@@ -943,9 +943,9 @@ impl ReceiverBuilder {
         Ok(configs.into_iter().next())
     }
 
-    /// Offer BIP 77's post-quantum layer in this session, tweaking the receiver key in the
-    /// Payjoin URI to commit to a fresh ML-KEM-768 key and to the directory's post-quantum OHTTP
-    /// key configuration.
+    /// Offer BIP 77's post-quantum layer in this session. The receiver key in the Payjoin URI
+    /// becomes a fresh key tweaked to commit to a fresh ML-KEM-768 key and to the directory's
+    /// post-quantum OHTTP key configuration.
     ///
     /// A sender that finds no key message at the directory can't complete a post-quantum session,
     /// so the returned [`PqReceiverBuilder`] stores it there before it gives back a
@@ -955,12 +955,17 @@ impl ReceiverBuilder {
     /// A key configuration list obtained another way can be read with
     /// [`PqOhttpKeys::from_config_list`]. A session built without this call is classic.
     ///
+    /// Every call draws fresh keys that replace this builder's receiver key, so calls on clones
+    /// of one builder give sessions that can't be linked by their receiver keys.
+    ///
     /// The session can't be downgraded: its requests to the directory stay nested in post-quantum
     /// OHTTP, also when a classic BIP 77 sender pays it, and a plaintext BIP 78 Original PSBT is
     /// refused and closes it. To offer a classic session instead, start from a new
     /// [`ReceiverBuilder`].
     pub fn with_post_quantum(self, pq_ohttp_keys: PqOhttpKeys) -> PqReceiverBuilder {
-        let internal_key = self.0.receiver_key.clone();
+        // The key message reveals the internal key to anyone holding the URI, so reusing this
+        // builder's key would link the session to any other URI built from it or its clones.
+        let internal_key = HpkeKeyPair::gen_keypair();
         let config = pq_ohttp_keys.encode();
         // `PqOhttpKeys` is built only by `PqOhttpKeys::decode`, which accepts only what
         // `validate_pq_config` accepts, so the configuration check in `tweak_receiver_key` passes.
@@ -4104,6 +4109,27 @@ pub mod test {
         .expect("the key message holds ML-KEM-768 keys");
         assert_eq!(opened.ek, pq.mlkem_key.encapsulation_key());
         assert_eq!(opened.config, pq_ohttp_keys);
+        Ok(())
+    }
+
+    /// The key message shows its internal key to anyone holding the URI, so each post-quantum
+    /// session takes a fresh one. Otherwise two URIs from clones of one builder, or a classic URI
+    /// and a post-quantum URI from it, would share a key and could be linked.
+    #[test]
+    fn with_post_quantum_takes_a_fresh_internal_key() -> Result<(), BoxError> {
+        let (_, ohttp_keys, pq_ohttp_keys) = crate::ohttp::test::nested_gateway();
+        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() });
+        let internal_key = |pq: PqReceiverBuilder| {
+            crate::pq::key_message_internal_key(
+                &pq.key_message,
+                pq.session_context.receiver_key.public_key(),
+            )
+        };
+        let first = internal_key(builder.clone().with_post_quantum(pq_ohttp_keys.clone()))?;
+        let second = internal_key(builder.clone().with_post_quantum(pq_ohttp_keys))?;
+        assert_ne!(first, second);
+        assert_ne!(&first, builder.0.receiver_key.public_key());
+        assert_ne!(&second, builder.0.receiver_key.public_key());
         Ok(())
     }
 

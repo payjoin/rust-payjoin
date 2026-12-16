@@ -4,8 +4,8 @@
   that ask for it. `ReceiverBuilder::create_pq_config_request` and
   `ReceiverBuilder::process_pq_config_response` learn whether the
   directory offers a post-quantum OHTTP key configuration,
-  `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` tweaks the
-  receiver key in the Payjoin URI to commit to it and to a fresh
+  `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` gives the
+  session a fresh receiver key, tweaked to commit to it and to a fresh
   ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
   receiver's key message at the directory and then gives back the
   `ReceiverBuilder` in a `PqKeyPostStep`. A session that offers the

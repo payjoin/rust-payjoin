@@ -222,6 +222,20 @@ pub(crate) fn open_key_message(
     Ok(Some(OpenedKeyMessage { ek, config }))
 }
 
+/// The internal key a key message reveals to anyone who holds the URI's receiver key.
+#[cfg(test)]
+pub(crate) fn key_message_internal_key(
+    message: &[u8],
+    receiver_key: &HpkePublicKey,
+) -> Result<HpkePublicKey, KeyMessageError> {
+    let (ciphertext, tag) = message.split_at(KEY_MESSAGE_PLAINTEXT_BYTES);
+    let mut plaintext = ciphertext.to_vec();
+    aead_open(&key_message_key(receiver_key), &[0u8; 12], &mut plaintext, tag)
+        .map_err(|_| KeyMessageError::Decryption)?;
+    HpkePublicKey::from_compressed_bytes(&plaintext[..COMPRESSED_KEY_BYTES])
+        .map_err(|_| KeyMessageError::TweakMismatch)
+}
+
 fn take<'a>(fields: &mut &'a [u8], len: usize) -> Result<&'a [u8], KeyMessageError> {
     let (field, rest) = fields.split_at_checked(len).ok_or(KeyMessageError::FieldLength)?;
     *fields = rest;

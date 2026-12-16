@@ -101,8 +101,18 @@ query($q: String!) {
   }
 }
 """
-# This avoids refetching review history for the same PR multiple times in one run.
-PR_REVIEWS_CACHE = {}
+REVIEWS_QUERY = """
+query($id: ID!, $author: String!, $after: String) {
+  node(id: $id) {
+    ... on PullRequest {
+      reviews(author: $author, first: 100, after: $after) {
+        nodes { submittedAt }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
 
 
 def search_issues(query):
@@ -133,63 +143,29 @@ def parse_github_datetime(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def get_paginated(url, params=None):
-    """GET a paginated REST collection and return all items."""
-    items = []
-    next_url = url
-    next_params = params or {}
-    while next_url:
-        for attempt in range(5):
-            resp = requests.get(
-                next_url,
-                headers=HEADERS,
-                params=next_params,
-                timeout=30,
-            )
-            if resp.status_code in {403, 429} or 500 <= resp.status_code < 600:
-                wait = 2**attempt
-                print(
-                    f"REST request failed ({resp.status_code}), retrying in {wait}s..."
-                )
-                time.sleep(wait)
-                continue
-            resp.raise_for_status()
-            break
-        else:
-            resp.raise_for_status()
-        items.extend(resp.json())
-        next_url = resp.links.get("next", {}).get("url")
-        next_params = None
-    return items
-
-
-def get_pull_request_reviews(pr):
-    """Return all submitted reviews for a pull request."""
-    cache_key = (pr["repository"], pr["number"])
-    if cache_key in PR_REVIEWS_CACHE:
-        return PR_REVIEWS_CACHE[cache_key]
-
-    reviews = get_paginated(
-        f"{API}/repos/{pr['repository']}/pulls/{pr['number']}/reviews",
-        {"per_page": 100},
-    )
-    PR_REVIEWS_CACHE[cache_key] = reviews
-    return reviews
-
-
 def latest_reviewed_at(pr, reviewer):
-    """Return the reviewer's latest submitted review timestamp for a PR."""
+    """Return the reviewer's latest submitted review timestamp for a PR.
+
+    Reviews are filtered by author because GitHub can fail to load other
+    users' reviews, e.g. ones left by deleted accounts. The REST reviews
+    endpoint returns 422 for any page containing such a review.
+    """
     latest = None
-    for review in get_pull_request_reviews(pr):
-        if review.get("user", {}).get("login") != reviewer:
-            continue
-        submitted_at = review.get("submitted_at")
-        if not submitted_at:
-            continue
-        submitted = parse_github_datetime(submitted_at)
-        if latest is None or submitted > latest:
-            latest = submitted
-    return latest
+    after = None
+    while True:
+        data = graphql(
+            REVIEWS_QUERY, {"id": pr["id"], "author": reviewer, "after": after}
+        )
+        reviews = data["node"]["reviews"]
+        for review in reviews["nodes"]:
+            if not review["submittedAt"]:
+                continue
+            submitted = parse_github_datetime(review["submittedAt"])
+            if latest is None or submitted > latest:
+                latest = submitted
+        if not reviews["pageInfo"]["hasNextPage"]:
+            return latest
+        after = reviews["pageInfo"]["endCursor"]
 
 
 def gather_activity(user, since_date):

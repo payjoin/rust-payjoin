@@ -8,7 +8,9 @@
   session a fresh receiver key, tweaked to commit to it and to a fresh
   ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
   receiver's key message at the directory and then gives back the
-  `ReceiverBuilder` in a `PqKeyPostStep`. A session that offers the
+  session's initial state transition in a `PqKeyPostStep`. The amount,
+  expiration and maximum fee rate are set on the `ReceiverBuilder`
+  before `with_post_quantum`. A session that offers the
   layer still accepts and answers classic BIP 77 messages, and refuses
   a plaintext BIP 78 Original PSBT and closes.
 - A session that offers the post-quantum layer sends nested requests of

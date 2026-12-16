@@ -948,8 +948,10 @@ impl ReceiverBuilder {
     /// post-quantum OHTTP key configuration.
     ///
     /// A sender that finds no key message at the directory can't complete a post-quantum session,
-    /// so the returned [`PqReceiverBuilder`] stores it there before it gives back a
-    /// [`ReceiverBuilder`] whose session, and so whose Payjoin URI, can be built.
+    /// so the returned [`PqReceiverBuilder`] stores it there before it gives back the session's
+    /// initial state transition, and with it the Payjoin URI. Set the amount, expiration and
+    /// maximum fee rate before this call: the key message doesn't commit to them, and the session
+    /// keeps them.
     ///
     /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
     /// A key configuration list obtained another way can be read with
@@ -989,11 +991,17 @@ impl ReceiverBuilder {
     }
 
     pub fn build(self) -> NextStateTransition<SessionEvent, Receiver<Initialized>> {
-        NextStateTransition::success(
-            SessionEvent::Created(self.0.clone()),
-            Receiver { state: Initialized {}, session_context: self.0 },
-        )
+        initialize(self.0)
     }
+}
+
+fn initialize(
+    session_context: SessionContext,
+) -> NextStateTransition<SessionEvent, Receiver<Initialized>> {
+    NextStateTransition::success(
+        SessionEvent::Created(session_context.clone()),
+        Receiver { state: Initialized {}, session_context },
+    )
 }
 
 /// A receiver session that offers BIP 77's post-quantum layer, before its key message is stored
@@ -1001,9 +1009,9 @@ impl ReceiverBuilder {
 ///
 /// Returned by [`ReceiverBuilder::with_post_quantum`]. Build the request with
 /// [`PqReceiverBuilder::create_key_request`] and pass the response to
-/// [`PqReceiverBuilder::process_key_response`], which gives back the [`ReceiverBuilder`]. Nothing
-/// is persisted until that builds a session, so an interrupted exchange starts over with a new
-/// [`ReceiverBuilder`].
+/// [`PqReceiverBuilder::process_key_response`], which gives back the session's initial state
+/// transition once the directory stores the key message. Nothing is persisted until then, so an
+/// interrupted exchange starts over with a new [`ReceiverBuilder`].
 #[derive(Debug, Clone)]
 pub struct PqReceiverBuilder {
     session_context: SessionContext,
@@ -1011,15 +1019,24 @@ pub struct PqReceiverBuilder {
 }
 
 /// The outcome of [`PqReceiverBuilder::process_key_response`].
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum PqKeyPostStep {
-    /// The directory stored the key message. Sessions this builder builds offer the post-quantum
-    /// layer.
-    Stored(ReceiverBuilder),
+    /// The directory stored the key message. Saving the transition starts a session whose
+    /// Payjoin URI offers the post-quantum layer.
+    Stored(NextStateTransition<SessionEvent, Receiver<Initialized>>),
     /// The exchange failed in a way another request may cure, such as a server error status or a
     /// response that failed OHTTP decapsulation, which the relay may have caused.
     Retry(PqReceiverBuilder, ProtocolError),
+}
+
+impl std::fmt::Debug for PqKeyPostStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stored(_) => f.write_str("Stored"),
+            Self::Retry(builder, error) =>
+                f.debug_tuple("Retry").field(builder).field(error).finish(),
+        }
+    }
 }
 
 impl PqReceiverBuilder {
@@ -1060,7 +1077,7 @@ impl PqReceiverBuilder {
         ohttp_context: OhttpResponse,
     ) -> Result<PqKeyPostStep, ProtocolError> {
         match process_post_res(res, ohttp_context) {
-            Ok(()) => Ok(PqKeyPostStep::Stored(ReceiverBuilder(self.session_context))),
+            Ok(()) => Ok(PqKeyPostStep::Stored(initialize(self.session_context))),
             Err(e) => {
                 let is_fatal = e.is_fatal();
                 let e = ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
@@ -4008,21 +4025,51 @@ pub mod test {
         let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
         let (inner, response) =
             answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
-        let builder = match builder.process_key_response(&response, ohttp_ctx)? {
-            PqKeyPostStep::Stored(builder) => builder,
+        let session_context = builder.session_context.clone();
+        let initialized = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Stored(initialized) => initialized,
             PqKeyPostStep::Retry(_, e) => panic!("the key message was stored: {e}"),
         };
         assert_eq!(inner.control().method(), Some(&b"POST"[..]));
         let key_mailbox =
-            crate::pq::key_mailbox_id(builder.0.receiver_key.public_key()).to_string();
+            crate::pq::key_mailbox_id(session_context.receiver_key.public_key()).to_string();
         let path = inner.control().path().expect("a request has a path");
         assert!(path.ends_with(key_mailbox.as_bytes()));
         assert_eq!(inner.content(), key_message);
 
         let persister = InMemoryPersister::default();
-        let receiver = builder.build().save(&persister)?;
+        let receiver = initialized.save(&persister)?;
+        assert_eq!(receiver.session_context, session_context);
         assert!(receiver.pj_uri().to_string().contains("-PQ1"));
         assert_eq!(replay_event_log(&persister)?.0, ReceiveSession::Initialized(receiver));
+        Ok(())
+    }
+
+    /// The amount, expiration and maximum fee rate set on the builder before the post-quantum
+    /// layer reach the session that storing the key message starts.
+    #[test]
+    fn stored_key_message_keeps_builder_settings() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+
+        let (gateway, ohttp_keys, pq_ohttp_keys) = crate::ohttp::test::nested_gateway();
+        let amount = Amount::from_sat(21_000);
+        let max_fee_rate = FeeRate::from_sat_per_vb_u32(7);
+        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() })
+            .with_amount(amount)
+            .with_max_fee_rate(max_fee_rate)
+            .with_expiration(Duration::from_secs(600));
+        let expiration = builder.0.expiration;
+        let builder = builder.with_post_quantum(pq_ohttp_keys);
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
+        let receiver = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Stored(initialized) => initialized.save(&InMemoryPersister::default())?,
+            PqKeyPostStep::Retry(_, e) => panic!("the key message was stored: {e}"),
+        };
+        assert_eq!(receiver.session_context.amount, Some(amount));
+        assert_eq!(receiver.session_context.max_fee_rate, max_fee_rate);
+        assert_eq!(receiver.session_context.expiration, expiration);
+        assert!(receiver.session_context.pq.is_some());
         Ok(())
     }
 

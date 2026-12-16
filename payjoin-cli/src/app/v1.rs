@@ -302,6 +302,7 @@ impl App {
                         .unwrap()
                 })
                 .unwrap_or_else(|err_resp| err_resp),
+            (&Method::GET, _) => payjoin_url_page(),
             _ => Response::builder().status(StatusCode::NOT_FOUND).body(full("Not found")).unwrap(),
         };
         response
@@ -461,6 +462,37 @@ fn try_contributing_inputs(
         .commit_inputs())
 }
 
+/// Shown to a browser that opens the `pj` URL of a Payjoin URI. The colors
+/// match the payjoin-mailroom landing page.
+const PAYJOIN_URL_HTML: &str = "<!doctype html><meta charset=utf-8>\
+<meta name=viewport content=\"width=device-width\"><title>Payjoin</title><style>\
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+background:#0e0e10;color:#e4e4e8;font:16px/1.6 system-ui,sans-serif}\
+main{background:#18181c;border:1px solid #28282e;border-radius:12px;padding:2.5rem;\
+max-width:640px;margin:2rem}\
+h1{margin:0 0 .75rem;font-size:1.75rem}p{color:#9a9aa0;margin:0 0 1.75rem}\
+a{color:#f75390;border:1px solid #f75390;border-radius:6px;padding:.35rem .65rem;\
+font-size:.8rem;text-decoration:none;margin-right:.75rem}</style><main>\
+<h1>You opened a Payjoin URL</h1>\
+<p>This URL is meant for a Bitcoin wallet that supports payjoin, and a web browser \
+can't open it. If you were trying to pay, scan the QR code or open the Payjoin URI \
+with one of the wallets supporting payjoin.</p>\
+<a href=\"https://en.bitcoin.it/wiki/PayJoin_adoption\">Wallets that support payjoin</a>\
+<a href=\"https://github.com/payjoin/rust-payjoin/tree/master/payjoin-cli#payjoin-cli\">\
+About Payjoin CLI</a></main>";
+
+/// A browser GET on the receiver. Senders only POST here, so a GET is someone
+/// who opened the `pj` URL. Answer 405 with a page that explains what they
+/// opened.
+fn payjoin_url_page() -> Response<BoxBody<Bytes, hyper::Error>> {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(hyper::header::ALLOW, "POST")
+        .header(hyper::header::CONTENT_TYPE, "text/html")
+        .body(full(PAYJOIN_URL_HTML))
+        .expect("static response is valid")
+}
+
 fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
     Full::new(chunk.into()).map_err(|never| match never {}).boxed()
 }
@@ -540,6 +572,16 @@ mod tests {
         let response = reqwest::Response::from(Response::new(body));
         assert_eq!(response.content_length(), None);
         response
+    }
+
+    #[tokio::test]
+    async fn browser_get_explains_payjoin_url() {
+        let res = payjoin_url_page();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(res.headers()[hyper::header::ALLOW], "POST");
+        assert_eq!(res.headers()[hyper::header::CONTENT_TYPE], "text/html");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("You opened a Payjoin URL"));
     }
 
     #[tokio::test]

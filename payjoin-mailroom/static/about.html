@@ -1,0 +1,45 @@
+<h1>What is this?</h1>
+<p class="lead">
+  The payjoin mailroom is a lightweight binary that bundles the two server-side
+  roles required by BIP 77 Async Payjoin: a directory and an OHTTP relay.
+  Together, they let sender and receiver complete a payjoin without being online
+  at the same time, while keeping network identities private.
+</p>
+
+<div class="components">
+  <div class="component">
+    <h2>Payjoin Directory</h2>
+    <p>
+      A store-and-forward mailbox that holds small, ephemeral, end-to-end
+      encrypted payloads for asynchronous payjoin.
+    </p>
+  </div>
+  <div class="component">
+    <h2>OHTTP Relay</h2>
+    <p>
+      An Oblivious HTTP proxy that separates client IP addresses from the
+      directory, preventing it from correlating users with their network
+      identity.
+    </p>
+  </div>
+</div>
+
+<p class="notice">
+  OHTTP privacy requires that these two roles be operated by different parties.
+  The mailroom enforces self-loop detection: requests where the relay and
+  directory resolve to the same mailroom are rejected. Wallets should always
+  pick distinct mailrooms for their relay and directory.
+</p>
+
+<div class="links">
+  <a href="https://payjoin.org/docs/how-it-works/payjoin-v2-bip-77"
+    >How Async Payjoin works</a
+  >
+  <a
+    href="https://github.com/payjoin/rust-payjoin/tree/master/payjoin-mailroom#payjoin-mailroom"
+    >Run your own mailroom</a
+  >
+  <a href="https://payjoindevkit.org/introduction/"
+    >Add Payjoin to your wallet</a
+  >
+</div>

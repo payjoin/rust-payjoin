@@ -462,22 +462,15 @@ impl PqOhttpKeys {
             .map_err(|e| OhttpKeysError::Decode(Box::new(e)))
     }
 
-    /// Select the first usable post-quantum configuration from an RFC 9458 §3.2 key
-    /// configuration list (`application/ohttp-keys`), as a directory serves it for
-    /// `/.well-known/ohttp-gateway?config_list`.
+    /// Every usable post-quantum configuration in an RFC 9458 §3.2 key configuration list
+    /// (`application/ohttp-keys`), as a directory serves it for
+    /// `/.well-known/ohttp-gateway?config_list`, in list order. A directory lists each one it
+    /// still accepts, the one for new sessions first.
     ///
-    /// Returns `None` when the bytes are not such a list or the list has no usable
-    /// post-quantum configuration, which means the directory does not offer post-quantum OHTTP.
-    pub fn from_config_list(bytes: &[u8]) -> Option<Self> {
-        Self::all_from_config_list(bytes).into_iter().next()
-    }
-
-    /// Every usable post-quantum configuration in a key configuration list, in list order. A
-    /// directory lists each one it still accepts, the one for new sessions first.
-    ///
-    /// A list with an incorrectly encoded entry yields none (RFC 9458 §3.2). A correctly encoded
-    /// entry that this client cannot use, such as one for another KEM or without HKDF-SHA256 and
-    /// ChaCha20Poly1305, is skipped.
+    /// Bytes that are not such a list yield none, and so does a list with an incorrectly
+    /// encoded entry. A correctly encoded entry that this client cannot use, such as one for
+    /// another KEM or without HKDF-SHA256 and ChaCha20Poly1305, is skipped. An empty result means
+    /// the directory does not offer post-quantum OHTTP.
     pub(crate) fn all_from_config_list(bytes: &[u8]) -> Vec<Self> {
         config_list_entries(bytes)
             .unwrap_or_default()
@@ -936,7 +929,6 @@ pub(crate) mod test {
         for (name, entry) in &malformed {
             for list in [config_list(&[entry, &pq]), config_list(&[&pq, entry])] {
                 assert_eq!(PqOhttpKeys::all_from_config_list(&list), vec![], "{name}");
-                assert_eq!(PqOhttpKeys::from_config_list(&list), None, "{name}");
             }
         }
 

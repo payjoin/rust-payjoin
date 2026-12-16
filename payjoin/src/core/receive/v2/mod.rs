@@ -954,8 +954,7 @@ impl ReceiverBuilder {
     /// keeps them.
     ///
     /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
-    /// A key configuration list obtained another way can be read with
-    /// [`PqOhttpKeys::from_config_list`]. A session built without this call is classic.
+    /// A session built without this call is classic.
     ///
     /// Every call draws fresh keys that replace this builder's receiver key, so calls on clones
     /// of one builder give sessions that can't be linked by their receiver keys.

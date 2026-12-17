@@ -138,7 +138,7 @@ fn encapsulate_to(
 #[derive(Debug)]
 pub enum DirectoryResponseError {
     /// The response is not the size of an encapsulated response.
-    InvalidSize(usize),
+    InvalidSize { size: usize, expected: usize },
     /// The response failed OHTTP decapsulation.
     OhttpDecapsulation(ohttp::Error),
     /// The decapsulated response is not a valid bhttp response.
@@ -161,7 +161,7 @@ impl DirectoryResponseError {
         use DirectoryResponseError::*;
 
         match self {
-            InvalidSize(_) | OhttpDecapsulation(_) => false,
+            InvalidSize { .. } | OhttpDecapsulation(_) => false,
             InvalidBhttp(_) | InvalidInnerResponse(_) => true,
             UnexpectedStatusCode(status_code) | NestedRequestRefused(status_code) =>
                 status_code.is_client_error(),
@@ -173,7 +173,8 @@ impl DirectoryResponseError {
     pub(crate) fn is_ohttp_decapsulation_failure(&self) -> bool {
         matches!(
             self,
-            DirectoryResponseError::InvalidSize(_) | DirectoryResponseError::OhttpDecapsulation(_)
+            DirectoryResponseError::InvalidSize { .. }
+                | DirectoryResponseError::OhttpDecapsulation(_)
         )
     }
 }
@@ -185,12 +186,8 @@ impl fmt::Display for DirectoryResponseError {
         match self {
             OhttpDecapsulation(e) => write!(f, "OHTTP Decapsulation Error: {e}"),
             InvalidBhttp(e) => write!(f, "Invalid bhttp response: {e}"),
-            InvalidSize(size) => write!(
-                f,
-                "Unexpected response size {}, expected {} bytes",
-                size,
-                crate::directory::ENCAPSULATED_MESSAGE_BYTES
-            ),
+            InvalidSize { size, expected } =>
+                write!(f, "Unexpected response size {size}, expected {expected} bytes"),
             UnexpectedStatusCode(status) => write!(f, "Unexpected status code: {status}"),
             InvalidInnerResponse(e) => write!(f, "Invalid inner response: {e}"),
             NestedRequestRefused(status) =>
@@ -206,7 +203,7 @@ impl error::Error for DirectoryResponseError {
         match self {
             OhttpDecapsulation(e) => Some(e),
             InvalidBhttp(e) => Some(e),
-            InvalidSize(_) => None,
+            InvalidSize { .. } => None,
             UnexpectedStatusCode(_) => None,
             NestedRequestRefused(_) => None,
             InvalidInnerResponse(e) => Some(e.as_ref()),
@@ -300,7 +297,10 @@ fn process_ohttp_res(
             // The outer layer is the gateway's answer to the forwarded request. Only a 200
             // carries an inner response; anything else means the inner request was refused.
             if res.len() != NESTED_RESPONSE_BYTES {
-                return Err(DirectoryResponseError::InvalidSize(res.len()));
+                return Err(DirectoryResponseError::InvalidSize {
+                    size: res.len(),
+                    expected: NESTED_RESPONSE_BYTES,
+                });
             }
             let outer = decapsulate_bhttp(outer, res)?;
             if outer.status() != http::StatusCode::OK {
@@ -323,8 +323,11 @@ fn decapsulate_classic(
     res: &[u8],
     ctx: ohttp::ClientResponse,
 ) -> Result<http::Response<Vec<u8>>, DirectoryResponseError> {
-    let response_array: &[u8; crate::directory::ENCAPSULATED_MESSAGE_BYTES] =
-        res.try_into().map_err(|_| DirectoryResponseError::InvalidSize(res.len()))?;
+    let response_array: &[u8; ENCAPSULATED_MESSAGE_BYTES] =
+        res.try_into().map_err(|_| DirectoryResponseError::InvalidSize {
+            size: res.len(),
+            expected: ENCAPSULATED_MESSAGE_BYTES,
+        })?;
     decapsulate_bhttp(ctx, response_array)
 }
 
@@ -806,7 +809,16 @@ pub(crate) mod test {
     fn response_of_wrong_size_is_a_transient_decapsulation_failure() {
         let (_, ctx) = request();
         let err = get_res_error(&[0u8; 1], ctx);
-        assert!(matches!(err, DirectoryResponseError::InvalidSize(1)), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                DirectoryResponseError::InvalidSize {
+                    size: 1,
+                    expected: ENCAPSULATED_MESSAGE_BYTES
+                }
+            ),
+            "{err:?}"
+        );
         assert!(!err.is_fatal());
         assert!(err.is_ohttp_decapsulation_failure());
     }
@@ -1179,8 +1191,9 @@ pub(crate) mod test {
         let err = process_get_res(&response, ctx).expect_err("inner response is invalid");
         assert!(
             matches!(&err, DirectoryResponseError::InvalidInnerResponse(e)
-                if matches!(**e, DirectoryResponseError::InvalidSize(l)
-                    if l == ENCAPSULATED_MESSAGE_BYTES - 1)),
+                if matches!(**e, DirectoryResponseError::InvalidSize { size, expected }
+                    if size == ENCAPSULATED_MESSAGE_BYTES - 1
+                        && expected == ENCAPSULATED_MESSAGE_BYTES)),
             "{err:?}"
         );
         assert!(err.is_fatal());
@@ -1195,7 +1208,8 @@ pub(crate) mod test {
         let err = process_get_res(&response[..NESTED_RESPONSE_BYTES - 1], ctx)
             .expect_err("outer response is the wrong size");
         assert!(
-            matches!(err, DirectoryResponseError::InvalidSize(l) if l == NESTED_RESPONSE_BYTES - 1),
+            matches!(err, DirectoryResponseError::InvalidSize { size, expected }
+                if size == NESTED_RESPONSE_BYTES - 1 && expected == NESTED_RESPONSE_BYTES),
             "{err:?}"
         );
         assert!(!err.is_fatal());
@@ -1217,10 +1231,16 @@ pub(crate) mod test {
             let (response, ctx) = nested_get(NestedAnswer::Inner(200, b"message"));
             let mut resized = response.clone();
             resized.resize(len, 0);
-            assert!(matches!(
-                process_get_res(&resized, ctx),
-                Err(DirectoryResponseError::InvalidSize(l)) if l == len
-            ));
+            let err = process_get_res(&resized, ctx).expect_err("response is the wrong size");
+            assert!(
+                matches!(err, DirectoryResponseError::InvalidSize { size, expected }
+                    if size == len && expected == NESTED_RESPONSE_BYTES),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("Unexpected response size {len}, expected {NESTED_RESPONSE_BYTES} bytes")
+            );
         }
     }
 }

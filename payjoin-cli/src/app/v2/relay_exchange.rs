@@ -16,7 +16,8 @@ use payjoin::receive::v2::{
     PqReceiverBuilder, Receiver, ReceiverBuilder, SessionEvent, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
-    PollingForProposal, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
+    PollingForProposal, PqConfigFetch, PqConfigFetchStep, PqKeyFetch, PqKeyFetchStep, PqKeys,
+    Sender, WithReplyKey,
 };
 use payjoin::{OhttpResponse, PqOhttpKeys};
 
@@ -265,30 +266,6 @@ impl RelayExchange for PqConfigFetch {
     type Persister = ();
     type Ctx = OhttpResponse;
     type Output = PqKeyFetch;
-    type Error = Infallible;
-    type BuildError = payjoin::send::v2::CreateRequestError;
-
-    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
-        self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))
-    }
-
-    fn process(
-        self,
-        body: &[u8],
-        ctx: OhttpResponse,
-        _: &(),
-    ) -> Processed<Self, PqKeyFetch, Infallible> {
-        match self.process_response(body, ctx) {
-            Ok(fetch) => Processed::Done(fetch),
-            Err(e) => Processed::retry(self, e),
-        }
-    }
-}
-
-impl RelayExchange for PqKeyFetch {
-    type Persister = ();
-    type Ctx = OhttpResponse;
-    type Output = OptionalTransitionOutcome<ReceiverKeys, PqKeyFetch>;
     type Error = payjoin::send::v2::DecapsulationError;
     type BuildError = payjoin::send::v2::CreateRequestError;
 
@@ -303,13 +280,33 @@ impl RelayExchange for PqKeyFetch {
         _: &(),
     ) -> Processed<Self, Self::Output, Self::Error> {
         match self.process_response(body, ctx) {
-            Ok(PqKeyFetchStep::Ready(keys)) => Processed::Done(
-                OptionalTransitionOutcome::Progress(ReceiverKeys::PostQuantum(keys)),
-            ),
-            Ok(PqKeyFetchStep::UnsupportedSuite) =>
-                Processed::Done(OptionalTransitionOutcome::Progress(ReceiverKeys::Classic)),
-            Ok(PqKeyFetchStep::MailboxEmpty) =>
-                Processed::Done(OptionalTransitionOutcome::Stasis(self)),
+            Ok(PqConfigFetchStep::Ready(fetch)) => Processed::Done(fetch),
+            Ok(PqConfigFetchStep::Retry(e)) => Processed::retry(self, e),
+            Err(e) => Processed::Fatal(e),
+        }
+    }
+}
+
+impl RelayExchange for PqKeyFetch {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = ReceiverKeys;
+    type Error = payjoin::send::v2::DecapsulationError;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Self::Error> {
+        match self.process_response(body, ctx) {
+            Ok(PqKeyFetchStep::Ready(keys)) => Processed::Done(ReceiverKeys::PostQuantum(keys)),
+            Ok(PqKeyFetchStep::UnsupportedSuite) => Processed::Done(ReceiverKeys::Classic),
             Ok(PqKeyFetchStep::Retry(e)) => Processed::retry(self, e),
             Err(e) => Processed::Fatal(e),
         }

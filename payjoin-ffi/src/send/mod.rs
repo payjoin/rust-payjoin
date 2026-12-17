@@ -341,7 +341,7 @@ impl InitialSendTransition {
 ///
 /// Returned by [`PjUri::pq_config_fetch`]. [`PqConfigFetch::create_request`] asks the directory for
 /// its key configuration list, and [`PqConfigFetch::process_response`] returns the second step, a
-/// [`PqKeyFetch`].
+/// [`PqKeyFetch`], in a [`PqConfigFetchStep`].
 ///
 /// Nothing of either step is persisted, so an interrupted fetch starts again here. The fetch needs
 /// no PSBT. Finish both steps before funding the Original PSBT, so that a fetch that fails leaves
@@ -366,28 +366,48 @@ impl PqConfigFetch {
 
     /// Process the directory's response to the request from [`PqConfigFetch::create_request`].
     ///
-    /// Returns the step that fetches the receiver's keys. An error means the directory's answer is
-    /// unusable for now, including a list without a usable post-quantum configuration, so ask again
-    /// with the same [`PqConfigFetch`]. The [`DecapsulationError`] in it tells whether the relay
-    /// may have caused the failure. It is never a reason to pay the URI as classic BIP 77.
+    /// Returns the step that fetches the receiver's keys, or an answer worth asking again for.
+    ///
+    /// An error is fatal: the directory refused the request, sent a response that can't be read,
+    /// or lists no usable post-quantum configuration although the URI commits to one there. End
+    /// the session. The error is never a reason to pay the URI as classic BIP 77.
     pub fn process_response(
         &self,
         response: &[u8],
         ohttp_ctx: &ClientResponse,
-    ) -> Result<PqKeyFetch, SenderError> {
-        self.0
+    ) -> Result<PqConfigFetchStep, SenderError> {
+        use payjoin::send::v2::PqConfigFetchStep as Step;
+        let step = self
+            .0
             .process_response(response, ohttp_ctx.into())
-            .map(PqKeyFetch)
-            .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))
+            .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))?;
+        Ok(match step {
+            Step::Ready(fetch) => PqConfigFetchStep::Ready { inner: Arc::new(PqKeyFetch(fetch)) },
+            Step::Retry(e) => PqConfigFetchStep::Retry { inner: Arc::new(e.into()) },
+        })
     }
+}
+
+/// The outcome of [`PqConfigFetch::process_response`].
+#[derive(uniffi::Enum)]
+pub enum PqConfigFetchStep {
+    /// The directory lists a post-quantum configuration. Fetch the receiver's key message with
+    /// this [`PqKeyFetch`].
+    Ready { inner: Arc<PqKeyFetch> },
+    /// The directory's answer is unusable for now. Ask again with the same [`PqConfigFetch`]. The
+    /// [`DecapsulationError`] tells whether the relay may have caused the failure.
+    Retry { inner: Arc<DecapsulationError> },
 }
 
 /// Fetches the receiver's key message, the second of two steps that fetch the receiver's keys
 /// before a session exists.
 ///
 /// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] asks for the key
-/// message, and [`PqKeyFetch::process_response`] checks it against the URI. Repeat the step with
-/// the same [`PqKeyFetch`] until the key message is there.
+/// message, and [`PqKeyFetch::process_response`] checks it against the URI.
+///
+/// A receiver shares its URI only once the directory has stored its key message, so the key
+/// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
+/// key message, and [`PqKeyFetch::process_response`] returns an error that ends the session.
 #[derive(Clone, Debug, uniffi::Object)]
 pub struct PqKeyFetch(payjoin::send::v2::PqKeyFetch);
 
@@ -402,10 +422,6 @@ pub struct PqKeys(payjoin::send::v2::PqKeys);
 pub enum PqKeyFetchStep {
     /// The receiver's keys match the URI. Pass them to [`SenderBuilder::with_pq_keys`].
     Ready { inner: Arc<PqKeys> },
-    /// The key mailbox is empty, because the receiver hasn't stored its key message yet. Wait,
-    /// then ask again with the same [`PqKeyFetch`]. The directory usually holds a request while
-    /// the mailbox is empty, but answers at once when it cannot.
-    MailboxEmpty,
     /// The directory's answer is unusable for now. Ask again with the same [`PqKeyFetch`].
     Retry { inner: Arc<DecapsulationError> },
     /// The receiver's keys match the URI but name a suite this library doesn't implement. Only
@@ -427,8 +443,12 @@ impl PqKeyFetch {
 
     /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
     ///
-    /// An error is fatal: the key message is malformed, doesn't match the URI, or names a
-    /// supported OHTTP key configuration the directory doesn't list.
+    /// An error is fatal: the key mailbox is empty, the directory refused the request or sent a
+    /// response that can't be read, or the key message is malformed, doesn't match the URI, or
+    /// names a supported OHTTP key configuration the directory doesn't list. End the session and
+    /// don't pay the URI as classic BIP 77: the directory can cause any of these, and paying
+    /// classic would let it strip the post-quantum layer. Only
+    /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(
         &self,
         response: &[u8],
@@ -441,7 +461,6 @@ impl PqKeyFetch {
             .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))?;
         Ok(match step {
             Step::Ready(keys) => PqKeyFetchStep::Ready { inner: Arc::new(PqKeys(keys)) },
-            Step::MailboxEmpty => PqKeyFetchStep::MailboxEmpty,
             Step::Retry(e) => PqKeyFetchStep::Retry { inner: Arc::new(e.into()) },
             Step::UnsupportedSuite => PqKeyFetchStep::UnsupportedSuite,
         })

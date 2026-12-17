@@ -1245,7 +1245,7 @@ mod integration {
             use std::sync::Mutex;
 
             use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
-            use hpke::{Deserializable, Kem as _, Serializable};
+            use hpke::Deserializable;
             use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
             use payjoin::receive::v2::{Initialized, PqKeyPostStep};
             use payjoin::send::v2::{
@@ -1383,8 +1383,10 @@ mod integration {
                 if asks_for_pq {
                     // A sender stopped after the first step has persisted nothing of it, so it
                     // starts again at the first step.
-                    pq_key_fetch(services, &pj_uri, wire).await?;
+                    let abandoned = pq_key_fetch(services, &pj_uri, wire).await?;
                     let fetch = pq_key_fetch(services, &pj_uri, wire).await?;
+                    // `PqKeyFetch` has no `PartialEq`; its `Debug` output covers every field.
+                    assert_eq!(format!("{abandoned:?}"), format!("{fetch:?}"));
                     pq_keys = Some(fetch_pq_keys(services, &fetch, wire).await??);
                 }
                 let psbt = build_sweep_psbt(sender, &pj_uri)?;
@@ -1445,15 +1447,11 @@ mod integration {
                 Ok(())
             }
 
-            /// The keys of a session as its persisted events hold them.
-            fn json_key(events: &serde_json::Value, path: &[&str]) -> Vec<u8> {
-                let mut value = events;
-                for p in path {
-                    value = &value[p];
-                }
+            /// A key as a session's persisted events hold it: a JSON array of bytes.
+            fn json_key(value: &serde_json::Value) -> Vec<u8> {
                 value
                     .as_array()
-                    .unwrap_or_else(|| panic!("{path:?} in {events}"))
+                    .unwrap_or_else(|| panic!("expected a byte array, got {value}"))
                     .iter()
                     .map(|b| b.as_u64().unwrap() as u8)
                     .collect()
@@ -1479,17 +1477,19 @@ mod integration {
                     let receiver_key = &recv[0]["Created"]["receiver_key"];
                     Ok(Self {
                         directory_sk: Self::directory_sk(services)?,
-                        receiver_sk: json_key(&receiver_key[0], &[]),
-                        receiver_pk: json_key(&receiver_key[1], &[]),
-                        reply_sk: json_key(&send[0]["Created"]["reply_key"], &[]),
+                        receiver_sk: json_key(&receiver_key[0]),
+                        receiver_pk: json_key(&receiver_key[1]),
+                        reply_sk: json_key(&send[0]["Created"]["reply_key"]),
                     })
                 }
 
+                /// The directory's secp256k1 OHTTP key. payjoin-mailroom keeps it as key ID 1,
+                /// beside the ML-KEM-768 key as key ID 2.
                 fn directory_sk(services: &TestServices) -> Result<Vec<u8>, BoxError> {
                     let ikm = std::fs::read(
                         services.directory_storage().join("ohttp-keys").join("1.ikm"),
                     )?;
-                    Ok(hpke::kem::SecpK256HkdfSha256::derive_keypair(&ikm).0.to_bytes().to_vec())
+                    Ok(rfc9458::secp256k1_keypair(&ikm).0)
                 }
             }
 
@@ -1510,10 +1510,17 @@ mod integration {
             type Aead = hpke::aead::ChaCha20Poly1305;
             type Kdf = hpke::kdf::HkdfSha256;
 
+            /// BIP 77's HPKE info strings for the secp256k1 layer of each message.
+            const INFO_A: &[u8] = b"PjV2MsgA";
+            const INFO_A_PQ: &[u8] = b"PjV2PqMsgA";
+            const INFO_B: &[u8] = b"PjV2MsgB";
+
             /// Open the secp256k1 HPKE layer of a BIP 77 message: Message A (Base mode), classic
             /// or post-quantum, or a classic Message B (Auth mode). A post-quantum Message B is
             /// AuthPSK with a PSK from Message A's inner layer, which secp256k1 secrets don't open.
-            fn open_message(secrets: &Secrets, msg: &[u8]) -> Vec<Vec<u8>> {
+            ///
+            /// Each plaintext comes with the HPKE info string it opened under.
+            fn open_message(secrets: &Secrets, msg: &[u8]) -> Vec<(&'static [u8], Vec<u8>)> {
                 use bitcoin::secp256k1::ellswift::ElligatorSwift;
                 let Some((enc, ct)) = msg.split_at_checked(64) else { return vec![] };
                 let enc = bitcoin::secp256k1::PublicKey::from_ellswift(ElligatorSwift::from_array(
@@ -1535,23 +1542,23 @@ mod integration {
                 )
                 .unwrap();
                 let mut opened = vec![];
-                for info in [&b"PjV2MsgA"[..], b"PjV2PqMsgA"] {
+                for info in [INFO_A, INFO_A_PQ] {
                     if let Ok(mut ctx) = hpke::setup_receiver::<Aead, Kdf, SecpKem>(
                         &hpke::OpModeR::Base,
                         &receiver_sk,
                         &enc,
                         info,
                     ) {
-                        opened.extend(ctx.open(ct, &[]).ok());
+                        opened.extend(ctx.open(ct, &[]).ok().map(|pt| (info, pt)));
                     }
                 }
                 if let Ok(mut ctx) = hpke::setup_receiver::<Aead, Kdf, SecpKem>(
                     &hpke::OpModeR::Auth(receiver_pk),
                     &reply_sk,
                     &enc,
-                    b"PjV2MsgB",
+                    INFO_B,
                 ) {
-                    opened.extend(ctx.open(ct, &[]).ok());
+                    opened.extend(ctx.open(ct, &[]).ok().map(|pt| (INFO_B, pt)));
                 }
                 opened
             }
@@ -1563,6 +1570,9 @@ mod integration {
                 wire: Vec<Vec<u8>>,
                 /// Plaintext recovered from the messages the directory stored.
                 stored: Vec<Vec<u8>>,
+                /// The HPKE info string of every layer that opened among the stored messages,
+                /// to show the harvest reached the layers it claims nothing leaks past.
+                stored_layers: Vec<&'static [u8]>,
             }
 
             fn harvest(wire: &Wire, storage: &Path, secrets: &Secrets) -> Harvest {
@@ -1576,24 +1586,36 @@ mod integration {
                     recovered.push(bhttp.clone());
                     let mut cursor = std::io::Cursor::new(&bhttp);
                     if let Ok(request) = bhttp::Message::read_bhttp(&mut cursor) {
+                        // A nested request carries one to the ML-KEM-768 configuration, which
+                        // this never opens. It would open an inner request downgraded to the
+                        // secp256k1 configuration.
                         if let Some((inner, _)) = rfc9458::open_secp256k1_request(
                             &secrets.directory_sk,
                             request.content(),
                         ) {
                             recovered.push(inner);
                         }
-                        recovered.extend(open_message(secrets, request.content()));
+                        recovered.extend(
+                            open_message(secrets, request.content()).into_iter().map(|(_, pt)| pt),
+                        );
                     }
                     if let Some(response) = rfc9458::open_response(&secret, &res) {
                         let mut cursor = std::io::Cursor::new(&response);
                         if let Ok(response) = bhttp::Message::read_bhttp(&mut cursor) {
-                            recovered.extend(open_message(secrets, response.content()));
+                            recovered.extend(
+                                open_message(secrets, response.content())
+                                    .into_iter()
+                                    .map(|(_, pt)| pt),
+                            );
                         }
                         recovered.push(response);
                     }
                 }
 
+                // The directory holds the messages of every session it has served, so this sees
+                // other sessions' messages too. `secrets` open only this session's.
                 let mut stored = Vec::new();
+                let mut stored_layers = Vec::new();
                 for entry in walk(storage) {
                     let Some(xor) =
                         entry.parent().and_then(|d| std::fs::read(d.join("xor.dat")).ok())
@@ -1608,10 +1630,13 @@ mod integration {
                     for (byte, pattern) in payload.iter_mut().zip(xor.iter().cycle()) {
                         *byte ^= pattern;
                     }
-                    stored.extend(open_message(secrets, &payload));
+                    for (info, plaintext) in open_message(secrets, &payload) {
+                        stored_layers.push(info);
+                        stored.push(plaintext);
+                    }
                     stored.push(payload);
                 }
-                Harvest { wire: recovered, stored }
+                Harvest { wire: recovered, stored, stored_layers }
             }
 
             fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -1642,16 +1667,16 @@ mod integration {
 
             /// The receiver key `RK` in a Payjoin URI, compressed.
             fn receiver_key(pj_uri: &PjUri) -> Vec<u8> {
-                let uri = pj_uri.to_string().replace("%23", "#");
-                let param = uri
-                    .split('#')
-                    .nth(1)
-                    .and_then(|f| f.split(['-', '&']).find(|p| p.starts_with("RK1")))
-                    .expect("a BIP 77 URI has a receiver key");
-                CheckedHrpstring::new::<NoChecksum>(param).unwrap().byte_iter().collect()
+                match pj_uri.extras().pj_param() {
+                    PjParam::V2(pj_param) =>
+                        pj_param.receiver_pubkey().to_compressed_bytes().to_vec(),
+                    _ => panic!("the URI is a BIP 77 URI"),
+                }
             }
 
             /// BIP 77's key mailbox: `HKDF-Expand(HKDF-Extract("", RK), "PjV2PqKeyMailbox", 8)`.
+            /// Derived here from the BIP rather than with the crate's own derivation, so a
+            /// mistake there can't hide here.
             fn key_mailbox(receiver_key: &[u8]) -> ShortId {
                 let prk = hkdf_extract(&[], receiver_key);
                 ShortId(hkdf_expand(&prk, b"PjV2PqKeyMailbox", 8).try_into().unwrap())
@@ -1721,16 +1746,32 @@ mod integration {
                     assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
                     assert_eq!(res.len(), ENCAPSULATED_MESSAGE_BYTES);
                 }
-                for (req, res) in
-                    exchanges.iter().filter(|(req, _)| req.len() != ENCAPSULATED_MESSAGE_BYTES)
-                {
+                let nested: Vec<_> = exchanges
+                    .iter()
+                    .filter(|(req, _)| req.len() != ENCAPSULATED_MESSAGE_BYTES)
+                    .collect();
+                assert!(!nested.is_empty());
+                for (req, res) in &nested {
                     assert_eq!(req.len(), PQ_REQUEST_BYTES);
                     assert_eq!(res.len(), PQ_RESPONSE_BYTES);
+                    // The directory's secp256k1 key opens the outer layer of every nested
+                    // request, so the checks below see everything a secp256k1 break exposes.
+                    assert!(
+                        rfc9458::open_secp256k1_request(&pq_secrets.directory_sk, req).is_some(),
+                        "the outer layer of a nested request opens"
+                    );
                 }
 
                 let storage = services.directory_storage();
                 let pq_harvest = harvest(&pq_wire, storage, &pq_secrets);
-                assert!(!pq_harvest.wire.is_empty(), "the outer layer opens");
+                // The secp256k1 layer of the post-quantum Message A opens, so the checks below
+                // reach the ML-KEM-768 layer under it.
+                assert!(
+                    pq_harvest.stored_layers.contains(&INFO_A_PQ),
+                    "the secp256k1 layer of the post-quantum Message A opens"
+                );
+                assert!(!pq_harvest.stored_layers.contains(&INFO_A));
+                assert!(!pq_harvest.stored_layers.contains(&INFO_B));
                 assert!(!has_any(&pq_harvest.wire, &pq_ids), "a mailbox ID leaked");
                 assert!(!has_psbt(&pq_harvest.wire), "a PSBT leaked from the relay's records");
                 assert!(!has_psbt(&pq_harvest.stored), "a PSBT leaked from stored messages");
@@ -1821,8 +1862,11 @@ mod integration {
                 Ok(())
             }
 
-            /// J3: the directory serves a key message that doesn't match the URI. The sender
-            /// gives up before it has funded an Original PSBT, and nothing reaches the receiver.
+            /// J3: the directory serves a key message that doesn't match the URI: another
+            /// receiver's valid key message, or this receiver's with a byte altered. Either
+            /// way the sender's fetch fails for good, having sent nothing but the fetch. The
+            /// sender can't build a post-quantum session without the keys, so it never funds an
+            /// Original PSBT.
             #[tokio::test]
             async fn directory_serves_unmatched_key() -> Result<(), BoxSendSyncError> {
                 init_tracing();
@@ -1843,48 +1887,74 @@ mod integration {
                 receiver: &bitcoind::Client,
             ) -> Result<(), BoxError> {
                 services.wait_for_services_ready().await?;
-                let recv_wire = Wire::default();
-                let recv_persister = InMemoryPersister::default();
-                let session = pq_receiver(services, receiver, &recv_persister, &recv_wire).await?;
+                let session = pq_receiver(
+                    services,
+                    receiver,
+                    &InMemoryPersister::default(),
+                    &Wire::default(),
+                )
+                .await?;
                 let pj_uri = parse_pj_uri(&session.pj_uri())?;
+                let other = pq_receiver(
+                    services,
+                    receiver,
+                    &InMemoryPersister::default(),
+                    &Wire::default(),
+                )
+                .await?;
+                let other_uri = parse_pj_uri(&other.pj_uri())?;
 
-                // The directory alters the key message it stored.
-                let mailbox = key_mailbox(&receiver_key(&pj_uri)).to_string();
-                let stored = walk(services.directory_storage())
+                let stored = stored_key_message(services, &pj_uri);
+                let own = std::fs::read(&stored)?;
+                // The directory XORs every mailbox with the same pattern, so a stored file
+                // copied to another mailbox is served as the message it holds.
+                let substituted = std::fs::read(stored_key_message(services, &other_uri))?;
+                assert_ne!(own, substituted);
+                let mut tampered = own.clone();
+                *tampered.last_mut().expect("the key message has content") ^= 1;
+
+                for key_message in [substituted, tampered] {
+                    std::fs::write(&stored, key_message)?;
+                    let send_wire = Wire::default();
+                    let fetch = pq_key_fetch(services, &pj_uri, &send_wire).await?;
+                    let err = fetch_pq_keys(services, &fetch, &send_wire)
+                        .await?
+                        .expect_err("the sender must reject a key message that doesn't match");
+                    assert!(!err.is_ohttp_decapsulation_failure(), "{err}");
+                    assert!(
+                        err.to_string().contains("does not decrypt under the URI's receiver key"),
+                        "{err}"
+                    );
+
+                    // The sender asked for the directory's configurations, then for the key
+                    // message inside the post-quantum one, and sent nothing else.
+                    let exchanges = send_wire.exchanges();
+                    let [(config_req, _), (key_req, _)] = exchanges.as_slice() else {
+                        panic!("expected two exchanges, got {}", exchanges.len())
+                    };
+                    assert_eq!(config_req.len(), ENCAPSULATED_MESSAGE_BYTES);
+                    let directory_sk = Secrets::directory_sk(services)?;
+                    let (bhttp, ..) =
+                        rfc9458::open_secp256k1_request(&directory_sk, config_req).unwrap();
+                    assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
+                    assert_eq!(key_req.len(), PQ_REQUEST_BYTES);
+                }
+
+                // The untouched key message still opens, so the failures above came from the
+                // changes alone.
+                std::fs::write(&stored, own)?;
+                let fetch = pq_key_fetch(services, &pj_uri, &Wire::default()).await?;
+                fetch_pq_keys(services, &fetch, &Wire::default()).await??;
+                Ok(())
+            }
+
+            /// The file in which the directory stores the key message of `pj_uri`'s receiver.
+            fn stored_key_message(services: &TestServices, pj_uri: &PjUri) -> std::path::PathBuf {
+                let mailbox = key_mailbox(&receiver_key(pj_uri)).to_string();
+                walk(services.directory_storage())
                     .into_iter()
                     .find(|path| path.file_name().is_some_and(|name| name == mailbox.as_str()))
-                    .expect("the directory stores the key message");
-                let mut key_message = std::fs::read(&stored)?;
-                *key_message.last_mut().expect("the key message has content") ^= 1;
-                std::fs::write(&stored, key_message)?;
-
-                let send_wire = Wire::default();
-                let fetch = pq_key_fetch(services, &pj_uri, &send_wire).await?;
-                let fetched = fetch_pq_keys(services, &fetch, &send_wire).await?;
-                assert!(fetched.is_err(), "the sender must reject the altered key message");
-
-                // The sender asked for the directory's configurations, then for the key message
-                // inside the post-quantum one, and sent nothing else.
-                let exchanges = send_wire.exchanges();
-                let [(config_req, _), (key_req, _)] = exchanges.as_slice() else {
-                    panic!("expected two exchanges, got {}", exchanges.len())
-                };
-                assert_eq!(config_req.len(), ENCAPSULATED_MESSAGE_BYTES);
-                let directory_sk = Secrets::directory_sk(services)?;
-                let (bhttp, ..) =
-                    rfc9458::open_secp256k1_request(&directory_sk, config_req).unwrap();
-                assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
-                assert_eq!(key_req.len(), PQ_REQUEST_BYTES);
-
-                // No Original PSBT reached the receiver.
-                let (req, ctx) =
-                    session.create_poll_request(services.ohttp_relay_url().as_str())?;
-                let res = exchange(services, req, &recv_wire).await?;
-                assert!(matches!(
-                    session.process_response(&res, ctx).save(&recv_persister)?,
-                    OptionalTransitionOutcome::Stasis(_)
-                ));
-                Ok(())
+                    .expect("the directory stores the key message")
             }
 
             /// J4: sessions persisted by payjoin 1.3.0 load in this version and finish classic.
@@ -1894,7 +1964,11 @@ mod integration {
             /// values that tie them to a place and a wallet are replaced: the directory URL and
             /// OHTTP keys of this test's directory, and the receiver's address. The sender's
             /// Original PSBT spends coins this test's wallets don't have, so the sender session
-            /// is resumed only as far as posting its Message A.
+            /// is resumed only as far as posting its Message A, which the resumed receiver reads.
+            ///
+            /// The receiver log is then loaded a second time to finish a payjoin with this
+            /// test's sender. That run also replaces the receiver key, since the fixture's
+            /// mailbox already holds the 1.3.0 sender's Message A.
             #[tokio::test]
             async fn sessions_from_1_3_0_resume() -> Result<(), BoxSendSyncError> {
                 init_tracing();
@@ -1968,7 +2042,7 @@ mod integration {
                 let (req, ctx) =
                     session.create_poll_request(services.ohttp_relay_url().as_str())?;
                 let res = exchange(services, req, &wire).await?;
-                match session.clone().process_response(&res, ctx).save(&recv_persister)? {
+                match session.process_response(&res, ctx).save(&recv_persister)? {
                     OptionalTransitionOutcome::Progress(proposal) => {
                         let fixture_psbt: Psbt = serde_json::from_value(
                             fixture["sender_events"][0]["Created"]["psbt_ctx"]["original_psbt"]
@@ -1984,6 +2058,9 @@ mod integration {
                     _ => panic!("the 1.3.0 sender's Original PSBT should be in the mailbox"),
                 }
 
+                // The 1.3.0 receiver log again, to finish a payjoin with this test's sender. Its
+                // mailbox already holds the 1.3.0 sender's Message A and is write-once, so this
+                // run also replaces the receiver key, which names the mailbox.
                 let mut recv_events = fixture["receiver_events"].clone();
                 let created = &mut recv_events[0]["Created"];
                 created["directory"] = json!(directory);

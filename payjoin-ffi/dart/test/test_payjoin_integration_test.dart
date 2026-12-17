@@ -169,6 +169,80 @@ payjoin.Initialized create_receiver_context(
   return receiver;
 }
 
+Future<http.Response> post_request(payjoin.Request request) {
+  return http.post(
+    Uri.parse(request.url),
+    headers: {"Content-Type": request.contentType},
+    body: request.body,
+  );
+}
+
+Future<payjoin.Initialized> create_pq_receiver_context(
+  String address,
+  String directory,
+  payjoin.OhttpKeys ohttp_keys,
+  InMemoryReceiverPersister persister,
+  String ohttp_relay,
+) async {
+  final builder = payjoin.ReceiverBuilder(
+    address: address,
+    directory: directory,
+    ohttpKeys: ohttp_keys,
+  );
+  var request = builder.createPqConfigRequest(ohttpRelay: ohttp_relay);
+  var response = await post_request(request.request);
+  final pq_ohttp_keys = builder.processPqConfigResponse(
+    body: response.bodyBytes,
+    ctx: request.clientResponse,
+  );
+  expect(pq_ohttp_keys, isNotNull);
+  final pq_builder = builder.withPostQuantum(pqOhttpKeys: pq_ohttp_keys!);
+  request = pq_builder.createKeyRequest(ohttpRelay: ohttp_relay);
+  response = await post_request(request.request);
+  final step = pq_builder.processKeyResponse(
+    body: response.bodyBytes,
+    ctx: request.clientResponse,
+  );
+  expect(step, isA<payjoin.StoredPqKeyPostStep>());
+  return (step as payjoin.StoredPqKeyPostStep).inner.save(persister: persister);
+}
+
+Future<payjoin.PqKeys> fetch_pq_keys(
+  payjoin.PjUri pj_uri,
+  String ohttp_relay,
+) async {
+  final config_fetch = pj_uri.pqConfigFetch();
+  expect(config_fetch, isNotNull);
+  var request = config_fetch!.createRequest(ohttpRelay: ohttp_relay);
+  final retry = config_fetch.processResponse(
+    response: Uint8List(1),
+    ohttpCtx: request.ohttpCtx,
+  );
+  expect(retry, isA<payjoin.RetryPqConfigFetchStep>());
+  expect(
+    (retry as payjoin.RetryPqConfigFetchStep).inner
+        .isOhttpDecapsulationFailure(),
+    isTrue,
+  );
+  // The step is still there to ask again.
+  request = config_fetch.createRequest(ohttpRelay: ohttp_relay);
+  var response = await post_request(request.request);
+  final config_step = config_fetch.processResponse(
+    response: response.bodyBytes,
+    ohttpCtx: request.ohttpCtx,
+  );
+  expect(config_step, isA<payjoin.ReadyPqConfigFetchStep>());
+  final key_fetch = (config_step as payjoin.ReadyPqConfigFetchStep).inner;
+  request = key_fetch.createRequest(ohttpRelay: ohttp_relay);
+  response = await post_request(request.request);
+  final step = key_fetch.processResponse(
+    response: response.bodyBytes,
+    ohttpCtx: request.ohttpCtx,
+  );
+  expect(step, isA<payjoin.ReadyPqKeyFetchStep>());
+  return (step as payjoin.ReadyPqKeyFetchStep).inner;
+}
+
 String build_sweep_psbt(payjoin.RpcClient sender, payjoin.PjUri pj_uri) {
   var outputs = <String, dynamic>{};
   outputs[pj_uri.address()] = 50;
@@ -495,6 +569,7 @@ Future<void> run_integration_v2_to_v2(
   TransitionMode mode, {
   test_utils.BitcoindEnv Function() initEnv =
       test_utils.initBitcoindSenderReceiver,
+  bool postQuantum = false,
 }) async {
   env = initEnv();
   bitcoind = env.getBitcoind();
@@ -514,12 +589,23 @@ Future<void> run_integration_v2_to_v2(
   // Inside the Receiver:
   var recv_persister = InMemoryReceiverPersister();
   var sender_persister = InMemorySenderPersister();
-  var session = create_receiver_context(
-    receiver_address,
-    directory,
-    ohttp_keys,
-    recv_persister,
-  );
+  final payjoin.Initialized session;
+  if (postQuantum) {
+    session = await create_pq_receiver_context(
+      receiver_address,
+      directory,
+      ohttp_keys,
+      recv_persister,
+      ohttp_relay,
+    );
+  } else {
+    session = create_receiver_context(
+      receiver_address,
+      directory,
+      ohttp_keys,
+      recv_persister,
+    );
+  }
   var process_response = await process_receiver_proposal(
     payjoin.InitializedReceiveSession(session),
     recv_persister,
@@ -532,8 +618,14 @@ Future<void> run_integration_v2_to_v2(
   // Inside the Sender:
   // Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
   var pj_uri = session.pjUri();
+  expect(pj_uri.pjEndpoint().contains("PQ1"), postQuantum);
+  final pq_keys = postQuantum ? await fetch_pq_keys(pj_uri, ohttp_relay) : null;
   var psbt = build_sweep_psbt(sender, pj_uri);
-  payjoin.WithReplyKey req_ctx = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
+  var sender_builder = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri);
+  if (pq_keys != null) {
+    sender_builder = sender_builder.withPqKeys(keys: pq_keys);
+  }
+  payjoin.WithReplyKey req_ctx = sender_builder
       .buildRecommended(minFeeRateSatPerKwu: 1000)
       .save(persister: sender_persister);
   payjoin.RequestOhttpContext request = req_ctx.createV2PostRequest(
@@ -547,6 +639,7 @@ Future<void> run_integration_v2_to_v2(
   payjoin.PollingForProposal send_ctx = req_ctx
       .processResponse(response: response.bodyBytes, postCtx: request.ohttpCtx)
       .save(persister: sender_persister);
+  expect(request.request.body.length, postQuantum ? 9728 : 8192);
   // POST Original PSBT
 
   // **********************
@@ -811,6 +904,32 @@ void main() {
       () async => run_integration_v2_to_v2(
         TransitionMode.callback,
         initEnv: test_utils.initBitcoindSenderReceiverTaproot,
+      ),
+      timeout: const Timeout(Duration(minutes: 5)),
+    );
+
+    test(
+      'Test integration v2 to v2 post-quantum (callback)',
+      () async =>
+          run_integration_v2_to_v2(TransitionMode.callback, postQuantum: true),
+      timeout: const Timeout(Duration(minutes: 5)),
+    );
+
+    test(
+      'Test integration v2 to v2 post-quantum (nonblocking)',
+      () async => run_integration_v2_to_v2(
+        TransitionMode.nonblocking,
+        postQuantum: true,
+      ),
+      timeout: const Timeout(Duration(minutes: 5)),
+    );
+
+    test(
+      'Test integration v2 to v2 post-quantum (taproot)',
+      () async => run_integration_v2_to_v2(
+        TransitionMode.callback,
+        initEnv: test_utils.initBitcoindSenderReceiverTaproot,
+        postQuantum: true,
       ),
       timeout: const Timeout(Duration(minutes: 5)),
     );

@@ -26,7 +26,8 @@ import kotlinx.serialization.json.jsonPrimitive
  * (`test_integration_v2_to_v2_*`): same RPC sequence, same receiver checklist,
  * same final assertions, plus an explicit check that the broadcast transaction
  * spends coins from both wallets. The round trip runs once with validation
- * callbacks and once with the nonblocking extract/apply checklist API.
+ * callbacks and once with the nonblocking extract/apply checklist API, each
+ * both classic and with BIP 77's post-quantum layer.
  *
  * Every [TestServices] call takes a global runtime mutex and blocks, so sender
  * and receiver are driven strictly in sequence.
@@ -84,9 +85,20 @@ class IntegrationTests {
     @Test
     fun v2ToV2TaprootPayjoin() = runScenario(initEnv = ::initBitcoindSenderReceiverTaproot)
 
+    @Test
+    fun v2ToV2PostQuantumPayjoinCallback() = runScenario(mode = TransitionMode.Callback, postQuantum = true)
+
+    @Test
+    fun v2ToV2PostQuantumPayjoinNonblocking() = runScenario(mode = TransitionMode.Nonblocking, postQuantum = true)
+
+    @Test
+    fun v2ToV2PostQuantumTaprootPayjoin() =
+        runScenario(initEnv = ::initBitcoindSenderReceiverTaproot, postQuantum = true)
+
     private fun runScenario(
         mode: TransitionMode = TransitionMode.Callback,
         initEnv: () -> BitcoindEnv = ::initBitcoindSenderReceiver,
+        postQuantum: Boolean = false,
         cancelReceiver: ((PayjoinProposal, InMemoryReceiverPersister) -> Unit)? = null,
     ) {
         initTracing()
@@ -108,6 +120,7 @@ class IntegrationTests {
                                     receiverRpc,
                                     cancelReceiver,
                                     mode,
+                                    postQuantum,
                                 )
                             }
                         }
@@ -126,6 +139,7 @@ class IntegrationTests {
         receiverRpc: RpcClient,
         cancelReceiver: ((PayjoinProposal, InMemoryReceiverPersister) -> Unit)?,
         mode: TransitionMode,
+        postQuantum: Boolean,
     ) {
         val receiverAddress = Json.parseToJsonElement(rpc(receiverRpc, "getnewaddress")).jsonPrimitive.content
         val senderOutpoints = listOutpoints(senderRpc)
@@ -136,7 +150,11 @@ class IntegrationTests {
         // **********************
         // Inside the Receiver:
         val session = ReceiverBuilder(receiverAddress, directory, ohttpKeys).use { builder ->
-            builder.build().use { it.save(recvPersister) }
+            if (postQuantum) {
+                createPqReceiver(builder, recvPersister, http, relay)
+            } else {
+                builder.build().use { it.save(recvPersister) }
+            }
         }
         session.use {
             val firstPoll = pollReceiver(session, recvPersister, http, relay)
@@ -146,14 +164,23 @@ class IntegrationTests {
             // Inside the Sender:
             val pjUri = session.pjUri()
             pjUri.use {
+                assertEquals(postQuantum, "PQ1" in pjUri.pjEndpoint(), "pj endpoint: ${pjUri.pjEndpoint()}")
+                val pqKeys = if (postQuantum) fetchPqKeys(pjUri, http, relay) else null
                 val originalPsbt = buildSweepPsbt(senderRpc, pjUri)
-                val withReplyKey = SenderBuilder(originalPsbt, pjUri).use { senderBuilder ->
-                    senderBuilder.buildRecommended(1000u).use { it.save(sendPersister) }
+                val withReplyKey = SenderBuilder(originalPsbt, pjUri).use { classicBuilder ->
+                    val senderBuilder = pqKeys?.use { classicBuilder.withPqKeys(it) } ?: classicBuilder
+                    try {
+                        senderBuilder.buildRecommended(1000u).use { it.save(sendPersister) }
+                    } finally {
+                        if (senderBuilder !== classicBuilder) senderBuilder.close()
+                    }
                 }
                 withReplyKey.use {
                     val pollingForProposal = withReplyKey.createV2PostRequest(relay).useDisposable { posted ->
                         val body = http.post(posted.request)
-                        withReplyKey.processResponse(body, posted.ohttpCtx).use { it.save(sendPersister) }
+                        val polling = withReplyKey.processResponse(body, posted.ohttpCtx).use { it.save(sendPersister) }
+                        assertEquals(if (postQuantum) 9728 else 8192, posted.request.body.size)
+                        polling
                     }
                     pollingForProposal.use {
                         // **********************
@@ -194,6 +221,74 @@ class IntegrationTests {
 
         recvPersister.closeSession()
         sendPersister.closeSession()
+    }
+
+    /**
+     * Learns the directory's post-quantum OHTTP configuration, stores the receiver's key message,
+     * and saves the initial session, which then offers the post-quantum layer in its Payjoin URI.
+     */
+    private fun createPqReceiver(
+        builder: ReceiverBuilder,
+        recvPersister: InMemoryReceiverPersister,
+        http: TestHttp,
+        relay: String,
+    ): Initialized {
+        val pqOhttpKeys = builder.createPqConfigRequest(relay).useDisposable { requestResponse ->
+            val body = http.post(requestResponse.request)
+            builder.processPqConfigResponse(body, requestResponse.clientResponse)
+        }
+        return assertNotNull(pqOhttpKeys, "directory should offer a post-quantum configuration").use { keys ->
+            builder.withPostQuantum(keys).use { pqBuilder ->
+                pqBuilder.createKeyRequest(relay).useDisposable { requestResponse ->
+                    val body = http.post(requestResponse.request)
+                    when (val step = pqBuilder.processKeyResponse(body, requestResponse.clientResponse)) {
+                        is PqKeyPostStep.Stored -> step.inner.use { it.save(recvPersister) }
+                        is PqKeyPostStep.Retry -> {
+                            step.destroy()
+                            fail("directory should store the key message")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fetches the receiver's post-quantum keys for [pjUri], as a sender does before funding the PSBT. */
+    private fun fetchPqKeys(pjUri: PjUri, http: TestHttp, relay: String): PqKeys {
+        val configFetch = assertNotNull(pjUri.pqConfigFetch(), "PQ Payjoin URI should offer a config fetch")
+        return configFetch.use {
+            configFetch.createRequest(relay).useDisposable { request ->
+                val step = configFetch.processResponse(ByteArray(1), request.ohttpCtx)
+                if (step !is PqConfigFetchStep.Retry) {
+                    step.destroy()
+                    fail("a 1-byte response should be retried, got $step")
+                }
+                step.use { assertTrue(it.inner.isOhttpDecapsulationFailure()) }
+            }
+            // The step is still there to ask again.
+            val keyFetch = configFetch.createRequest(relay).useDisposable { request ->
+                val body = http.post(request.request)
+                val step = configFetch.processResponse(body, request.ohttpCtx)
+                if (step !is PqConfigFetchStep.Ready) {
+                    step.destroy()
+                    fail("directory should list a post-quantum configuration, got $step")
+                }
+                // Ready retains step.inner as the return value; destroying the enum would free that handle.
+                step.inner
+            }
+            keyFetch.use {
+                keyFetch.createRequest(relay).useDisposable { request ->
+                    val body = http.post(request.request)
+                    val step = keyFetch.processResponse(body, request.ohttpCtx)
+                    if (step !is PqKeyFetchStep.Ready) {
+                        step.destroy()
+                        fail("receiver's post-quantum keys should be ready, got $step")
+                    }
+                    // Ready retains step.inner as the return value; destroying the enum would free that handle.
+                    step.inner
+                }
+            }
+        }
     }
 
     private fun pollReceiver(

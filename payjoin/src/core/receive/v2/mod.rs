@@ -2450,8 +2450,13 @@ impl Receiver<Monitor> {
 
 /// Derive a mailbox endpoint on a directory given a [`ShortId`].
 /// It consists of a directory URL and the session ShortID in the path.
+///
+/// The directory URL's query and fragment are dropped, so the directory only
+/// sees the mailbox path, as with the sender's endpoint.
 fn mailbox_endpoint(directory: &Url, id: &ShortId) -> Url {
     let mut url = directory.clone();
+    url.clear_query();
+    url.set_fragment(None);
     {
         let mut path_segments =
             url.path_segments_mut().expect("Payjoin Directory URL cannot be a base");
@@ -3538,6 +3543,18 @@ pub mod test {
         let (_req, _ctx) = receiver.create_error_request(EXAMPLE_URL)?;
 
         Ok(())
+    }
+
+    #[test]
+    fn mailbox_endpoint_drops_directory_query_and_fragment() {
+        let id = SHARED_CONTEXT.proposal_mailbox_id();
+        for directory in ["https://example.com/dir", "https://example.com/dir?token=x#frag"] {
+            let directory = Url::from_str(directory).expect("valid url");
+            assert_eq!(
+                mailbox_endpoint(&directory, &id).as_str(),
+                format!("https://example.com/dir/{id}"),
+            );
+        }
     }
 
     #[test]

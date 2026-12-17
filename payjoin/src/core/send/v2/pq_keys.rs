@@ -66,19 +66,39 @@ impl PqConfigFetch {
     /// Process the directory's response to the request from [`PqConfigFetch::create_request`].
     ///
     /// Returns the step that fetches the receiver's keys with the post-quantum OHTTP key
-    /// configurations the directory lists. An error means the directory's answer is unusable for
-    /// now, including a list without a usable post-quantum configuration, so ask again with the
-    /// same `PqConfigFetch`. It is never a reason to pay the URI as classic BIP 77.
+    /// configurations the directory lists, or an answer worth asking again for.
+    ///
+    /// An `Err` is fatal: the directory refused the request, sent a response that can't be read,
+    /// or lists no usable post-quantum configuration although the URI commits to one there. End
+    /// the session. The error is never a reason to pay the URI as classic BIP 77.
     pub fn process_response(
         &self,
         response: &[u8],
         ohttp_ctx: OhttpResponse,
-    ) -> Result<PqKeyFetch, DecapsulationError> {
-        let listed = process_config_list_res(response, ohttp_ctx)
-            .map_err(InternalDecapsulationError::DirectoryResponse)?;
+    ) -> Result<PqConfigFetchStep, DecapsulationError> {
+        let listed = match process_config_list_res(response, ohttp_ctx) {
+            Ok(listed) => listed,
+            Err(e) if e.is_fatal() =>
+                return Err(InternalDecapsulationError::DirectoryResponse(e).into()),
+            Err(e) =>
+                return Ok(PqConfigFetchStep::Retry(
+                    InternalDecapsulationError::DirectoryResponse(e).into(),
+                )),
+        };
         let first = listed.first().cloned().ok_or(InternalDecapsulationError::NoPqOhttpKeys)?;
-        Ok(PqKeyFetch { pj_param: self.pj_param.clone(), first, listed })
+        Ok(PqConfigFetchStep::Ready(PqKeyFetch { pj_param: self.pj_param.clone(), first, listed }))
     }
+}
+
+/// The outcome of [`PqConfigFetch::process_response`].
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum PqConfigFetchStep {
+    /// The directory lists a post-quantum configuration. Fetch the receiver's key message with
+    /// this [`PqKeyFetch`].
+    Ready(PqKeyFetch),
+    /// The directory's answer is unusable for now. Ask again with the same [`PqConfigFetch`].
+    Retry(DecapsulationError),
 }
 
 /// Fetches the receiver's key message, the second of two steps that fetch the receiver's keys
@@ -86,8 +106,11 @@ impl PqConfigFetch {
 ///
 /// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] GETs the key
 /// mailbox, and [`PqKeyFetch::process_response`] opens the receiver's key message against the
-/// receiver key and the configurations the directory lists. Repeat the step with the same
-/// `PqKeyFetch` until the key message is there.
+/// receiver key and the configurations the directory lists.
+///
+/// A receiver shares its URI only once the directory has stored its key message, so the key
+/// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
+/// key message, and [`PqKeyFetch::process_response`] returns an error that ends the session.
 #[derive(Debug, Clone)]
 pub struct PqKeyFetch {
     pj_param: PjParam,
@@ -104,10 +127,6 @@ pub enum PqKeyFetchStep {
     /// The receiver's keys match the URI. Pass them to
     /// [`SenderBuilder::with_pq_keys`](super::SenderBuilder::with_pq_keys).
     Ready(PqKeys),
-    /// The key mailbox is empty, because the receiver hasn't stored its key message yet. Wait,
-    /// then ask again with the same [`PqKeyFetch`]. The directory usually holds a request while
-    /// the mailbox is empty, but answers at once when it cannot.
-    MailboxEmpty,
     /// The directory's answer is unusable for now. Ask again with the same [`PqKeyFetch`].
     Retry(DecapsulationError),
     /// The receiver's keys match the URI but name a suite this crate doesn't implement. Only the
@@ -135,11 +154,12 @@ impl PqKeyFetch {
 
     /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
     ///
-    /// A directory that withholds the key message can delay the fetch until the URI expires, never
-    /// make it report [`PqKeyFetchStep::UnsupportedSuite`].
-    ///
-    /// An `Err` is fatal: the key message is malformed, doesn't match the URI, or names a
-    /// supported OHTTP key configuration the directory doesn't list.
+    /// An `Err` is fatal: the key mailbox is empty, the directory refused the request or sent a
+    /// response that can't be read, or the key message is malformed, doesn't match the URI, or
+    /// names a supported OHTTP key configuration the directory doesn't list. End the session and
+    /// don't pay the URI as classic BIP 77: the directory can cause any of these, and paying
+    /// classic would let it strip the post-quantum layer. Only
+    /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(
         &self,
         response: &[u8],
@@ -147,7 +167,9 @@ impl PqKeyFetch {
     ) -> Result<PqKeyFetchStep, DecapsulationError> {
         let key_message = match process_get_res(response, ohttp_ctx) {
             Ok(Some(key_message)) => key_message,
-            Ok(None) => return Ok(PqKeyFetchStep::MailboxEmpty),
+            Ok(None) => return Err(InternalDecapsulationError::PqKeyMailboxEmpty.into()),
+            Err(e) if e.is_fatal() =>
+                return Err(InternalDecapsulationError::DirectoryResponse(e).into()),
             Err(e) =>
                 return Ok(PqKeyFetchStep::Retry(
                     InternalDecapsulationError::DirectoryResponse(e).into(),
@@ -270,7 +292,10 @@ pub(super) mod test {
         let fetch = config_fetch(offer);
         let (request, ctx) = fetch.create_request(EXAMPLE_URL)?;
         let (_, response) = answer_classic(&offer.gateway, &request.body, 200, &offer.config_list);
-        Ok(fetch.process_response(&response, ctx)?)
+        match fetch.process_response(&response, ctx)? {
+            PqConfigFetchStep::Ready(fetch) => Ok(fetch),
+            step => panic!("expected Ready, got {step:?}"),
+        }
     }
 
     /// Ask for the key message, the second step, and have the gateway give `answer`.
@@ -304,8 +329,8 @@ pub(super) mod test {
     }
 
     /// The first step asks for the directory's key configuration list and returns its
-    /// post-quantum configurations. A list without one, or a directory that serves no list, is
-    /// an error.
+    /// post-quantum configurations. A list without one, or a directory that serves no list, ends
+    /// the fetch.
     #[test]
     fn process_config_list() -> Result<(), BoxError> {
         let (_, _, pq_ohttp_keys) = nested_gateway();
@@ -334,7 +359,34 @@ pub(super) mod test {
         Ok(())
     }
 
-    /// An empty mailbox is asked again, and the key message, fetched nested inside the listed
+    /// A client error status or a response that can't be read ends the first step, and a server
+    /// error is asked again.
+    #[test]
+    fn fatal_directory_error_ends_the_config_fetch() -> Result<(), BoxError> {
+        let (_, _, pq_ohttp_keys) = nested_gateway();
+        let offer = offer(&pq_ohttp_keys, None)?;
+        let fetch = config_fetch(&offer);
+        let bad_request = DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(
+            DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::BAD_REQUEST),
+        ))
+        .to_string();
+
+        let (request, ctx) = fetch.create_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(&offer.gateway, &request.body, 400, &[]);
+        let error =
+            fetch.process_response(&response, ctx).expect_err("the directory refused the request");
+        assert_eq!(error.to_string(), bad_request);
+
+        let (request, ctx) = fetch.create_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(&offer.gateway, &request.body, 503, &[]);
+        match fetch.process_response(&response, ctx)? {
+            PqConfigFetchStep::Retry(error) => assert!(!error.is_ohttp_decapsulation_failure()),
+            step => panic!("expected Retry, got {step:?}"),
+        }
+        Ok(())
+    }
+
+    /// An empty key mailbox ends the fetch, and the key message, fetched nested inside the listed
     /// configuration, yields the receiver's keys.
     #[test]
     fn process_pq_key_message() -> Result<(), BoxError> {
@@ -342,7 +394,10 @@ pub(super) mod test {
         let offer = offer(&pq_ohttp_keys, None)?;
         let fetch = key_fetch(&offer)?;
         let empty = NestedAnswer::Inner(202, &[]);
-        assert!(matches!(fetch_key_message(&offer, &fetch, empty)??, PqKeyFetchStep::MailboxEmpty));
+        let error = fetch_key_message(&offer, &fetch, empty)?.expect_err("the mailbox is empty");
+        let expected = DecapsulationError::from(InternalDecapsulationError::PqKeyMailboxEmpty);
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(!error.is_ohttp_decapsulation_failure());
         let answer = NestedAnswer::Inner(200, &offer.key_message);
         match fetch_key_message(&offer, &fetch, answer)?? {
             PqKeyFetchStep::Ready(keys) => {
@@ -355,23 +410,35 @@ pub(super) mod test {
         Ok(())
     }
 
-    /// Only an empty key mailbox, which the directory answers with `202`, is no results. Any
-    /// other status, `404` included, is an error worth another request.
+    /// A client error status or an unreadable inner response comes from the directory, which
+    /// another request won't change, so it ends the fetch. A server error is asked again.
     #[test]
-    fn key_mailbox_not_found_is_retried() -> Result<(), BoxError> {
+    fn fatal_directory_error_ends_the_key_fetch() -> Result<(), BoxError> {
+        use http::StatusCode;
+        use DirectoryResponseError::*;
+
         let (_, _, pq_ohttp_keys) = nested_gateway();
         let offer = offer(&pq_ohttp_keys, None)?;
         let fetch = key_fetch(&offer)?;
-        let answer = NestedAnswer::Inner(404, &[]);
+        let unreadable = [0; 8];
+        for (answer, expected) in [
+            (NestedAnswer::Inner(404, &[]), UnexpectedStatusCode(StatusCode::NOT_FOUND)),
+            (NestedAnswer::Inner(400, &[]), UnexpectedStatusCode(StatusCode::BAD_REQUEST)),
+            (NestedAnswer::Refused(403), NestedRequestRefused(StatusCode::FORBIDDEN)),
+            (NestedAnswer::RawInner(&unreadable), InvalidInnerResponse(Box::new(InvalidSize(8)))),
+        ] {
+            let expected =
+                DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(expected))
+                    .to_string();
+            let error = fetch_key_message(&offer, &fetch, answer)?
+                .expect_err("the directory's answer won't change");
+            assert_eq!(error.to_string(), expected);
+            assert!(!error.is_ohttp_decapsulation_failure());
+        }
+
+        let answer = NestedAnswer::Inner(503, &[]);
         match fetch_key_message(&offer, &fetch, answer)?? {
-            PqKeyFetchStep::Retry(error) => {
-                assert!(!error.is_ohttp_decapsulation_failure());
-                let expected =
-                    DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(
-                        DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::NOT_FOUND),
-                    ));
-                assert_eq!(error.to_string(), expected.to_string());
-            }
+            PqKeyFetchStep::Retry(error) => assert!(!error.is_ohttp_decapsulation_failure()),
             step => panic!("expected Retry, got {step:?}"),
         }
         Ok(())
@@ -389,10 +456,11 @@ pub(super) mod test {
             let (request, ctx) = config_fetch.create_request(EXAMPLE_URL)?;
             let (_, response) =
                 answer_classic(&offer.gateway, &request.body, 200, &offer.config_list);
-            let error = config_fetch
-                .process_response(&corrupt(response), ctx)
-                .expect_err("the response can't be read");
-            assert!(error.is_ohttp_decapsulation_failure(), "{error}");
+            match config_fetch.process_response(&corrupt(response), ctx)? {
+                PqConfigFetchStep::Retry(error) =>
+                    assert!(error.is_ohttp_decapsulation_failure(), "{error}"),
+                step => panic!("expected Retry, got {step:?}"),
+            }
 
             let (request, ctx) = key_fetch.create_request(EXAMPLE_URL)?;
             let answer = NestedAnswer::Inner(200, &offer.key_message);

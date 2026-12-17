@@ -11,7 +11,10 @@
   and maximum fee rate are set on the `ReceiverBuilder` before
   `with_post_quantum`.
 - `PjUri.pq_config_fetch` returns a `PqConfigFetch` when the URI offers the
-  post-quantum layer. Its response yields a `PqKeyFetch`, which fetches the
-  receiver's keys and reports the outcome in a `PqKeyFetchStep`.
+  post-quantum layer. Its response yields a `PqKeyFetch` in a
+  `PqConfigFetchStep`, and the `PqKeyFetch` fetches the receiver's keys and
+  reports the outcome in a `PqKeyFetchStep`. Either step raises an error,
+  which ends the session, when the directory's answer won't change on
+  another request. An empty key mailbox is such an error.
   `SenderBuilder.with_pq_keys` takes the resulting `PqKeys`. A sender that
   does not fetch them pays the URI as classic BIP 77.

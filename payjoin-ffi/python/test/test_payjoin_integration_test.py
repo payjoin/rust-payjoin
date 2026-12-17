@@ -373,13 +373,16 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         config_fetch = pj_uri.pq_config_fetch()
         self.assertIsNotNone(config_fetch)
         request: RequestOhttpContext = config_fetch.create_request(ohttp_relay)
-        with self.assertRaises(SenderError.Decapsulation) as ctx:
-            config_fetch.process_response(bytes(1), request.ohttp_ctx)
-        self.assertTrue(ctx.exception[0].is_ohttp_decapsulation_failure())
+        # The relay may have produced a response that can't be decapsulated.
+        step = config_fetch.process_response(bytes(1), request.ohttp_ctx)
+        self.assertTrue(step.is_RETRY())
+        self.assertTrue(step.inner.is_ohttp_decapsulation_failure())
         # The step is still there to ask again.
         request = config_fetch.create_request(ohttp_relay)
         response = await self.post(request.request)
-        key_fetch = config_fetch.process_response(response.content, request.ohttp_ctx)
+        step = config_fetch.process_response(response.content, request.ohttp_ctx)
+        self.assertTrue(step.is_READY())
+        key_fetch = step.inner
         request = key_fetch.create_request(ohttp_relay)
         response = await self.post(request.request)
         step = key_fetch.process_response(response.content, request.ohttp_ctx)

@@ -1546,12 +1546,13 @@ mod e2e {
         Ok(())
     }
 
-    /// A receiver that never stores its post-quantum keys keeps the sender
-    /// asking for them until the URI expires. The sender then fails without
-    /// a session.
+    /// A directory with no key message for a URI that offers the
+    /// post-quantum layer ends the sender's key fetch at once, since a
+    /// receiver shares its URI only once the key message is stored. The
+    /// sender then fails without a session.
     #[cfg(feature = "v2")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn sender_expires_without_pq_keys_v2() -> Result<(), BoxError> {
+    async fn sender_fails_on_empty_pq_key_mailbox_v2() -> Result<(), BoxError> {
         use payjoin::bitcoin::{Address, Network, ScriptBuf};
         use payjoin::receive::v2::ReceiverBuilder;
         use payjoin_test_utils::{init_tracing, InMemoryPersister, TestServices};
@@ -1568,11 +1569,10 @@ mod e2e {
         let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
 
         // A classic session stores no key message, so adding the `PQ`
-        // parameter to its URI offers keys that never arrive.
+        // parameter to its URI offers keys the directory doesn't have.
         let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
         let receiver = ReceiverBuilder::new(address, services.directory_url(), ohttp_keys)?
             .with_amount(Amount::from_sat(RECEIVE_SATS.parse()?))
-            .with_expiration(std::time::Duration::from_secs(5))
             .build()
             .save(&InMemoryPersister::default())?;
         let classic = receiver.pj_uri().to_string();
@@ -1600,7 +1600,12 @@ mod e2e {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stdout}");
-        assert!(stderr.contains("the Payjoin URI has expired. Nothing was sent."), "{stderr}");
+        assert!(
+            stderr.contains(
+                "The directory has no post-quantum key message for this URI. Nothing was sent."
+            ),
+            "{stderr}"
+        );
         assert!(!stdout.contains("Session established"), "{stdout}");
 
         Ok(())

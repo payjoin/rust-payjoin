@@ -1249,7 +1249,8 @@ mod integration {
             use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
             use payjoin::receive::v2::{Initialized, PqKeyPostStep};
             use payjoin::send::v2::{
-                DecapsulationError, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, SendSession,
+                DecapsulationError, PqConfigFetch, PqConfigFetchStep, PqKeyFetch, PqKeyFetchStep,
+                PqKeys, SendSession,
             };
             use payjoin::PjParam;
             use payjoin_test_utils::rfc9458;
@@ -1334,7 +1335,11 @@ mod integration {
                 let fetch = pq_config_fetch(pj_uri).expect("the URI offers the layer");
                 let (req, ctx) = fetch.create_request(services.ohttp_relay_url().as_str())?;
                 let res = exchange(services, req, wire).await?;
-                Ok(fetch.process_response(&res, ctx)?)
+                match fetch.process_response(&res, ctx)? {
+                    PqConfigFetchStep::Ready(fetch) => Ok(fetch),
+                    PqConfigFetchStep::Retry(e) =>
+                        panic!("the test directory lists its configurations, got {e}"),
+                }
             }
 
             /// Ask for the receiver's key message, which is in the key mailbox whenever a URI

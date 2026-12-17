@@ -330,11 +330,15 @@ fn generate() -> Value {
 
 /// The gateway's half of a nested exchange, framed as payjoin-mailroom frames it.
 enum Answer {
-    /// The mailbox handler's status and body, wrapped in a `200` outer response.
+    /// The inner response's status and body, wrapped in a `200` outer response.
     Inner(u16, Vec<u8>),
-    /// A refused inner request: the outer response carries only this status.
-    Outer(u16),
+    /// An inner request the gateway can't open with the key configuration it names: an outer
+    /// `400` carrying the RFC 9458 key rejection problem document.
+    KeyRejection,
 }
+
+/// The RFC 9458 key rejection problem document, as payjoin-mailroom sends it.
+const OHTTP_KEY_REJECTION: &str = r#"{"type":"https://iana.org/assignments/http-problem-types#ohttp-key", "title": "key identifier unknown"}"#;
 
 /// A known-length BHTTP response, zero-padded to `padded_len`.
 fn bhttp_response(
@@ -406,7 +410,7 @@ fn nested_exchange(
     let outer_res_nonce = input(&format!("{label} outer response nonce"), 32);
     let outer_status = match answer {
         Answer::Inner(..) => 200,
-        Answer::Outer(status) => status,
+        Answer::KeyRejection => 400,
     };
     let (inner_res_bhttp, inner_response, outer_res_bhttp) = match answer {
         Answer::Inner(status, body) => {
@@ -425,7 +429,16 @@ fn nested_exchange(
             );
             (Some(inner_res_bhttp), Some(inner_response), outer_res_bhttp)
         }
-        Answer::Outer(status) => (None, None, bhttp_response(status, None, &[], 8272)),
+        Answer::KeyRejection => (
+            None,
+            None,
+            bhttp_response(
+                400,
+                Some(("content-type", "application/problem+json")),
+                OHTTP_KEY_REJECTION.as_bytes(),
+                8272,
+            ),
+        ),
     };
     let outer_response = rfc9458::seal_response(&outer_secret, &outer_res_nonce, &outer_res_bhttp);
     assert_eq!(outer_response.len(), crate::directory::PQ_ENCAPSULATED_RESPONSE_BYTES);
@@ -454,7 +467,9 @@ fn nested_exchange(
 }
 
 /// Nested OHTTP exchanges: a mailbox POST, a GET answered with `200` and with `202`, and inner
-/// requests the gateway must refuse with a same-size outer `400`.
+/// requests the gateway must refuse. One the gateway can't open with the key configuration it
+/// names is refused with a same-size outer `400` carrying the RFC 9458 key rejection. One it opens
+/// but won't serve is refused with an inner `400`, as the mailbox's errors are.
 fn ohttp_vectors(
     classic_ikm: &[u8],
     pq_ikm: &[u8],
@@ -527,7 +542,7 @@ fn ohttp_vectors(
             classic,
             (9, rfc9458::KEM_ML_KEM_768, pq.2),
             inner("inner_unknown_key_id", "GET", &receiver_path, None, None),
-            Answer::Outer(400),
+            Answer::KeyRejection,
             &server,
         ),
         nested_exchange(
@@ -535,7 +550,7 @@ fn ohttp_vectors(
             classic,
             (1, rfc9458::KEM_SECP256K1, classic.1),
             inner("inner_to_classic_config", "GET", &receiver_path, None, None),
-            Answer::Outer(400),
+            Answer::KeyRejection,
             &server,
         ),
         nested_exchange(
@@ -549,7 +564,7 @@ fn ohttp_vectors(
                 Some(OHTTP_REQ_CONTENT_TYPE),
                 Some(&[0u8; 16]),
             ),
-            Answer::Outer(400),
+            Answer::Inner(400, vec![]),
             &server,
         ),
     ];

@@ -62,11 +62,13 @@ fn write_new_ikm(path: &Path, ikm: &[u8; 32]) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| anyhow!("Failed to create new OHTTP key file: {}", e))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // The file holds a private key, so only the mailroom's user may read it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file =
+        options.open(path).map_err(|e| anyhow!("Failed to create new OHTTP key file: {}", e))?;
     file.write_all(ikm).map_err(|e| anyhow!("Failed to write OHTTP keys to file: {}", e))?;
     info!("Saved OHTTP Key Configuration to {}", path.display());
     Ok(())
@@ -129,6 +131,21 @@ mod tests {
 
         let err = load_or_create_server_config(temp_dir.path()).unwrap_err().to_string();
         assert!(err.contains("has 31 bytes, expected 32"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_files_are_readable_only_by_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        load_or_create_server_config(temp_dir.path()).unwrap();
+
+        for key_id in [KEY_ID, PQ_KEY_ID] {
+            let mode =
+                fs::metadata(key_path(temp_dir.path(), key_id)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{key_id}.ikm has mode {:o}", mode & 0o777);
+        }
     }
 
     #[cfg(unix)]

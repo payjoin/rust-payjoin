@@ -29,7 +29,7 @@
 use bitcoin::Address;
 pub use error::{CreateRequestError, DecapsulationError};
 use error::{InternalCreateRequestError, InternalDecapsulationError};
-pub use pq_keys::{PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys};
+pub use pq_keys::{PqConfigFetch, PqConfigFetchStep, PqKeyFetch, PqKeyFetchStep, PqKeys};
 use serde::{Deserialize, Serialize};
 pub use session::{
     replay_event_log, replay_event_log_async, SessionEvent, SessionHistory, SessionOutcome,

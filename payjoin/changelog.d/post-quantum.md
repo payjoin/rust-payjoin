@@ -17,9 +17,11 @@
   ask for it. Two steps fetch the keys of a receiver whose URI offers
   the layer, before a session exists: `send::v2::PqConfigFetch` asks
   the directory for the configurations it lists and returns the second
-  step, `send::v2::PqKeyFetch`, which fetches the receiver's key
-  message and checks it against the URI, with the outcome in a
-  `PqKeyFetchStep`. `SenderBuilder::with_pq_keys` takes the
+  step, `send::v2::PqKeyFetch`, in a `PqConfigFetchStep`. The second
+  step fetches the receiver's key message and checks it against the
+  URI, with the outcome in a `PqKeyFetchStep`. Either step returns an
+  error, which ends the session, when the directory's answer won't
+  change on another request. `SenderBuilder::with_pq_keys` takes the
   resulting `PqKeys`, and every message of the session it builds
   carries the ML-KEM-768 layer. A sender that does not call it pays a
   URI that offers the layer as classic BIP 77.

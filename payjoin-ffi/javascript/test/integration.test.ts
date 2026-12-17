@@ -245,6 +245,55 @@ function getInputs(
     return inputs;
 }
 
+async function post(request: {
+    url: string;
+    contentType: string;
+    body: ArrayBuffer;
+}): Promise<ArrayBuffer> {
+    const response = await fetch(request.url, {
+        method: "POST",
+        headers: { "Content-Type": request.contentType },
+        body: request.body,
+    });
+    return response.arrayBuffer();
+}
+
+async function fetchPqKeys(
+    payjoin: PayjoinModule,
+    pjUri: PJ<"PjUri">,
+    ohttpRelay: string,
+): Promise<PJ<"PqKeys">> {
+    const configFetch = pjUri.pqConfigFetch();
+    assert(configFetch !== undefined, "URI should offer post-quantum keys");
+    let request = configFetch.createRequest(ohttpRelay);
+    const retry = configFetch.processResponse(
+        new Uint8Array(1).buffer,
+        request.ohttpCtx,
+    );
+    assert(
+        payjoin.PqConfigFetchStep.Retry.instanceOf(retry),
+        "A 1-byte response should be retried",
+    );
+    assert(retry.inner.inner.isOhttpDecapsulationFailure());
+    // The step is still there to ask again.
+    request = configFetch.createRequest(ohttpRelay);
+    let response = await post(request.request);
+    const configStep = configFetch.processResponse(response, request.ohttpCtx);
+    assert(
+        payjoin.PqConfigFetchStep.Ready.instanceOf(configStep),
+        "Directory should list a post-quantum configuration",
+    );
+    const keyFetch = configStep.inner.inner;
+    request = keyFetch.createRequest(ohttpRelay);
+    response = await post(request.request);
+    const step = keyFetch.processResponse(response, request.ohttpCtx);
+    assert(
+        payjoin.PqKeyFetchStep.Ready.instanceOf(step),
+        "Receiver keys should be ready",
+    );
+    return step.inner.inner;
+}
+
 class ReceiverProcessor {
     constructor(
         private readonly payjoin: PayjoinModule,
@@ -415,6 +464,41 @@ class ReceiverProcessor {
         return new this.payjoin.ReceiverBuilder(address, directory, ohttpKeys)
             .build()
             .save(this.recvPersister) as PJ<"Initialized">;
+    }
+
+    async createPqReceiverContext(
+        address: string,
+        directory: string,
+        ohttpKeys: ReturnType<PayjoinModule["OhttpKeys"]["decode"]>,
+        ohttpRelay: string,
+    ): Promise<PJ<"Initialized">> {
+        const builder = new this.payjoin.ReceiverBuilder(
+            address,
+            directory,
+            ohttpKeys,
+        );
+        let request = builder.createPqConfigRequest(ohttpRelay);
+        let response = await post(request.request);
+        const pqOhttpKeys = builder.processPqConfigResponse(
+            response,
+            request.clientResponse,
+        );
+        assert(
+            pqOhttpKeys !== undefined,
+            "Directory should offer a post-quantum configuration",
+        );
+        const pqBuilder = builder.withPostQuantum(pqOhttpKeys);
+        request = pqBuilder.createKeyRequest(ohttpRelay);
+        response = await post(request.request);
+        const step = pqBuilder.processKeyResponse(
+            response,
+            request.clientResponse,
+        );
+        assert(
+            this.payjoin.PqKeyPostStep.Stored.instanceOf(step),
+            "Directory should store the key message",
+        );
+        return step.inner.inner.save(this.recvPersister) as PJ<"Initialized">;
     }
 
     private async retrieveReceiverProposal(
@@ -613,6 +697,7 @@ async function testIntegrationV2ToV2(
     payjoin: PayjoinModule,
     mode: TransitionMode,
     initEnv: () => testUtils.BitcoindEnv = testUtils.initBitcoindSenderReceiver,
+    postQuantum: boolean = false,
 ): Promise<void> {
     const env = initEnv();
     const receiver = env.getReceiver();
@@ -639,11 +724,18 @@ async function testIntegrationV2ToV2(
     );
     const senderPersister = new InMemorySenderPersister();
 
-    const session = recvProcessor.createReceiverContext(
-        receiverAddress,
-        directory,
-        ohttpKeys,
-    );
+    const session = postQuantum
+        ? await recvProcessor.createPqReceiverContext(
+              receiverAddress,
+              directory,
+              ohttpKeys,
+              ohttpRelay,
+          )
+        : recvProcessor.createReceiverContext(
+              receiverAddress,
+              directory,
+              ohttpKeys,
+          );
 
     const processResponse = await recvProcessor.processReceiverProposal(
         session,
@@ -655,13 +747,28 @@ async function testIntegrationV2ToV2(
         "Initial proposal should be null",
     );
 
-    const pjUri = session.pjUri();
-    const psbt = buildSweepPsbt(sender, pjUri as PJ<"PjUri">);
-    const reqCtx = new payjoin.SenderBuilder(psbt, pjUri)
-        .buildRecommended(1000n)
-        .save(senderPersister);
+    const pjUri = session.pjUri() as PJ<"PjUri">;
+    assert.strictEqual(
+        pjUri.pjEndpoint().includes("PQ1"),
+        postQuantum,
+        "Endpoint should offer post-quantum iff the session does",
+    );
+    const pqKeys = postQuantum
+        ? await fetchPqKeys(payjoin, pjUri, ohttpRelay)
+        : undefined;
+    const psbt = buildSweepPsbt(sender, pjUri);
+    let senderBuilder = new payjoin.SenderBuilder(psbt, pjUri);
+    if (pqKeys !== undefined) {
+        senderBuilder = senderBuilder.withPqKeys(pqKeys);
+    }
+    const reqCtx = senderBuilder.buildRecommended(1000n).save(senderPersister);
 
     const request = reqCtx.createV2PostRequest(ohttpRelay);
+    assert.strictEqual(
+        request.request.body.byteLength,
+        postQuantum ? 9728 : 8192,
+        "Original PSBT request should be padded to the BIP 77 message size",
+    );
     const response = await fetch(request.request.url, {
         method: "POST",
         headers: { "Content-Type": request.request.contentType },
@@ -810,6 +917,24 @@ async function runTests(): Promise<void> {
         "callback",
         testUtils.initBitcoindSenderReceiverTaproot,
     );
+    await testIntegrationV2ToV2(
+        nodejsPayjoin,
+        "callback",
+        testUtils.initBitcoindSenderReceiver,
+        true,
+    );
+    await testIntegrationV2ToV2(
+        nodejsPayjoin,
+        "nonblocking",
+        testUtils.initBitcoindSenderReceiver,
+        true,
+    );
+    await testIntegrationV2ToV2(
+        nodejsPayjoin,
+        "callback",
+        testUtils.initBitcoindSenderReceiverTaproot,
+        true,
+    );
 
     await webUniffiInitAsync();
     testFfiValidation(webPayjoin);
@@ -819,6 +944,24 @@ async function runTests(): Promise<void> {
         webPayjoin,
         "callback",
         testUtils.initBitcoindSenderReceiverTaproot,
+    );
+    await testIntegrationV2ToV2(
+        webPayjoin,
+        "callback",
+        testUtils.initBitcoindSenderReceiver,
+        true,
+    );
+    await testIntegrationV2ToV2(
+        webPayjoin,
+        "nonblocking",
+        testUtils.initBitcoindSenderReceiver,
+        true,
+    );
+    await testIntegrationV2ToV2(
+        webPayjoin,
+        "callback",
+        testUtils.initBitcoindSenderReceiverTaproot,
+        true,
     );
 }
 

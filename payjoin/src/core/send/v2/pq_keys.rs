@@ -106,8 +106,11 @@ pub enum PqConfigFetchStep {
 ///
 /// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] GETs the key
 /// mailbox, and [`PqKeyFetch::process_response`] opens the receiver's key message against the
-/// receiver key and the configurations the directory lists. Repeat the step with the same
-/// `PqKeyFetch` until the key message is there.
+/// receiver key and the configurations the directory lists.
+///
+/// A receiver shares its URI only once the directory has stored its key message, so the key
+/// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
+/// key message, and [`PqKeyFetch::process_response`] returns an error that ends the session.
 #[derive(Debug, Clone)]
 pub struct PqKeyFetch {
     pj_param: PjParam,
@@ -124,10 +127,6 @@ pub enum PqKeyFetchStep {
     /// The receiver's keys match the URI. Pass them to
     /// [`SenderBuilder::with_pq_keys`](super::SenderBuilder::with_pq_keys).
     Ready(PqKeys),
-    /// The key mailbox is empty, because the receiver hasn't stored its key message yet. Wait,
-    /// then ask again with the same [`PqKeyFetch`]. The directory usually holds a request while
-    /// the mailbox is empty, but answers at once when it cannot.
-    MailboxEmpty,
     /// The directory's answer is unusable for now. Ask again with the same [`PqKeyFetch`].
     Retry(DecapsulationError),
     /// The receiver's keys match the URI but name a suite this crate doesn't implement. Only the
@@ -155,12 +154,12 @@ impl PqKeyFetch {
 
     /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
     ///
-    /// A directory that withholds the key message can delay the fetch until the URI expires, never
-    /// make it report [`PqKeyFetchStep::UnsupportedSuite`].
-    ///
-    /// An `Err` is fatal: the directory refused the request or sent a response that can't be
-    /// read, or the key message is malformed, doesn't match the URI, or names a supported OHTTP
-    /// key configuration the directory doesn't list.
+    /// An `Err` is fatal: the key mailbox is empty, the directory refused the request or sent a
+    /// response that can't be read, or the key message is malformed, doesn't match the URI, or
+    /// names a supported OHTTP key configuration the directory doesn't list. End the session and
+    /// don't pay the URI as classic BIP 77: the directory can cause any of these, and paying
+    /// classic would let it strip the post-quantum layer. Only
+    /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(
         &self,
         response: &[u8],
@@ -168,7 +167,7 @@ impl PqKeyFetch {
     ) -> Result<PqKeyFetchStep, DecapsulationError> {
         let key_message = match process_get_res(response, ohttp_ctx) {
             Ok(Some(key_message)) => key_message,
-            Ok(None) => return Ok(PqKeyFetchStep::MailboxEmpty),
+            Ok(None) => return Err(InternalDecapsulationError::PqKeyMailboxEmpty.into()),
             Err(e) if e.is_fatal() =>
                 return Err(InternalDecapsulationError::DirectoryResponse(e).into()),
             Err(e) =>
@@ -387,7 +386,7 @@ pub(super) mod test {
         Ok(())
     }
 
-    /// An empty mailbox is asked again, and the key message, fetched nested inside the listed
+    /// An empty key mailbox ends the fetch, and the key message, fetched nested inside the listed
     /// configuration, yields the receiver's keys.
     #[test]
     fn process_pq_key_message() -> Result<(), BoxError> {
@@ -395,7 +394,10 @@ pub(super) mod test {
         let offer = offer(&pq_ohttp_keys, None)?;
         let fetch = key_fetch(&offer)?;
         let empty = NestedAnswer::Inner(202, &[]);
-        assert!(matches!(fetch_key_message(&offer, &fetch, empty)??, PqKeyFetchStep::MailboxEmpty));
+        let error = fetch_key_message(&offer, &fetch, empty)?.expect_err("the mailbox is empty");
+        let expected = DecapsulationError::from(InternalDecapsulationError::PqKeyMailboxEmpty);
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(!error.is_ohttp_decapsulation_failure());
         let answer = NestedAnswer::Inner(200, &offer.key_message);
         match fetch_key_message(&offer, &fetch, answer)?? {
             PqKeyFetchStep::Ready(keys) => {

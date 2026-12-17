@@ -21,7 +21,9 @@
   step fetches the receiver's key message and checks it against the
   URI, with the outcome in a `PqKeyFetchStep`. Either step returns an
   error, which ends the session, when the directory's answer won't
-  change on another request. `SenderBuilder::with_pq_keys` takes the
+  change on another request. An empty key mailbox is such an error,
+  since a receiver shares its URI only once the directory has stored
+  the key message. `SenderBuilder::with_pq_keys` takes the
   resulting `PqKeys`, and every message of the session it builds
   carries the ML-KEM-768 layer. A sender that does not call it pays a
   URI that offers the layer as classic BIP 77.

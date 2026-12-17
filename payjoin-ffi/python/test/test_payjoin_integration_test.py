@@ -573,16 +573,26 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         await self._run_integration_v2_to_v2("callback")
 
     async def test_integration_v2_to_v2_nonblocking(self):
-        await self._run_integration_v2_to_v2("nonblocking", post_quantum=True)
-
-    async def test_integration_v2_to_v2_post_quantum(self):
-        await self._run_integration_v2_to_v2("callback", post_quantum=True)
+        await self._run_integration_v2_to_v2("nonblocking")
 
     async def test_integration_v2_to_v2_taproot(self):
+        self.use_taproot_env()
+        await self._run_integration_v2_to_v2("callback")
+
+    async def test_integration_v2_to_v2_post_quantum_callback(self):
+        await self._run_integration_v2_to_v2("callback", post_quantum=True)
+
+    async def test_integration_v2_to_v2_post_quantum_nonblocking(self):
+        await self._run_integration_v2_to_v2("nonblocking", post_quantum=True)
+
+    async def test_integration_v2_to_v2_post_quantum_taproot(self):
+        self.use_taproot_env()
+        await self._run_integration_v2_to_v2("callback", post_quantum=True)
+
+    def use_taproot_env(self):
         self.env = init_bitcoind_sender_receiver_taproot()
         self.receiver = self.env.get_receiver()
         self.sender = self.env.get_sender()
-        await self._run_integration_v2_to_v2("callback", post_quantum=True)
 
 
 def build_sweep_psbt(sender: RpcClient, pj_uri: PjUri) -> str:

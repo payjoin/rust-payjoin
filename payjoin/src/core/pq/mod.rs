@@ -160,7 +160,6 @@ pub(crate) fn seal_key_message(
 }
 
 /// The receiver keys a sender recovered from a key message and checked against `RK`.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct OpenedKeyMessage {
     pub(crate) ek: [u8; EK_BYTES],
@@ -175,7 +174,6 @@ pub(crate) struct OpenedKeyMessage {
 /// KEM or an OHTTP KEM this implementation doesn't implement. Only the receiver could have
 /// committed to them, so the sender proceeds with classic BIP 77, which receivers accept while
 /// they migrate.
-#[allow(dead_code)]
 pub(crate) fn open_key_message(
     message: &[u8],
     receiver_key: &HpkePublicKey,
@@ -341,7 +339,6 @@ impl ReplySecret {
 
 /// The plaintext of a post-quantum Message A, `u16be(len(psbt)) || psbt || query`, where `psbt`
 /// is the Original PSBT in BIP 174 binary form and `query` the sender's parameters.
-#[allow(dead_code)]
 pub(crate) fn message_a_body(psbt: &[u8], query: &str) -> Result<Vec<u8>, HpkeError> {
     let len = u16::try_from(psbt.len()).map_err(|_| HpkeError::PayloadTooLarge {
         actual: psbt.len(),
@@ -366,12 +363,11 @@ pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Encrypt a post-quantum Message A. `inner_rng` supplies the ML-KEM encapsulation randomness
 /// and `outer_rng` the secp256k1 ephemeral key.
-#[allow(dead_code)]
 pub(crate) fn encrypt_message_a<R1, R2>(
     mut body: Vec<u8>,
     reply_pk: &HpkePublicKey,
     receiver_pk: &HpkePublicKey,
-    ek: &[u8; EK_BYTES],
+    ek: &[u8],
     outer_rng: &mut R1,
     inner_rng: &mut R2,
 ) -> Result<(Vec<u8>, ReplySecret), HpkeError>
@@ -445,7 +441,6 @@ pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
 
 /// Open a post-quantum Message B. A classic Message B never opens here, so a sender that sent a
 /// post-quantum Message A rejects it.
-#[allow(dead_code)]
 pub(crate) fn decrypt_message_b(
     message_b: &[u8],
     reply_secret: &ReplySecret,
@@ -469,7 +464,6 @@ pub(crate) struct SeededRng {
 }
 
 impl SeededRng {
-    #[allow(dead_code)]
     pub(crate) fn new(seed: [u8; 32]) -> Self {
         Self { seed, counter: 0, block: [0u8; 32], used: 32 }
     }

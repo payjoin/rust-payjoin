@@ -13,10 +13,22 @@
   before `with_post_quantum`. A session that offers the
   layer still accepts and answers classic BIP 77 messages, and refuses
   a plaintext BIP 78 Original PSBT and closes.
-- A session that offers the post-quantum layer sends nested requests of
+- Add BIP 77's post-quantum layer to the `v2` sender, for callers that
+  ask for it. Two steps fetch the keys of a receiver whose URI offers
+  the layer, before a session exists: `send::v2::PqConfigFetch` asks
+  the directory for the configurations it lists and returns the second
+  step, `send::v2::PqKeyFetch`, which fetches the receiver's key
+  message and checks it against the URI, with the outcome in a
+  `PqKeyFetchStep`. `SenderBuilder::with_pq_keys` takes the
+  resulting `PqKeys`, and every message of the session it builds
+  carries the ML-KEM-768 layer. A sender that does not call it pays a
+  URI that offers the layer as classic BIP 77.
+- A session that uses the post-quantum layer sends nested requests of
   9728 bytes and gets responses of 8320, where classic ones are 8192
   bytes each, so a relay or HTTP client that caps messages at 8192
-  bytes fails it.
+  bytes fails it. A post-quantum Message A carries the Original PSBT in
+  BIP 174 binary form, where a classic one carries it in base64.
+  Classic sessions keep their sizes and format.
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
   nested post-quantum OHTTP request and response.

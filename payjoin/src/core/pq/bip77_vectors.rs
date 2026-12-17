@@ -585,20 +585,19 @@ fn negative_vectors(
     let internal_pk = internal.public_key();
     let receiver_key = receiver.public_key();
 
-    for (name, bad) in
-        [("pq_param_with_value", "PQ1Q"), ("pq_param_with_long_value", "PQ1QQQQQQQQ")]
+    for (name, param) in
+        [("pq_param_with_data", "PQ1Q"), ("pq_param_with_long_data", "PQ1QQQQQQQQ")]
     {
-        let uri = endpoint.replace("-PQ1-", &format!("-{bad}-"));
-        let parsed = parse_endpoint(&uri)
-            .expect("an invalid PQ value does not make the URI invalid for other senders");
-        assert!(matches!(parsed.pq(), Some(Err(_))), "{name}");
+        let uri = endpoint.replace("-PQ1-", &format!("-{param}-"));
+        let parsed = parse_endpoint(&uri).expect("a URI offering PQ with data should parse");
+        assert!(parsed.pq(), "{name}");
         cases.push(json!({"name": name, "kind": "pq_param", "pj_endpoint": uri,
-            "expected": "reject_pq"}));
+            "expected": "accept"}));
     }
 
     let unknown = endpoint.replace("-RK1", "-QX1QQQQ-RK1");
     let parsed = parse_endpoint(&unknown).expect("unknown parameters are ignored");
-    assert_eq!(parsed.pq(), Some(Ok(())));
+    assert!(parsed.pq());
     assert_eq!(parsed.receiver_pubkey(), receiver_key);
     cases.push(json!({"name": "unknown_fragment_parameter", "kind": "pq_param",
         "pj_endpoint": unknown, "expected": "accept"}));

@@ -40,15 +40,15 @@
   },
   "negative": [
     {
-      "expected": "reject_pq",
+      "expected": "accept",
       "kind": "pq_param",
-      "name": "pq_param_with_value",
+      "name": "pq_param_with_data",
       "pj_endpoint": "https://payjo.in/JGP8FP99LJC5Q#EX1QRFYJ6C-OH1QYPHZMWXLQSZ6H5DLXMKED84QZ4389GERXXU664QZWXXLPL5J6X6HWQ-PQ1Q-RK1Q0Q5PY4SAS93VSM9NKXV59GT8WQLUVXDXN2ZD6T73Q93QN8UCAMJ2"
     },
     {
-      "expected": "reject_pq",
+      "expected": "accept",
       "kind": "pq_param",
-      "name": "pq_param_with_long_value",
+      "name": "pq_param_with_long_data",
       "pj_endpoint": "https://payjo.in/JGP8FP99LJC5Q#EX1QRFYJ6C-OH1QYPHZMWXLQSZ6H5DLXMKED84QZ4389GERXXU664QZWXXLPL5J6X6HWQ-PQ1QQQQQQQQ-RK1Q0Q5PY4SAS93VSM9NKXV59GT8WQLUVXDXN2ZD6T73Q93QN8UCAMJ2"
     },
     {

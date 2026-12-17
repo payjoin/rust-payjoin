@@ -523,6 +523,81 @@ namespace Payjoin.Tests
             return Task.FromResult(payjoinProposal);
         }
 
+        /// <summary>
+        /// POST an OHTTP encapsulated request through the relay and return the
+        /// response body.
+        /// </summary>
+        private async Task<byte[]> PostAsync(Request request, CancellationToken cancellationToken)
+        {
+            using var response = await _httpClient!.PostAsync(
+                request.Url,
+                new ByteArrayContent(request.Body)
+                {
+                    Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(request.ContentType) }
+                },
+                cancellationToken);
+
+            return await response.Content.ReadAsByteArrayAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Open a session whose URI offers BIP 77's post-quantum layer. The
+        /// receiver first asks the directory for its post-quantum OHTTP key
+        /// configuration, then stores its key message at the directory. Only
+        /// once the directory has stored it does the session start.
+        /// </summary>
+        private async Task<Initialized> CreatePqReceiverSession(
+            ReceiverBuilder builder,
+            InMemoryReceiverPersister recvPersister,
+            string ohttpRelay,
+            CancellationToken cancellationToken)
+        {
+            using var configRequest = builder.CreatePqConfigRequest(ohttpRelay);
+            var configResponse = await PostAsync(configRequest.Request, cancellationToken);
+            using var pqOhttpKeys = builder.ProcessPqConfigResponse(configResponse, configRequest.ClientResponse);
+            Assert.NotNull(pqOhttpKeys);
+
+            using var pqBuilder = builder.WithPostQuantum(pqOhttpKeys!);
+            using var keyRequest = pqBuilder.CreateKeyRequest(ohttpRelay);
+            var keyResponse = await PostAsync(keyRequest.Request, cancellationToken);
+            var step = pqBuilder.ProcessKeyResponse(keyResponse, keyRequest.ClientResponse);
+            var stored = Assert.IsType<PqKeyPostStep.Stored>(step);
+            using var transition = stored.Inner;
+            return transition.Save(recvPersister);
+        }
+
+        /// <summary>
+        /// Fetch the receiver's post-quantum keys before funding the original
+        /// PSBT: first the directory's key configuration list, then the
+        /// receiver's key message, checked against the URI.
+        /// </summary>
+        private async Task<PqKeys> FetchPqKeys(PjUri pjUri, string ohttpRelay, CancellationToken cancellationToken)
+        {
+            using var configFetch = pjUri.PqConfigFetch();
+            Assert.NotNull(configFetch);
+
+            using (var badRequest = configFetch!.CreateRequest(ohttpRelay))
+            {
+                var retry = Assert.IsType<PqConfigFetchStep.Retry>(
+                    configFetch.ProcessResponse(new byte[1], badRequest.OhttpCtx));
+                using var decapsulation = retry.Inner;
+                Assert.True(decapsulation.IsOhttpDecapsulationFailure());
+            }
+
+            // The step is still there to ask again.
+            using var configRequest = configFetch.CreateRequest(ohttpRelay);
+            var configResponse = await PostAsync(configRequest.Request, cancellationToken);
+            var configStep = Assert.IsType<PqConfigFetchStep.Ready>(
+                configFetch.ProcessResponse(configResponse, configRequest.OhttpCtx));
+            using var keyFetch = configStep.Inner;
+
+            using var keyRequest = keyFetch.CreateRequest(ohttpRelay);
+            var keyResponse = await PostAsync(keyRequest.Request, cancellationToken);
+            var step = keyFetch.ProcessResponse(keyResponse, keyRequest.OhttpCtx);
+            var ready = Assert.IsType<PqKeyFetchStep.Ready>(step);
+            return ready.Inner;
+        }
+
         public ValueTask InitializeAsync()
         {
             _httpClient = new HttpClient();
@@ -687,10 +762,13 @@ namespace Payjoin.Tests
         /// restart because every state transition is saved to a persister first.
         /// </summary>
         [Theory]
-        [InlineData(TransitionMode.Callback, false)]
-        [InlineData(TransitionMode.Nonblocking, false)]
-        [InlineData(TransitionMode.Callback, true)]
-        public async Task TestIntegrationV2ToV2(TransitionMode mode, bool taproot)
+        [InlineData(TransitionMode.Callback, false, false)]
+        [InlineData(TransitionMode.Nonblocking, false, false)]
+        [InlineData(TransitionMode.Callback, true, false)]
+        [InlineData(TransitionMode.Callback, false, true)]
+        [InlineData(TransitionMode.Nonblocking, false, true)]
+        [InlineData(TransitionMode.Callback, true, true)]
+        public async Task TestIntegrationV2ToV2(TransitionMode mode, bool taproot, bool postQuantum)
         {
             var cancellationToken = TestContext.Current.CancellationToken;
 
@@ -724,10 +802,13 @@ namespace Payjoin.Tests
             // event and yields the Initialized state, whose PjUri() is the BIP 21
             // URI to show the sender. Any wallet can pay this URI: a payjoin-aware
             // sender upgrades to a payjoin, any other wallet just sends to the
-            // address.
+            // address. A post-quantum session first stores the receiver's key
+            // message at the directory (see CreatePqReceiverSession).
             using var receiverBuilder = new ReceiverBuilder(receiverAddress, directory, ohttpKeys);
-            using var receiveTransition = receiverBuilder.Build();
-            using var session = receiveTransition.Save(recvPersister);
+            using var receiveTransition = postQuantum ? null : receiverBuilder.Build();
+            using var session = postQuantum
+                ? await CreatePqReceiverSession(receiverBuilder, recvPersister, ohttpRelay, cancellationToken)
+                : receiveTransition!.Save(recvPersister);
 
             // First poll: the sender has not posted anything yet, so the outcome
             // is Stasis and the helper returns null. A production receiver polls
@@ -742,6 +823,12 @@ namespace Payjoin.Tests
             // Payjoin.Uri.Parse(...).CheckPjSupported() turns it into the PjUri
             // used below.
             using var pjUri = session.PjUri();
+            Assert.Equal(postQuantum, pjUri.PjEndpoint().Contains("PQ1"));
+
+            // A sender that supports the post-quantum layer fetches the
+            // receiver's keys before funding the original PSBT, so a failed
+            // fetch leaves no coins reserved.
+            using var pqKeys = postQuantum ? await FetchPqKeys(pjUri, ohttpRelay, cancellationToken) : null;
 
             // The original PSBT is a normal transaction paying the URI's address,
             // built and signed by the sender's wallet. It doubles as the fallback:
@@ -754,12 +841,14 @@ namespace Payjoin.Tests
             // transaction. Save persists the sender session the same way the
             // receiver side persists its own.
             using var senderBuilder = new SenderBuilder(psbt, pjUri);
-            using var senderTransition = senderBuilder.BuildRecommended(1000);
+            using var pqSenderBuilder = pqKeys is null ? null : senderBuilder.WithPqKeys(pqKeys);
+            using var senderTransition = (pqSenderBuilder ?? senderBuilder).BuildRecommended(1000);
             using var reqCtx = senderTransition.Save(senderPersister);
 
             // Post the original PSBT to the receiver's directory mailbox, OHTTP
             // encapsulated like every other hop.
             using var request = reqCtx.CreateV2PostRequest(ohttpRelay);
+            Assert.Equal(postQuantum ? 9728 : 8192, request.Request.Body.Length);
             var response = await _httpClient!.PostAsync(
                 request.Request.Url,
                 new ByteArrayContent(request.Request.Body)

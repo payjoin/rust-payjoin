@@ -104,18 +104,27 @@ mod e2e {
         out
     }
 
-    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<(), BoxError> {
+    /// Run the sender until it has posted the Original PSBT and polled once.
+    ///
+    /// Returns whether it fetched the receiver's post-quantum keys first.
+    async fn send_until_request_timeout(mut cli_sender: Child) -> Result<bool, BoxError> {
         let mut stdout = cli_sender.stdout.take().expect("failed to take stdout of child process");
+        let fetched_pq_keys = std::sync::atomic::AtomicBool::new(false);
         let timeout = tokio::time::Duration::from_secs(35);
         let res = tokio::time::timeout(
             timeout,
-            wait_for_stdout_match(&mut stdout, |line| line.contains("No response yet.")),
+            wait_for_stdout_match(&mut stdout, |line| {
+                if line.contains("Fetched the receiver's post-quantum keys.") {
+                    fetched_pq_keys.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                line.contains("No response yet.")
+            }),
         )
         .await?;
 
         terminate(cli_sender).await.expect("Failed to kill payjoin-cli initial sender");
         assert!(res.is_some(), "Fallback send was not detected");
-        Ok(())
+        Ok(fetched_pq_keys.into_inner())
     }
 
     #[cfg(feature = "v1")]
@@ -312,6 +321,7 @@ mod e2e {
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
             let bip21 = get_bip21_from_receiver(cli_receive_initiator).await;
+            assert!(bip21.contains("-PQ1"), "URI should offer the post-quantum layer: {bip21}");
             let cli_send_initiator = Command::new(payjoin_cli)
                 .arg("--root-certificate")
                 .arg(cert_path)
@@ -331,7 +341,8 @@ mod e2e {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("Failed to execute payjoin-cli");
-            send_until_request_timeout(cli_send_initiator).await?;
+            let fetched_pq_keys = send_until_request_timeout(cli_send_initiator).await?;
+            assert!(fetched_pq_keys, "sender should fetch the receiver's post-quantum keys");
 
             let cli_receive_resumer = Command::new(payjoin_cli)
                 .arg("--root-certificate")
@@ -1535,6 +1546,66 @@ mod e2e {
         Ok(())
     }
 
+    /// A receiver that never stores its post-quantum keys keeps the sender
+    /// asking for them until the URI expires. The sender then fails without
+    /// a session.
+    #[cfg(feature = "v2")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sender_expires_without_pq_keys_v2() -> Result<(), BoxError> {
+        use payjoin::bitcoin::{Address, Network, ScriptBuf};
+        use payjoin::receive::v2::ReceiverBuilder;
+        use payjoin_test_utils::{init_tracing, InMemoryPersister, TestServices};
+
+        init_tracing();
+        let services = TestServices::initialize().await.map_err(|e| -> BoxError { e })?;
+        let temp_dir = tempdir()?;
+        let (bitcoind, _sender, _receiver) = init_bitcoind_sender_receiver(None, None)?;
+        let cert_path = temp_dir.path().join("localhost.der");
+        tokio::fs::write(&cert_path, services.cert()).await?;
+        services.wait_for_services_ready().await?;
+        let ohttp_keys = services.fetch_ohttp_keys().await?;
+        let db_path = temp_dir.path().join("sender_db");
+        let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
+
+        // A classic session stores no key message, so adding the `PQ`
+        // parameter to its URI offers keys that never arrive.
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let receiver = ReceiverBuilder::new(address, services.directory_url(), ohttp_keys)?
+            .with_amount(Amount::from_sat(RECEIVE_SATS.parse()?))
+            .with_expiration(std::time::Duration::from_secs(5))
+            .build()
+            .save(&InMemoryPersister::default())?;
+        let classic = receiver.pj_uri().to_string();
+        let bip21 = classic.replacen("-RK1", "-PQ1-RK1", 1);
+        assert_ne!(bip21, classic, "URI should have a receiver key parameter");
+
+        let send = Command::new(payjoin_cli)
+            .arg("--root-certificate")
+            .arg(&cert_path)
+            .arg("--rpchost")
+            .arg(format!("http://{}/wallet/sender", bitcoind.params.rpc_socket))
+            .arg("--cookie-file")
+            .arg(&bitcoind.params.cookie_file)
+            .arg("--db-path")
+            .arg(&db_path)
+            .arg("--ohttp-relays")
+            .arg(services.ohttp_relay_urls())
+            .arg("send")
+            .arg(&bip21)
+            .arg("--fee-rate")
+            .arg("1")
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(tokio::time::Duration::from_secs(60), send).await??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stdout}");
+        assert!(stderr.contains("the Payjoin URI has expired. Nothing was sent."), "{stderr}");
+        assert!(!stdout.contains("Session established"), "{stdout}");
+
+        Ok(())
+    }
+
     /// When every relay fails, the receiver stops without an error and tells
     /// the user to resume later, and the session resumes from where it was.
     #[cfg(feature = "v2")]
@@ -1576,14 +1647,33 @@ mod e2e {
             let cookie_file = &bitcoind.params.cookie_file;
             let payjoin_cli = env!("CARGO_BIN_EXE_payjoin-cli");
             let directory = &services.directory_url();
-            // A relay that closes every connection unanswered, so every
-            // request to it fails. Holding the listener keeps another process
-            // from taking the port.
+            // A relay that forwards to a working relay until the receiver
+            // prints its URI, and then closes every connection, open or new,
+            // so the receiver's poll fails. The receiver reads the
+            // directory's key configuration list and stores its key message
+            // through a relay before its session exists. Holding the listener
+            // keeps another process from taking the port.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let dead_relay = format!("http://{}", listener.local_addr()?);
-            let dead_relay_server = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    drop(stream);
+            let relay = format!("http://{}", listener.local_addr()?);
+            let upstream = services.ohttp_relay_url().trim_start_matches("http://").to_owned();
+            let (relay_open, relay_open_rx) = tokio::sync::watch::channel(true);
+            let relay_server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut open = relay_open_rx.clone();
+                    if !*open.borrow() {
+                        continue;
+                    }
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream).await
+                        else {
+                            return;
+                        };
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream) => {}
+                            _ = open.wait_for(|open| !open) => {}
+                        }
+                    });
                 }
             });
 
@@ -1597,7 +1687,7 @@ mod e2e {
                 .arg("--db-path")
                 .arg(&receiver_db_path)
                 .arg("--ohttp-relays")
-                .arg(&dead_relay)
+                .arg(&relay)
                 .arg("receive")
                 .arg(RECEIVE_SATS)
                 .arg("--pj-directories")
@@ -1608,13 +1698,25 @@ mod e2e {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("Failed to execute payjoin-cli receiver");
-            let mut receiver_stdout =
+            let receiver_stdout =
                 cli_receiver.stdout.take().expect("failed to take stdout of receiver");
             let timeout = tokio::time::Duration::from_secs(60);
-            let output =
-                tokio::time::timeout(timeout, read_all_stdout(&mut receiver_stdout)).await?;
+            let output = tokio::time::timeout(timeout, async {
+                let mut lines = BufReader::new(receiver_stdout).lines();
+                let mut out = String::new();
+                while let Some(line) = lines.next_line().await? {
+                    println!("{line}");
+                    if line.to_ascii_uppercase().starts_with("BITCOIN") {
+                        relay_open.send_replace(false);
+                    }
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                Ok::<_, std::io::Error>(out)
+            })
+            .await??;
             let status = cli_receiver.wait().await?;
-            dead_relay_server.abort();
+            relay_server.abort();
 
             assert!(status.success(), "a transient error should not fail the run: {status}");
             assert!(
@@ -1731,6 +1833,34 @@ mod e2e {
             let _ = cli_receiver.wait().await;
 
             assert!(expired_line.is_some(), "receiver should print expiry message before exit");
+
+            // A session that expires before it is established is reported as
+            // expired, not as a failure of its directory.
+            let output = Command::new(payjoin_cli)
+                .arg("--root-certificate")
+                .arg(cert_path)
+                .arg("--rpchost")
+                .arg(&receiver_rpchost)
+                .arg("--cookie-file")
+                .arg(cookie_file)
+                .arg("--db-path")
+                .arg(&receiver_db_path)
+                .arg("--ohttp-relays")
+                .arg(ohttp_relays)
+                .arg("receive")
+                .arg(RECEIVE_SATS)
+                .arg("--pj-directories")
+                .arg(directory)
+                .arg("--ohttp-keys")
+                .arg(&ohttp_keys_path)
+                .arg("--expire-in")
+                .arg("0")
+                .output()
+                .await?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains("Session expired before it was established"), "{stderr}");
+            assert!(!stderr.contains("No valid directories available"), "{stderr}");
 
             Ok(())
         }

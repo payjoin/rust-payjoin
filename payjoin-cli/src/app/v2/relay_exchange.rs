@@ -1,21 +1,24 @@
 //! One request through an OHTTP relay and the processing of the
 //! directory's response.
 //!
-//! [`RelayExchange`] is implemented for each session state that talks to
-//! the directory. `MailroomManager::post_via_relay` drives it through the
+//! [`RelayExchange`] is implemented for each session state, and each exchange
+//! before a session exists, that talks to the directory. `MailroomManager::post_via_relay` drives it through the
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
 //! a transient rejection so the request can be retried.
+use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
-use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
+use payjoin::persist::{NextStateTransition, OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
-    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, Receiver,
-    UncheckedOriginalPayload,
+    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
+    PqReceiverBuilder, Receiver, ReceiverBuilder, SessionEvent, UncheckedOriginalPayload,
 };
-use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
-use payjoin::OhttpResponse;
+use payjoin::send::v2::{
+    PollingForProposal, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
+};
+use payjoin::{OhttpResponse, PqOhttpKeys};
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -81,6 +84,19 @@ pub(crate) enum Processed<S, T, E> {
     Fatal(E),
     /// Persisting the outcome failed, so the session state is unknown.
     Storage(E),
+}
+
+impl<S, T, E> Processed<S, T, E> {
+    /// A response that left `state` as it was, for `error`. An exchange before
+    /// a session exists persists nothing, so it has no [`PersistedError`] to
+    /// convert.
+    fn retry<A: fmt::Display + ResponseDecapsulation>(state: S, error: A) -> Self {
+        if error.decapsulation_failed() {
+            Processed::DecapsulationFailure(state, error.to_string())
+        } else {
+            Processed::Transient(state, error.to_string())
+        }
+    }
 }
 
 impl<S, T, A, St, Es> From<Result<T, PersistedError<A, St, Es, S>>>
@@ -183,6 +199,121 @@ macro_rules! impl_relay_exchange {
             }
         }
     };
+}
+
+/// The keys a sender builds its session with.
+pub(crate) enum ReceiverKeys {
+    PostQuantum(PqKeys),
+    /// The receiver offers no keys that this client supports.
+    Classic,
+}
+
+/// A receiver asking its directory whether it serves a post-quantum OHTTP
+/// configuration.
+impl RelayExchange for ReceiverBuilder {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = Option<PqOhttpKeys>;
+    type Error = Infallible;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_pq_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Infallible> {
+        match self.process_pq_config_response(body, ctx) {
+            Ok(pq_ohttp_keys) => Processed::Done(pq_ohttp_keys),
+            Err(e) => Processed::retry(self, e),
+        }
+    }
+}
+
+/// A receiver storing its post-quantum key message at the directory. Its
+/// session, to be saved, comes back once the key message is stored.
+impl RelayExchange for PqReceiverBuilder {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = NextStateTransition<SessionEvent, Receiver<Initialized>>;
+    type Error = payjoin::receive::ProtocolError;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_key_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Self::Error> {
+        match self.process_key_response(body, ctx) {
+            Ok(PqKeyPostStep::Stored(session)) => Processed::Done(session),
+            Ok(PqKeyPostStep::Retry(builder, e)) => Processed::retry(builder, e),
+            Err(e) => Processed::Fatal(e),
+        }
+    }
+}
+
+impl RelayExchange for PqConfigFetch {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = PqKeyFetch;
+    type Error = Infallible;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, PqKeyFetch, Infallible> {
+        match self.process_response(body, ctx) {
+            Ok(fetch) => Processed::Done(fetch),
+            Err(e) => Processed::retry(self, e),
+        }
+    }
+}
+
+impl RelayExchange for PqKeyFetch {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = OptionalTransitionOutcome<ReceiverKeys, PqKeyFetch>;
+    type Error = payjoin::send::v2::DecapsulationError;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Self::Error> {
+        match self.process_response(body, ctx) {
+            Ok(PqKeyFetchStep::Ready(keys)) => Processed::Done(
+                OptionalTransitionOutcome::Progress(ReceiverKeys::PostQuantum(keys)),
+            ),
+            Ok(PqKeyFetchStep::UnsupportedSuite) =>
+                Processed::Done(OptionalTransitionOutcome::Progress(ReceiverKeys::Classic)),
+            Ok(PqKeyFetchStep::MailboxEmpty) =>
+                Processed::Done(OptionalTransitionOutcome::Stasis(self)),
+            Ok(PqKeyFetchStep::Retry(e)) => Processed::retry(self, e),
+            Err(e) => Processed::Fatal(e),
+        }
+    }
 }
 
 impl_relay_exchange!(

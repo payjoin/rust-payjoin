@@ -184,6 +184,10 @@ forwarded requests and bootstrap tunnels alike, so clients cannot use it to
 reach the relay's own host or private networks. This includes pinned gateways:
 a gateway on a private network cannot be relayed to.
 
+The relay currently forwards request bodies of up to 64 KiB for every
+purpose and answers a larger one with 413. The limit could be made
+configurable if a protocol needs larger requests.
+
 ## Access Control
 
 Build with `--features access-control` to enable:

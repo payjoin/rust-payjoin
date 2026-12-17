@@ -7,20 +7,21 @@ use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, ALLOW, CONTENT_TYPE};
 use axum::http::{Method, Request, Response, StatusCode, Uri};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError};
 use payjoin::directory::{
-    ShortId, ShortIdError, ENCAPSULATED_MESSAGE_BYTES, PQ_ENCAPSULATED_RESPONSE_BYTES,
+    ShortId, ShortIdError, ENCAPSULATED_MESSAGE_BYTES, PQ_ENCAPSULATED_REQUEST_BYTES,
+    PQ_ENCAPSULATED_RESPONSE_BYTES,
 };
 use tracing::{error, warn};
 
 use crate::db::{Db, Error as DbError, SendableError};
 use crate::ohttp_relay::SentinelTag;
+use crate::LimitedBody;
 
 const CHACHA20_POLY1305_NONCE_LEN: usize = 32; // chacha20poly1305 n_k
 const POLY1305_TAG_SIZE: usize = 16;
 pub const BHTTP_REQ_BYTES: usize =
     ENCAPSULATED_MESSAGE_BYTES - (CHACHA20_POLY1305_NONCE_LEN + POLY1305_TAG_SIZE);
-const V1_MAX_BUFFER_SIZE: usize = 65536;
 
 /// Padded size of the BHTTP response that wraps the inner response of a nested request.
 const PQ_OUTER_BHTTP_RES_BYTES: usize =
@@ -60,13 +61,43 @@ impl<B> GatewayResponseExt for Response<B> {
     }
 }
 
+/// The largest request body the directory reads. Every BIP77 request is an
+/// OHTTP message of exactly [`ENCAPSULATED_MESSAGE_BYTES`], or of
+/// [`PQ_ENCAPSULATED_REQUEST_BYTES`] when it nests a post-quantum request,
+/// and a V1 body this large is already over [`MAX_MAILBOX_PAYLOAD_BYTES`].
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = PQ_ENCAPSULATED_REQUEST_BYTES;
+
 const V1_REJECT_RES_JSON: &str =
-    r#"{{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}}"#;
-const V1_UNAVAILABLE_RES_JSON: &str = r#"{{"errorCode": "unavailable", "message": "V2 receiver offline. V1 sends require synchronous communications."}}"#;
+    r#"{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}"#;
+const V1_UNAVAILABLE_RES_JSON: &str = r#"{"errorCode": "unavailable", "message": "V2 receiver offline. V1 sends require synchronous communications."}"#;
 const V1_VERSION_UNSUPPORTED_RES_JSON: &str =
     r#"{"errorCode": "version-unsupported", "supported": [2], "message": "V1 is not supported"}"#;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Collect a request body into bytes, answering a body over the limit set by
+/// [`crate::limit_body`] with 413. `post_mailbox` and `put_payjoin_v1` read
+/// the decapsulated request, which is already in memory and never limited,
+/// so for them this only collects.
+async fn collect_body<B>(body: B) -> Result<Bytes, HandlerError>
+where
+    B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    match body.collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) => {
+            let e: BoxError = e.into();
+            if e.is::<LengthLimitError>() {
+                Err(HandlerError::PayloadTooLarge)
+            } else {
+                Err(HandlerError::BadRequest(anyhow::anyhow!(
+                    "request body could not be read: {e}"
+                )))
+            }
+        }
+    }
+}
 
 /// Opaque blocklist of Bitcoin addresses stored as script pubkeys.
 ///
@@ -152,6 +183,7 @@ where
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let this = self.clone();
+        let req = req.map(|body| crate::limit_body(body, MAX_REQUEST_BODY_BYTES));
         Box::pin(async move { this.serve_request(req).await })
     }
 }
@@ -161,11 +193,7 @@ impl<D: Db> Service<D> {
         Self { db, ohttp, sentinel_tag, v1 }
     }
 
-    async fn serve_request<B>(&self, req: Request<B>) -> Result<Response<Body>>
-    where
-        B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
+    async fn serve_request(&self, req: Request<LimitedBody>) -> Result<Response<Body>> {
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or_default().to_string();
         let (parts, body) = req.into_parts();
@@ -210,16 +238,12 @@ impl<D: Db> Service<D> {
     }
 
     /// Route POST /{id}: forward to V1 fallback when enabled, otherwise reject.
-    async fn handle_post_v1<B>(
+    async fn handle_post_v1(
         &self,
         id: &str,
         query: String,
-        body: B,
-    ) -> Result<Response<Body>, HandlerError>
-    where
-        B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
+        body: LimitedBody,
+    ) -> Result<Response<Body>, HandlerError> {
         if self.v1.is_some() {
             self.post_fallback_v1(id, query, body).await
         } else {
@@ -236,16 +260,11 @@ impl<D: Db> Service<D> {
     /// is no key to encapsulate them with. Every error after it is sent in
     /// the encapsulated response, as RFC 9458 section 5.2 requires, so the
     /// client can tell it came from the directory and not the relay.
-    async fn handle_ohttp_gateway<B>(&self, body: B) -> Result<Response<Body>, HandlerError>
-    where
-        B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
-        let ohttp_body = body
-            .collect()
-            .await
-            .map_err(|e| HandlerError::BadRequest(anyhow::anyhow!(e.into())))?
-            .to_bytes();
+    async fn handle_ohttp_gateway(
+        &self,
+        body: LimitedBody,
+    ) -> Result<Response<Body>, HandlerError> {
+        let ohttp_body = collect_body(body).await?;
 
         // A post-quantum key configuration is only ever used for the inner request of a nested
         // request, so that confidentiality never rests on ML-KEM alone.
@@ -354,11 +373,7 @@ impl<D: Db> Service<D> {
     async fn post_mailbox(&self, id: &str, body: Body) -> Result<Response<Body>, HandlerError> {
         let none_response = Response::builder().status(StatusCode::OK).body(empty())?;
         let id = ShortId::from_str(id)?;
-        let req = body
-            .collect()
-            .await
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?
-            .to_bytes();
+        let req = collect_body(body).await?;
         if req.len() > MAX_MAILBOX_PAYLOAD_BYTES {
             return Err(HandlerError::PayloadTooLarge);
         }
@@ -398,14 +413,7 @@ impl<D: Db> Service<D> {
     async fn put_payjoin_v1(&self, id: &str, body: Body) -> Result<Response<Body>, HandlerError> {
         let ok_response = Response::builder().status(StatusCode::OK).body(empty())?;
         let id = ShortId::from_str(id)?;
-        let req = body
-            .collect()
-            .await
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?
-            .to_bytes();
-        if req.len() > V1_MAX_BUFFER_SIZE {
-            return Err(HandlerError::PayloadTooLarge);
-        }
+        let req = collect_body(body).await?;
 
         let body_str = std::str::from_utf8(&req).map_err(|e| HandlerError::BadRequest(e.into()))?;
         self.check_v1_blocklist(body_str).await?;
@@ -416,24 +424,22 @@ impl<D: Db> Service<D> {
         }
     }
 
-    async fn post_fallback_v1<B>(
+    async fn post_fallback_v1(
         &self,
         id: &str,
         query: String,
-        body: B,
-    ) -> Result<Response<Body>, HandlerError>
-    where
-        B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
+        body: LimitedBody,
+    ) -> Result<Response<Body>, HandlerError> {
         let none_response = Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .body(full(V1_UNAVAILABLE_RES_JSON))?;
         let bad_request_body_res =
             Response::builder().status(StatusCode::BAD_REQUEST).body(full(V1_REJECT_RES_JSON))?;
 
+        // A BIP78 v1 sender expects the JSON reject body, not a 413, so a body
+        // over the limit is answered like any other unreadable body.
         let body_bytes = match body.collect().await {
-            Ok(bytes) => bytes.to_bytes(),
+            Ok(collected) => collected.to_bytes(),
             Err(_) => return Ok(bad_request_body_res),
         };
         let body_str = match String::from_utf8(body_bytes.to_vec()) {
@@ -1472,7 +1478,36 @@ mod tests {
         }
     }
 
+    /// BIP78 senders parse these bodies as JSON to read `errorCode`.
+    #[test]
+    fn v1_error_responses_are_valid_json() {
+        for (body, error_code) in [
+            (V1_REJECT_RES_JSON, "original-psbt-rejected"),
+            (V1_UNAVAILABLE_RES_JSON, "unavailable"),
+            (V1_VERSION_UNSUPPORTED_RES_JSON, "version-unsupported"),
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON {body:?}: {e}"));
+            assert_eq!(json["errorCode"], error_code);
+        }
+    }
+
     // Gateway response size
+
+    fn client_key_config<D: Db>(svc: &Service<D>) -> ohttp::KeyConfig {
+        let encoded_config = svc.ohttp.configs()[0].encode().expect("encode key config");
+        ohttp::KeyConfig::decode(&encoded_config).expect("decode key config")
+    }
+
+    /// The size payjoin's client pads a bhttp request to, so that the
+    /// encapsulated request is exactly `ENCAPSULATED_MESSAGE_BYTES`.
+    fn padded_bhttp_req_bytes<D: Db>(svc: &Service<D>) -> usize {
+        let (empty, _) = ohttp::ClientRequest::from_config(&client_key_config(svc))
+            .expect("client context")
+            .encapsulate(&[])
+            .expect("encapsulate request");
+        ENCAPSULATED_MESSAGE_BYTES - empty.len()
+    }
 
     /// Send a request through the OHTTP gateway the way payjoin's client
     /// does and return the status and content the client ends up with.
@@ -1482,35 +1517,26 @@ mod tests {
         path: &str,
         body: &[u8],
     ) -> (StatusCode, Vec<u8>) {
-        let mut message = bhttp::Message::request(
-            method.as_bytes().to_vec(),
-            b"https".to_vec(),
-            b"localhost".to_vec(),
-            path.as_bytes().to_vec(),
-        );
-        message.write_content(body);
-        let mut bhttp_req = Vec::new();
-        message.write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_req).expect("encode request");
-        through_gateway_bhttp(svc, bhttp_req).await
+        through_gateway_bhttp(svc, bhttp_request(method, path, &[], body)).await
     }
 
-    /// Encapsulate `bhttp_req`, send it to the OHTTP gateway, and return the
-    /// status and content of the encapsulated response. Fails the test if
-    /// the gateway answers without encapsulating, since every response to a
-    /// request it decapsulated must be encapsulated.
+    /// Pad `bhttp_req` as payjoin's client does, encapsulate it, send it to
+    /// the OHTTP gateway, and return the status and content of the
+    /// encapsulated response. Fails the test if the gateway answers without
+    /// encapsulating, since every response to a request it decapsulated
+    /// must be encapsulated.
     async fn through_gateway_bhttp<D: Db>(
         svc: &mut Service<D>,
         mut bhttp_req: Vec<u8>,
     ) -> (StatusCode, Vec<u8>) {
-        let encoded_config = svc.ohttp.configs()[0].encode().expect("encode key config");
-        let config = ohttp::KeyConfig::decode(&encoded_config).expect("decode key config");
-        if bhttp_req.len() < BHTTP_REQ_BYTES {
-            bhttp_req.resize(BHTTP_REQ_BYTES, 0);
-        }
-        let (encapsulated, client) = ohttp::ClientRequest::from_config(&config)
+        let padded_len = padded_bhttp_req_bytes(svc);
+        assert!(bhttp_req.len() <= padded_len, "request does not fit in one OHTTP message");
+        bhttp_req.resize(padded_len, 0);
+        let (encapsulated, client) = ohttp::ClientRequest::from_config(&client_key_config(svc))
             .expect("client context")
             .encapsulate(&bhttp_req)
             .expect("encapsulate request");
+        assert_eq!(encapsulated.len(), ENCAPSULATED_MESSAGE_BYTES);
 
         let req = Request::builder()
             .method(Method::POST)
@@ -1540,11 +1566,17 @@ mod tests {
         (status, message.content().to_vec())
     }
 
+    /// The largest payload a client can fit in one request is stored and
+    /// handed back intact.
     #[tokio::test]
     async fn largest_mailbox_payload_round_trips_through_gateway() {
         let mut svc = test_service(None).await;
         let path = format!("/{}", valid_short_id_path());
-        let payload = vec![0x42; MAX_MAILBOX_PAYLOAD_BYTES];
+        let padded_len = padded_bhttp_req_bytes(&svc);
+        let mut payload = vec![0x42; padded_len];
+        while bhttp_request("POST", &path, &[], &payload).len() > padded_len {
+            payload.pop();
+        }
 
         let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
         assert_eq!(status, StatusCode::OK);
@@ -1554,14 +1586,53 @@ mod tests {
         assert_eq!(content, payload);
     }
 
+    /// A client's request cannot carry a payload too large to hand back, so
+    /// this checks the handler behind the gateway directly.
     #[tokio::test]
     async fn mailbox_payload_too_large_to_return_is_rejected() {
-        let mut svc = test_service(None).await;
-        let path = format!("/{}", valid_short_id_path());
-        let payload = vec![0x42; MAX_MAILBOX_PAYLOAD_BYTES + 1];
+        let svc = test_service(None).await;
+        let id = valid_short_id_path();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://localhost/{id}"))
+            .body(full(vec![0x42; MAX_MAILBOX_PAYLOAD_BYTES + 1]))
+            .unwrap();
 
-        let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let res = svc.handle_decapsulated_request(req).await;
+        assert!(matches!(res, Err(HandlerError::PayloadTooLarge)));
+    }
+
+    /// A nested post-quantum request is larger than any other BIP77 request,
+    /// and one padded to its full size is read and answered, not refused as
+    /// too large.
+    #[tokio::test]
+    async fn full_size_nested_request_is_read() {
+        use payjoin_test_utils::rfc9458;
+        let (mut svc, classic_pk, pq_pk) = keyed_service().await;
+        let (inner_req, _) = rfc9458::encapsulate_request(
+            2,
+            rfc9458::KEM_ML_KEM_768,
+            &pq_pk,
+            &[1; 32],
+            &mailbox_get(),
+        );
+        let mut outer_bhttp = bhttp_request(
+            "POST",
+            OHTTP_GATEWAY_PATH,
+            &[("content-type", "message/ohttp-req")],
+            &inner_req,
+        );
+        let encapsulate = |bhttp: &[u8]| {
+            rfc9458::encapsulate_request(1, rfc9458::KEM_SECP256K1, &classic_pk, &[2; 32], bhttp)
+        };
+        let overhead = encapsulate(&[]).0.len();
+        outer_bhttp.resize(PQ_ENCAPSULATED_REQUEST_BYTES - overhead, 0);
+        let (request, secret) = encapsulate(&outer_bhttp);
+        assert_eq!(request.len(), PQ_ENCAPSULATED_REQUEST_BYTES);
+
+        let (status, response) = call_gateway(&mut svc, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer(&secret, &response), Answer::Nested(200));
     }
 
     /// A stored payload too large to encode, which `post_mailbox` never
@@ -1635,7 +1706,8 @@ mod tests {
     async fn malformed_bhttp_request_is_an_encapsulated_bad_request() {
         let mut svc = test_service(None).await;
 
-        let (status, _) = through_gateway_bhttp(&mut svc, vec![0xFF; BHTTP_REQ_BYTES]).await;
+        let padded_len = padded_bhttp_req_bytes(&svc);
+        let (status, _) = through_gateway_bhttp(&mut svc, vec![0xFF; padded_len]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 

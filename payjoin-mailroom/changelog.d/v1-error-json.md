@@ -1,0 +1,1 @@
+- Send the V1 `original-psbt-rejected` and `unavailable` errors as valid JSON. Their doubled braces kept senders from reading the error code (#2031)

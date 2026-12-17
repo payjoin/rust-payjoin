@@ -10,7 +10,7 @@ use crate::error::ForeignError;
 pub use crate::error::{ImplementationError, SerdeJsonError};
 use crate::ohttp::ClientResponse;
 use crate::request::Request;
-use crate::send::error::{SenderPersistedError, SenderReplayError};
+use crate::send::error::{SenderError, SenderPersistedError, SenderReplayError};
 use crate::uri::PjUri;
 use crate::validation::{validate_amount_sat, validate_fee_rate_sat_per_kwu};
 
@@ -335,6 +335,119 @@ impl InitialSendTransition {
     }
 }
 
+/// Fetches the post-quantum OHTTP key configurations of the directory named in a URI that offers
+/// BIP 77's post-quantum layer, the first of two steps that fetch the receiver's keys before a
+/// session exists.
+///
+/// Returned by [`PjUri::pq_config_fetch`]. [`PqConfigFetch::create_request`] asks the directory for
+/// its key configuration list, and [`PqConfigFetch::process_response`] returns the second step, a
+/// [`PqKeyFetch`].
+///
+/// Nothing of either step is persisted, so an interrupted fetch starts again here. The fetch needs
+/// no PSBT. Finish both steps before funding the Original PSBT, so that a fetch that fails leaves
+/// no coins reserved.
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PqConfigFetch(payjoin::send::v2::PqConfigFetch);
+
+impl From<payjoin::send::v2::PqConfigFetch> for PqConfigFetch {
+    fn from(value: payjoin::send::v2::PqConfigFetch) -> Self { Self(value) }
+}
+
+#[uniffi::export]
+impl PqConfigFetch {
+    /// Construct an OHTTP encapsulated request for the directory's key configuration list.
+    pub fn create_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestOhttpContext, CreateRequestError> {
+        let (req, ctx) = self.0.create_request(ohttp_relay)?;
+        Ok(RequestOhttpContext { request: req.into(), ohttp_ctx: Arc::new(ctx.into()) })
+    }
+
+    /// Process the directory's response to the request from [`PqConfigFetch::create_request`].
+    ///
+    /// Returns the step that fetches the receiver's keys. An error means the directory's answer is
+    /// unusable for now, including a list without a usable post-quantum configuration, so ask again
+    /// with the same [`PqConfigFetch`]. The [`DecapsulationError`] in it tells whether the relay
+    /// may have caused the failure. It is never a reason to pay the URI as classic BIP 77.
+    pub fn process_response(
+        &self,
+        response: &[u8],
+        ohttp_ctx: &ClientResponse,
+    ) -> Result<PqKeyFetch, SenderError> {
+        self.0
+            .process_response(response, ohttp_ctx.into())
+            .map(PqKeyFetch)
+            .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))
+    }
+}
+
+/// Fetches the receiver's key message, the second of two steps that fetch the receiver's keys
+/// before a session exists.
+///
+/// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] asks for the key
+/// message, and [`PqKeyFetch::process_response`] checks it against the URI. Repeat the step with
+/// the same [`PqKeyFetch`] until the key message is there.
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PqKeyFetch(payjoin::send::v2::PqKeyFetch);
+
+/// The receiver's post-quantum keys, checked against the URI they were fetched for.
+///
+/// Pass them to [`SenderBuilder::with_pq_keys`].
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PqKeys(payjoin::send::v2::PqKeys);
+
+/// The outcome of [`PqKeyFetch::process_response`].
+#[derive(uniffi::Enum)]
+pub enum PqKeyFetchStep {
+    /// The receiver's keys match the URI. Pass them to [`SenderBuilder::with_pq_keys`].
+    Ready { inner: Arc<PqKeys> },
+    /// The key mailbox is empty, because the receiver hasn't stored its key message yet. Wait,
+    /// then ask again with the same [`PqKeyFetch`]. The directory usually holds a request while
+    /// the mailbox is empty, but answers at once when it cannot.
+    MailboxEmpty,
+    /// The directory's answer is unusable for now. Ask again with the same [`PqKeyFetch`].
+    Retry { inner: Arc<DecapsulationError> },
+    /// The receiver's keys match the URI but name a suite this library doesn't implement. Only
+    /// the receiver could have chosen that suite, so a session built without keys may pay the URI
+    /// as classic BIP 77.
+    UnsupportedSuite,
+}
+
+#[uniffi::export]
+impl PqKeyFetch {
+    /// Construct an OHTTP encapsulated request for the receiver's key message.
+    pub fn create_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestOhttpContext, CreateRequestError> {
+        let (req, ctx) = self.0.create_request(ohttp_relay)?;
+        Ok(RequestOhttpContext { request: req.into(), ohttp_ctx: Arc::new(ctx.into()) })
+    }
+
+    /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
+    ///
+    /// An error is fatal: the key message is malformed, doesn't match the URI, or names a
+    /// supported OHTTP key configuration the directory doesn't list.
+    pub fn process_response(
+        &self,
+        response: &[u8],
+        ohttp_ctx: &ClientResponse,
+    ) -> Result<PqKeyFetchStep, SenderError> {
+        use payjoin::send::v2::PqKeyFetchStep as Step;
+        let step = self
+            .0
+            .process_response(response, ohttp_ctx.into())
+            .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))?;
+        Ok(match step {
+            Step::Ready(keys) => PqKeyFetchStep::Ready { inner: Arc::new(PqKeys(keys)) },
+            Step::MailboxEmpty => PqKeyFetchStep::MailboxEmpty,
+            Step::Retry(e) => PqKeyFetchStep::Retry { inner: Arc::new(e.into()) },
+            Step::UnsupportedSuite => PqKeyFetchStep::UnsupportedSuite,
+        })
+    }
+}
+
 /// Builder for sender-side payjoin parameters
 ///
 /// These parameters define how client wants to handle Payjoin.
@@ -371,6 +484,16 @@ impl SenderBuilder {
             _ => return Err(SenderInputError::UnsupportedPjVersion),
         };
         Ok(builder.into())
+    }
+
+    /// Use BIP 77's post-quantum layer in the session, with the receiver's keys from
+    /// [`PqKeyFetch::process_response`].
+    ///
+    /// Fails if the keys were fetched for another receiver's URI.
+    pub fn with_pq_keys(&self, keys: &PqKeys) -> Result<Self, SenderInputError> {
+        self.0.clone().with_pq_keys(keys.0.clone()).map(Into::into).map_err(
+            |e: payjoin::send::BuildSenderError| SenderInputError::Build(Arc::new(e.into())),
+        )
     }
 
     /// Disable output substitution even if the receiver didn't.

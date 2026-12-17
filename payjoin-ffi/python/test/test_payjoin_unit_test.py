@@ -68,6 +68,36 @@ UNRELATED_TX = bytes.fromhex(
 )
 
 
+OHTTP_KEYS = bytes.fromhex(
+    "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003"
+)
+
+# A directory's ML-KEM-768 key configuration.
+PQ_CONFIG = bytes.fromhex("010041") + bytes(1184) + bytes.fromhex("000400010003")
+
+
+class TestPostQuantum(unittest.TestCase):
+    def receiver_builder(self) -> payjoin.ReceiverBuilder:
+        return payjoin.ReceiverBuilder(
+            "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+            "https://example.com",
+            payjoin.OhttpKeys.decode(OHTTP_KEYS),
+        )
+
+    def test_pq_ohttp_keys_round_trip(self):
+        self.assertEqual(payjoin.PqOhttpKeys.decode(PQ_CONFIG).encode(), PQ_CONFIG)
+
+    def test_retry_carries_the_error(self):
+        pq_ohttp_keys = payjoin.PqOhttpKeys.decode(PQ_CONFIG)
+        pq_builder = self.receiver_builder().with_post_quantum(pq_ohttp_keys)
+        request = pq_builder.create_key_request("https://example.com")
+        step = pq_builder.process_key_response(bytes(1), request.client_response)
+        self.assertTrue(step.is_RETRY())
+        self.assertTrue(step.inner.is_ohttp_decapsulation_failure())
+        # The builder is still there to ask again.
+        pq_builder.create_key_request("https://example.com")
+
+
 class TestClassifyReceiverTx(unittest.TestCase):
     def test_classify_receiver_tx_without_fallback(self):
         # A session that has not received the original has nothing to compare

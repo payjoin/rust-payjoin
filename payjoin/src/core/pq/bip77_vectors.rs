@@ -856,8 +856,8 @@ fn negative_vectors(
         ("config_list_unknown_kem_entry", config_list(&[&unknown_kem, config]), "pq"),
         ("config_list_short_unknown_kem_entry", config_list(&[&[1, 0xff, 0xf0], config]), "no_pq"),
     ] {
-        let offered = crate::ohttp::PqOhttpKeys::from_config_list(&list);
-        assert_eq!(offered.is_some(), expected == "pq", "{name}");
+        let offered = crate::ohttp::PqOhttpKeys::all_from_config_list(&list);
+        assert_eq!(!offered.is_empty(), expected == "pq", "{name}");
         cases.push(json!({"name": name, "kind": "config_list", "config_list": hex(&list),
             "expected": expected}));
     }
@@ -882,9 +882,9 @@ fn negative_vectors(
             "no_pq",
         ),
     ] {
-        let offered = crate::ohttp::PqOhttpKeys::from_config_list(&list);
-        assert_eq!(offered.is_some(), expected == "pq", "{name}");
-        if let Some(keys) = offered {
+        let offered = crate::ohttp::PqOhttpKeys::all_from_config_list(&list);
+        assert_eq!(!offered.is_empty(), expected == "pq", "{name}");
+        for keys in offered {
             assert!(keys.key_config().is_ok(), "{name}");
         }
         cases.push(json!({"name": name, "kind": "config_list", "config_list": hex(&list),

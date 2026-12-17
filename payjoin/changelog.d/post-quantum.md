@@ -36,3 +36,4 @@
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
   nested post-quantum OHTTP request and response.
+- Session logs saved by payjoin 1.3.0 still replay.

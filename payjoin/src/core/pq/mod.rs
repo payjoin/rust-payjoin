@@ -335,6 +335,9 @@ impl fmt::Debug for ReplySecret {
 
 impl ReplySecret {
     fn psk(&self) -> PskBundle<'_> { PskBundle { psk: &self.0, psk_id: EXPORT_INNER_B } }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes(secret: [u8; SECRET_BYTES]) -> Self { Self(secret) }
 }
 
 /// The plaintext of a post-quantum Message A, `u16be(len(psbt)) || psbt || query`, where `psbt`

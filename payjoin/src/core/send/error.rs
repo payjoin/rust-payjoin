@@ -31,6 +31,8 @@ pub(crate) enum InternalBuildSenderError {
     AddressType(crate::psbt::AddressTypeError),
     #[cfg(feature = "v2")]
     PqKeysMismatch,
+    #[cfg(feature = "v2")]
+    PqMessageA(crate::hpke::HpkeError),
 }
 
 impl From<InternalBuildSenderError> for BuildSenderError {
@@ -64,6 +66,8 @@ impl fmt::Display for BuildSenderError {
             InputWeight(e) => write!(f, "can not determine expected input weight: {e}"),
             #[cfg(feature = "v2")]
             PqKeysMismatch => write!(f, "the post-quantum keys were checked against the receiver key of another URI"),
+            #[cfg(feature = "v2")]
+            PqMessageA(e) => write!(f, "can not build the post-quantum Message A: {e}"),
         }
     }
 }
@@ -89,6 +93,8 @@ impl std::error::Error for BuildSenderError {
             InputWeight(error) => Some(error),
             #[cfg(feature = "v2")]
             PqKeysMismatch => None,
+            #[cfg(feature = "v2")]
+            PqMessageA(error) => Some(error),
         }
     }
 }

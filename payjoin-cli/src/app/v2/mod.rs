@@ -1091,9 +1091,9 @@ impl App {
     }
 
     /// Fetch the post-quantum keys of a receiver from its directory: first the
-    /// directory's post-quantum OHTTP key configurations, then the key message
-    /// until the receiver has stored it. The configurations are held only
-    /// here, so another run fetches them again.
+    /// directory's post-quantum OHTTP key configurations, then the key message,
+    /// which the receiver stores before its URI exists. The configurations are
+    /// held only here, so another run fetches them again.
     ///
     /// An error means nothing was sent to the receiver. It never falls back to
     /// classic BIP 77, since that would let a relay or the directory decide
@@ -1103,28 +1103,24 @@ impl App {
             anyhow!("Could not fetch the receiver's post-quantum keys: {reason}. Nothing was sent.")
         };
         let expired = || failed("the Payjoin URI has expired".to_owned());
-        let mut fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
+        let fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
             RelayOutcome::Done(fetch) => fetch,
             RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
             RelayOutcome::Expired => return Err(expired()),
-            RelayOutcome::Failed(never) => match never {},
+            RelayOutcome::Failed(e) => return Err(failed(e.to_string())),
         };
-        loop {
-            fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
-                RelayOutcome::Done(OptionalTransitionOutcome::Progress(keys)) => {
-                    println!("{}", match &keys {
-                        ReceiverKeys::PostQuantum(_) => "Fetched the receiver's post-quantum keys.",
-                        ReceiverKeys::Classic =>
-                            "The receiver's post-quantum keys use an unsupported suite. Continuing without them.",
-                    });
-                    return Ok(keys);
-                }
-                RelayOutcome::Done(OptionalTransitionOutcome::Stasis(current_state)) =>
-                    current_state,
-                RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
-                RelayOutcome::Expired => return Err(expired()),
-                RelayOutcome::Failed(e) => return Err(failed(e.to_string())),
-            };
+        match self.mailroom_manager.post_via_relay(fetch, &()).await? {
+            RelayOutcome::Done(keys) => {
+                println!("{}", match &keys {
+                    ReceiverKeys::PostQuantum(_) => "Fetched the receiver's post-quantum keys.",
+                    ReceiverKeys::Classic =>
+                        "The receiver's post-quantum keys use an unsupported suite. Continuing without them.",
+                });
+                Ok(keys)
+            }
+            RelayOutcome::Transient(_, reason) => Err(failed(reason)),
+            RelayOutcome::Expired => Err(expired()),
+            RelayOutcome::Failed(e) => Err(failed(e.to_string())),
         }
     }
 

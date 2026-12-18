@@ -425,7 +425,13 @@ pub(super) mod test {
             (NestedAnswer::Inner(404, &[]), UnexpectedStatusCode(StatusCode::NOT_FOUND)),
             (NestedAnswer::Inner(400, &[]), UnexpectedStatusCode(StatusCode::BAD_REQUEST)),
             (NestedAnswer::Refused(403), NestedRequestRefused(StatusCode::FORBIDDEN)),
-            (NestedAnswer::RawInner(&unreadable), InvalidInnerResponse(Box::new(InvalidSize(8)))),
+            (
+                NestedAnswer::RawInner(&unreadable),
+                InvalidInnerResponse(Box::new(InvalidSize {
+                    size: 8,
+                    expected: crate::directory::ENCAPSULATED_MESSAGE_BYTES,
+                })),
+            ),
         ] {
             let expected =
                 DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(expected))

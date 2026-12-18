@@ -48,7 +48,7 @@ use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
-use crate::pq::{ReplySecret, SeededRng};
+use crate::pq::ReplySecret;
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -166,7 +166,7 @@ impl SenderBuilder {
     ) -> Result<NextStateTransition<SessionEvent, Sender<WithReplyKey>>, BuildSenderError> {
         let psbt_ctx =
             self.psbt_ctx_builder.build_recommended(min_fee_rate, self.output_substitution)?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys))
+        Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys)
     }
 
     /// Offer the receiver contribution to pay for his input.
@@ -199,7 +199,7 @@ impl SenderBuilder {
             clamp_fee_contribution,
             self.output_substitution,
         )?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys))
+        Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys)
     }
 
     /// Perform Payjoin without incentivizing the payee to cooperate.
@@ -216,7 +216,7 @@ impl SenderBuilder {
         let psbt_ctx = self
             .psbt_ctx_builder
             .build_non_incentivizing(min_fee_rate, self.output_substitution)?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys))
+        Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq_keys)
     }
 
     /// Helper function that takes a V1 sender build result and wraps it in a V2 Sender,
@@ -225,12 +225,13 @@ impl SenderBuilder {
         pj_param: PjParam,
         psbt_ctx: PsbtContext,
         pq_keys: Option<PqKeys>,
-    ) -> NextStateTransition<SessionEvent, Sender<WithReplyKey>> {
-        let sender = Sender::new(pj_param, psbt_ctx, pq_keys.map(SenderPq::new));
-        NextStateTransition::success(
+    ) -> Result<NextStateTransition<SessionEvent, Sender<WithReplyKey>>, BuildSenderError> {
+        let sender = Sender::new(pj_param, psbt_ctx, pq_keys)
+            .map_err(InternalBuildSenderError::PqMessageA)?;
+        Ok(NextStateTransition::success(
             SessionEvent::Created(Box::new(sender.session_context.clone())),
             sender,
-        )
+        ))
     }
 }
 
@@ -311,7 +312,7 @@ fn full_relay_url(
 
 /// The receiver's post-quantum keys, as checked against the URI's receiver key: its ML-KEM-768
 /// encapsulation key and the directory's post-quantum OHTTP key configuration, with the seed of
-/// this sender's ML-KEM encapsulation to that key.
+/// this sender's ML-KEM encapsulation to that key and the reply secret that Message A exports.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SenderPq {
     ek: Vec<u8>,
@@ -320,47 +321,55 @@ pub(crate) struct SenderPq {
     /// secp256k1 secret: whoever recovers such a secret could then recompute the ML-KEM shared
     /// secret and open the post-quantum layer.
     encapsulation_seed: [u8; 32],
+    /// The PSK of every reply to this session's Message A. It is computed from Message A when the
+    /// session is created and stored, so opening a reply never depends on rebuilding Message A.
+    reply_secret: ReplySecret,
 }
 
 impl SenderPq {
-    /// The state of a new session to the holder of `keys`, with a fresh encapsulation seed.
-    fn new(keys: PqKeys) -> Self {
+    /// The state of a new session to the holder of `keys`, with a fresh encapsulation seed, for
+    /// the Message A that carries `body` and `reply_pk`.
+    fn new(
+        keys: PqKeys,
+        body: Vec<u8>,
+        reply_pk: &crate::HpkePublicKey,
+        receiver_pk: &crate::HpkePublicKey,
+    ) -> Result<Self, crate::hpke::HpkeError> {
         use hpke::rand_core::RngCore;
 
         let mut encapsulation_seed = [0; 32];
         hpke::rand_core::OsRng.fill_bytes(&mut encapsulation_seed);
-        Self { ek: keys.ek, ohttp_keys: keys.ohttp_keys, encapsulation_seed }
+        let (_, reply_secret) =
+            seeded_message_a(&keys.ek, encapsulation_seed, body, reply_pk, receiver_pk)?;
+        Ok(Self { ek: keys.ek, ohttp_keys: keys.ohttp_keys, encapsulation_seed, reply_secret })
     }
 
     /// Message A, whose inner layer is the same on every call so that any copy the receiver
-    /// reads matches [`SenderPq::reply_secret`].
+    /// reads exports [`SenderPq::reply_secret`].
     fn encrypt_message_a(
         &self,
         body: Vec<u8>,
         reply_pk: &crate::HpkePublicKey,
         receiver_pk: &crate::HpkePublicKey,
     ) -> Result<(Vec<u8>, ReplySecret), crate::hpke::HpkeError> {
-        crate::pq::encrypt_message_a(
-            body,
-            reply_pk,
-            receiver_pk,
-            &self.ek,
-            &mut hpke::rand_core::OsRng,
-            &mut SeededRng::new(self.encapsulation_seed),
-        )
-    }
-
-    fn reply_secret(
-        &self,
-        reply_pk: &crate::HpkePublicKey,
-        receiver_pk: &crate::HpkePublicKey,
-    ) -> Result<ReplySecret, crate::hpke::HpkeError> {
-        self.encrypt_message_a(Vec::new(), reply_pk, receiver_pk).map(|(_, secret)| secret)
+        seeded_message_a(&self.ek, self.encapsulation_seed, body, reply_pk, receiver_pk)
     }
 }
 
+/// A post-quantum Message A whose ML-KEM encapsulation randomness comes from `seed`, `body` and
+/// `reply_pk`.
+fn seeded_message_a(
+    ek: &[u8],
+    seed: [u8; 32],
+    body: Vec<u8>,
+    reply_pk: &crate::HpkePublicKey,
+    receiver_pk: &crate::HpkePublicKey,
+) -> Result<(Vec<u8>, ReplySecret), crate::hpke::HpkeError> {
+    crate::pq::encrypt_message_a(body, reply_pk, receiver_pk, ek, seed, &mut hpke::rand_core::OsRng)
+}
+
 /// Leaves out the encapsulation seed, which opens the post-quantum layer of this session's
-/// Message A to whoever reads it.
+/// Message A to whoever reads it, and the reply secret.
 impl std::fmt::Debug for SenderPq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SenderPq").field("ohttp_keys", &self.ohttp_keys).finish_non_exhaustive()
@@ -480,16 +489,25 @@ pub struct WithReplyKey;
 /// the response to [`Sender<WithReplyKey>::process_response`] to advance to
 /// [`Sender<PollingForProposal>`].
 impl Sender<WithReplyKey> {
-    fn new(pj_param: PjParam, psbt_ctx: PsbtContext, pq: Option<SenderPq>) -> Self {
-        Sender {
+    fn new(
+        pj_param: PjParam,
+        psbt_ctx: PsbtContext,
+        pq_keys: Option<PqKeys>,
+    ) -> Result<Self, crate::hpke::HpkeError> {
+        let HpkeKeyPair(reply_key, reply_pk) = HpkeKeyPair::gen_keypair();
+        let pq = match pq_keys {
+            Some(keys) => Some(SenderPq::new(
+                keys,
+                pq_message_a_body(&psbt_ctx)?,
+                &reply_pk,
+                pj_param.receiver_pubkey(),
+            )?),
+            None => None,
+        };
+        Ok(Sender {
             state: WithReplyKey,
-            session_context: SessionContext {
-                pj_param,
-                psbt_ctx,
-                reply_key: HpkeKeyPair::gen_keypair().0,
-                pq,
-            },
-        }
+            session_context: SessionContext { pj_param, psbt_ctx, reply_key, pq },
+        })
     }
 
     /// Construct serialized Request and Context from a Payjoin Proposal.
@@ -512,25 +530,19 @@ impl Sender<WithReplyKey> {
             .into());
         }
 
-        let mut sanitized_psbt = self.session_context.psbt_ctx.original_psbt.clone();
-        clear_unneeded_fields(&mut sanitized_psbt);
         let psbt_ctx = &self.session_context.psbt_ctx;
         let body = match &self.session_context.pq {
-            Some(_) => crate::pq::message_a_body(
-                &sanitized_psbt.serialize(),
-                &v2_query_params(
+            Some(_) => pq_message_a_body(psbt_ctx).map_err(InternalCreateRequestError::Hpke)?,
+            None => {
+                let mut sanitized_psbt = psbt_ctx.original_psbt.clone();
+                clear_unneeded_fields(&mut sanitized_psbt);
+                serialize_v2_body(
+                    &sanitized_psbt,
                     psbt_ctx.output_substitution,
                     psbt_ctx.fee_contribution,
                     psbt_ctx.min_fee_rate,
-                ),
-            )
-            .map_err(InternalCreateRequestError::Hpke)?,
-            None => serialize_v2_body(
-                &sanitized_psbt,
-                psbt_ctx.output_substitution,
-                psbt_ctx.fee_contribution,
-                psbt_ctx.min_fee_rate,
-            )?,
+                )?
+            }
         };
         let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
         Ok((request, ohttp_ctx))
@@ -605,6 +617,21 @@ pub(crate) fn extract_request(
     Ok((request, ohttp_ctx))
 }
 
+/// The body of a post-quantum Message A: the Original PSBT, cleared of the fields the receiver
+/// doesn't need, in binary form, followed by the query string.
+fn pq_message_a_body(psbt_ctx: &PsbtContext) -> Result<Vec<u8>, crate::hpke::HpkeError> {
+    let mut sanitized_psbt = psbt_ctx.original_psbt.clone();
+    clear_unneeded_fields(&mut sanitized_psbt);
+    crate::pq::message_a_body(
+        &sanitized_psbt.serialize(),
+        &v2_query_params(
+            psbt_ctx.output_substitution,
+            psbt_ctx.fee_contribution,
+            psbt_ctx.min_fee_rate,
+        ),
+    )
+}
+
 pub(crate) fn serialize_v2_body(
     psbt: &Psbt,
     output_substitution: OutputSubstitution,
@@ -677,17 +704,23 @@ impl Sender<PollingForProposal> {
         let encapsulation = self.session_context.encapsulation();
         let body = match &self.session_context.pq {
             // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
-            // poll looks like any other request, and its randomness must not come from the
-            // session seed, which would reuse the inner key and nonce for a different plaintext.
-            Some(pq) => crate::pq::encrypt_message_a(
-                Vec::new(),
-                &reply_pk,
-                receiver_pk,
-                &pq.ek,
-                &mut hpke::rand_core::OsRng,
-                &mut hpke::rand_core::OsRng,
-            )
-            .map(|(message_a, _)| message_a),
+            // poll looks like any other request, and its randomness comes from a fresh seed, not
+            // the session seed.
+            Some(pq) => {
+                use hpke::rand_core::RngCore;
+
+                let mut seed = [0; 32];
+                hpke::rand_core::OsRng.fill_bytes(&mut seed);
+                crate::pq::encrypt_message_a(
+                    Vec::new(),
+                    &reply_pk,
+                    receiver_pk,
+                    &pq.ek,
+                    seed,
+                    &mut hpke::rand_core::OsRng,
+                )
+                .map(|(message_a, _)| message_a)
+            }
             None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
         }
         .map_err(InternalCreateRequestError::Hpke)?;
@@ -745,9 +778,7 @@ impl Sender<PollingForProposal> {
         let reply_sk = &self.session_context.reply_key;
         let decrypted = match &self.session_context.pq {
             Some(pq) =>
-                pq.reply_secret(&HpkeKeyPair::from_secret_key(reply_sk).1, &receiver_pk).and_then(
-                    |secret| crate::pq::decrypt_message_b(&body, &secret, &receiver_pk, reply_sk),
-                ),
+                crate::pq::decrypt_message_b(&body, &pq.reply_secret, &receiver_pk, reply_sk),
             None => decrypt_message_b(&body, receiver_pk, reply_sk),
         };
         let body = match decrypted {
@@ -1157,17 +1188,44 @@ mod test {
         Ok(())
     }
 
-    /// Each session draws its own encapsulation seed, even for the same keys.
+    /// Each session draws its own encapsulation seed, even for the same keys and Message A.
     #[test]
-    fn each_session_draws_a_fresh_seed() {
+    fn each_session_draws_a_fresh_seed() -> Result<(), BoxError> {
+        let receiver_pk = HpkeKeyPair::gen_keypair().1;
+        let reply_pk = HpkeKeyPair::gen_keypair().1;
         let keys = PqKeys {
-            receiver_key: HpkeKeyPair::gen_keypair().1,
-            ek: vec![0; crate::pq::EK_BYTES],
+            receiver_key: receiver_pk.clone(),
+            ek: crate::pq::MlKemSecretKey::generate().encapsulation_key().to_vec(),
             ohttp_keys: crate::ohttp::test::nested_gateway().2,
         };
-        let first = SenderPq::new(keys.clone()).encapsulation_seed;
-        assert_ne!(first, [0; 32]);
-        assert_ne!(first, SenderPq::new(keys).encapsulation_seed);
+        let new = || SenderPq::new(keys.clone(), b"body".to_vec(), &reply_pk, &receiver_pk);
+        let (first, second) = (new()?, new()?);
+        assert_ne!(first.encapsulation_seed, [0; 32]);
+        assert_ne!(first.encapsulation_seed, second.encapsulation_seed);
+        assert_ne!(first.reply_secret, second.reply_secret);
+        Ok(())
+    }
+
+    /// The reply secret stored when the session is created is the one that the posted
+    /// Message A exports, and the Created event persists it.
+    #[test]
+    fn session_stores_the_reply_secret_of_its_message_a() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, nested_gateway, NestedAnswer};
+
+        let (gateway, _, _) = nested_gateway();
+        let persister = InMemoryPersister::default();
+        let (sender, receiver, mlkem_key) = pq_sender(&persister)?;
+        let stored = sender.session_context.pq.as_ref().expect("post-quantum").reply_secret.clone();
+        for _ in 0..2 {
+            let (request, _) = sender.create_v2_post_request(EXAMPLE_URL)?;
+            let (post, _) = answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
+            let (_, _, secret) =
+                crate::pq::decrypt_message_a(post.content(), &receiver.0, &mlkem_key)?;
+            assert_eq!(secret.as_ref(), Some(&stored));
+        }
+        let (replayed, _) = replay_event_log(&persister)?;
+        assert_eq!(replayed, SendSession::WithReplyKey(sender));
+        Ok(())
     }
 
     /// A sender that doesn't pass keys pays a URI that offers the post-quantum layer as classic
@@ -1238,7 +1296,8 @@ mod test {
     }
 
     /// `Debug` shows the OHTTP key configuration and nothing of the encapsulation seed, which
-    /// opens the post-quantum layer of the session's Message A.
+    /// opens the post-quantum layer of the session's Message A, or of the reply secret, which
+    /// has the same bytes here.
     #[test]
     fn sender_pq_debug_leaves_out_the_seed() {
         use bitcoin::hex::DisplayHex;
@@ -1250,6 +1309,7 @@ mod test {
             ek: vec![0; crate::pq::EK_BYTES],
             ohttp_keys: ohttp_keys.clone(),
             encapsulation_seed: seed,
+            reply_secret: crate::pq::ReplySecret::from_bytes([0xa5; 32]),
         };
         for debug in [format!("{keys:?}"), format!("{keys:#?}")].map(compact) {
             let shown = [format!("{ohttp_keys:?}"), format!("{ohttp_keys:#?}")];

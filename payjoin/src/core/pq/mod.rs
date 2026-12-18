@@ -201,6 +201,11 @@ pub(crate) fn open_key_message(
     if tweaked.as_ref() != Some(receiver_key) {
         return Err(KeyMessageError::TweakMismatch);
     }
+    // The tweak covers only the preimage, so require the zero padding that
+    // `seal_key_message` writes and keep the key message encoding canonical.
+    if fields.iter().any(|&b| b != 0) {
+        return Err(KeyMessageError::Padding);
+    }
 
     if kem_id != KEM_ML_KEM_768 {
         return Ok(None);
@@ -259,7 +264,7 @@ const MAX_PQ_CONFIG_BYTES: usize = KEY_MESSAGE_PLAINTEXT_BYTES
 /// offers HKDF-SHA256 with ChaCha20Poly1305 and is short enough to fit a key message.
 pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
     if config.len() > MAX_PQ_CONFIG_BYTES {
-        return Err(KeyMessageError::FieldLength);
+        return Err(KeyMessageError::ConfigLength(config.len()));
     }
     // key_id(1) || kem_id(2) || public key(1184) || u16be(suites length) || suites
     let kem_id = config.get(1..CONFIG_HEADER_BYTES).ok_or(KeyMessageError::Config)?;
@@ -335,6 +340,9 @@ impl fmt::Debug for ReplySecret {
 
 impl ReplySecret {
     fn psk(&self) -> PskBundle<'_> { PskBundle { psk: &self.0, psk_id: EXPORT_INNER_B } }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes(secret: [u8; SECRET_BYTES]) -> Self { Self(secret) }
 }
 
 /// The plaintext of a post-quantum Message A, `u16be(len(psbt)) || psbt || query`, where `psbt`
@@ -361,9 +369,30 @@ pub(crate) fn split_message_a_body(body: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((psbt, &rest[..query_len]))
 }
 
-/// Encrypt a post-quantum Message A. `inner_rng` supplies the ML-KEM encapsulation randomness
-/// and `outer_rng` the secp256k1 ephemeral key.
-pub(crate) fn encrypt_message_a<R1, R2>(
+/// Encrypt a post-quantum Message A. The ML-KEM encapsulation randomness comes from a
+/// [`SeededRng`] over `inner_seed`, `reply_pk` and `body`, and `outer_rng` supplies the
+/// secp256k1 ephemeral key.
+///
+/// A sender stores `inner_seed` with the session, so a resumed or retried request produces the
+/// same inner ciphertext and reply secret, and the reply still opens whichever copy the receiver
+/// read. That holds only if `body` and `reply_pk` are byte for byte the ones first sent, so a
+/// sender has to store the body or rebuild it deterministically. Any other body or reply key
+/// gives a new reply secret.
+pub(crate) fn encrypt_message_a<R: CryptoRng + RngCore>(
+    body: Vec<u8>,
+    reply_pk: &HpkePublicKey,
+    receiver_pk: &HpkePublicKey,
+    ek: &[u8],
+    inner_seed: [u8; 32],
+    outer_rng: &mut R,
+) -> Result<(Vec<u8>, ReplySecret), HpkeError> {
+    let mut inner_rng = SeededRng::new(inner_seed, reply_pk, &body);
+    encrypt_message_a_with_rng(body, reply_pk, receiver_pk, ek, outer_rng, &mut inner_rng)
+}
+
+/// [`encrypt_message_a`] with the ML-KEM encapsulation randomness drawn from `inner_rng`, which
+/// the vectors use to fix it.
+fn encrypt_message_a_with_rng<R1, R2>(
     mut body: Vec<u8>,
     reply_pk: &HpkePublicKey,
     receiver_pk: &HpkePublicKey,
@@ -450,22 +479,27 @@ pub(crate) fn decrypt_message_b(
     open_auth_psk(message_b, receiver_pk, reply_sk, INFO_B_PQ, reply_secret.psk())
 }
 
-/// A deterministic RNG over a 32-byte seed: block `i` is `SHA256(seed || u64be(i))`.
+/// A deterministic RNG over a 32-byte seed and the Message A it encrypts: block `i` is
+/// `SHA256(key || u64be(i))` with `key = SHA256(seed || reply_pk || body)`.
 ///
-/// A sender draws the ML-KEM randomness of its Message A from a seed stored with the session,
-/// so a resumed or retried request produces the same inner ciphertext and the reply key still
-/// matches whichever copy the receiver read. The plaintext is the same each time, so equal
-/// ciphertexts reveal nothing.
-pub(crate) struct SeededRng {
-    seed: [u8; 32],
+/// [`encrypt_message_a`] builds it from the reply key and body it encrypts. A seed reused for a
+/// different Message A therefore gives a different ML-KEM ciphertext and never encrypts two
+/// plaintexts under one inner key and nonce.
+struct SeededRng {
+    key: [u8; 32],
     counter: u64,
     block: [u8; 32],
     used: usize,
 }
 
 impl SeededRng {
-    pub(crate) fn new(seed: [u8; 32]) -> Self {
-        Self { seed, counter: 0, block: [0u8; 32], used: 32 }
+    fn new(seed: [u8; 32], reply_pk: &HpkePublicKey, body: &[u8]) -> Self {
+        let mut engine = sha256::Hash::engine();
+        engine.input(&seed);
+        engine.input(&reply_pk.to_compressed_bytes());
+        engine.input(body);
+        let key = sha256::Hash::from_engine(engine).to_byte_array();
+        Self { key, counter: 0, block: [0u8; 32], used: 32 }
     }
 }
 
@@ -486,7 +520,7 @@ impl RngCore for SeededRng {
         for byte in dest {
             if self.used == self.block.len() {
                 let mut engine = sha256::Hash::engine();
-                engine.input(&self.seed);
+                engine.input(&self.key);
                 engine.input(&self.counter.to_be_bytes());
                 self.block = sha256::Hash::from_engine(engine).to_byte_array();
                 self.counter += 1;
@@ -552,12 +586,16 @@ pub(crate) enum KeyMessageError {
     Length(usize),
     /// The key message does not decrypt under the key derived from the receiver key.
     Decryption,
-    /// A length field overruns the key message, or a configuration is too long to fit one.
+    /// A length field overruns the key message.
     FieldLength,
     /// The internal key and the keys do not tweak to the URI's receiver key.
     TweakMismatch,
+    /// The key message plaintext after the preimage is not all zeros.
+    Padding,
     /// The encapsulation key fails the FIPS 203 encapsulation key check.
     InvalidEncapsulationKey,
+    /// The configuration is too long to fit a key message.
+    ConfigLength(usize),
     /// The ML-KEM-768 configuration is malformed, lists a suite the OHTTP client does not know,
     /// or lacks HKDF-SHA256 with ChaCha20Poly1305.
     Config,
@@ -573,7 +611,12 @@ impl fmt::Display for KeyMessageError {
             Decryption => write!(f, "key message does not decrypt under the URI's receiver key"),
             FieldLength => write!(f, "key message field overruns the message"),
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
+            Padding => write!(f, "key message padding is not zero"),
             InvalidEncapsulationKey => write!(f, "invalid ML-KEM-768 encapsulation key"),
+            ConfigLength(len) => write!(
+                f,
+                "key configuration is {len} bytes, more than the {MAX_PQ_CONFIG_BYTES} a key message holds"
+            ),
             Config => write!(
                 f,
                 "key configuration is not ML-KEM-768 with HKDF-SHA256 and ChaCha20Poly1305"
@@ -669,10 +712,13 @@ mod tests {
 
         let mut too_long = longest;
         too_long.push(0);
-        assert_eq!(validate_pq_config(&too_long), Err(KeyMessageError::FieldLength));
+        assert_eq!(
+            validate_pq_config(&too_long),
+            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 1))
+        );
         assert_eq!(
             validate_pq_config(&config_with_suites(1186)),
-            Err(KeyMessageError::FieldLength)
+            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 4))
         );
     }
 
@@ -693,6 +739,37 @@ mod tests {
         for suites in [1, 2, 1185] {
             let keys = PqOhttpKeys::decode(&config_with_suites(suites)).unwrap();
             assert!(keys.key_config().is_ok(), "{suites}");
+        }
+    }
+
+    /// A receiver that offered the post-quantum layer still opens a classic Message A, from a
+    /// sender that does not implement it, and gets no reply secret.
+    #[test]
+    fn decrypt_message_a_accepts_classic() {
+        let receiver = HpkeKeyPair::gen_keypair();
+        let reply = HpkeKeyPair::gen_keypair();
+        let mlkem_key = MlKemSecretKey::from_seed([3; MLKEM_SEED_BYTES]);
+        let body = b"classic body".to_vec();
+        let message_a =
+            crate::hpke::encrypt_message_a(body.clone(), reply.public_key(), receiver.public_key())
+                .unwrap();
+        let (opened, reply_pk, secret) =
+            decrypt_message_a(&message_a, receiver.secret_key(), &mlkem_key).unwrap();
+        assert_eq!(&opened[..body.len()], &body[..]);
+        assert_eq!(&reply_pk, reply.public_key());
+        assert_eq!(secret, None);
+    }
+
+    /// A stored ML-KEM key deserializes to the same seed, and a seed of any other length is
+    /// refused.
+    #[test]
+    fn mlkem_secret_key_serde() {
+        let key = MlKemSecretKey::from_seed(std::array::from_fn(|i| i as u8));
+        let json = serde_json::to_string(&key).unwrap();
+        assert_eq!(serde_json::from_str::<MlKemSecretKey>(&json).unwrap(), key);
+        for len in [0, MLKEM_SEED_BYTES - 1, MLKEM_SEED_BYTES + 1] {
+            let json = serde_json::to_string(&vec![0u8; len]).unwrap();
+            assert!(serde_json::from_str::<MlKemSecretKey>(&json).is_err(), "{len}");
         }
     }
 }

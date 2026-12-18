@@ -1280,7 +1280,7 @@ mod tests {
     /// The history of a session that offers the post-quantum layer has the URI its receiver has.
     #[test]
     fn test_session_history_pq_uri() {
-        let (_, _, session_context) = crate::receive::v2::test::pq_session();
+        let (_, session_context) = crate::receive::v2::test::pq_session();
         let expected =
             crate::receive::v2::pj_uri(&session_context, OutputSubstitution::Disabled).to_string();
         assert!(expected.contains("-PQ1"), "{expected}");

@@ -354,14 +354,8 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         builder = ReceiverBuilder(
             address=address, directory=directory, ohttp_keys=ohttp_keys
         )
-        request: RequestResponse = builder.create_pq_config_request(ohttp_relay)
-        response = await self.post(request.request)
-        pq_ohttp_keys = builder.process_pq_config_response(
-            response.content, request.client_response
-        )
-        assert pq_ohttp_keys is not None
-        pq_builder = builder.with_post_quantum(pq_ohttp_keys)
-        request = pq_builder.create_key_request(ohttp_relay)
+        pq_builder = builder.with_post_quantum()
+        request: RequestResponse = pq_builder.create_key_request(ohttp_relay)
         response = await self.post(request.request)
         step = pq_builder.process_key_response(
             response.content, request.client_response
@@ -370,19 +364,14 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         return step.inner.save(recv_persister)
 
     async def fetch_pq_keys(self, pj_uri: PjUri, ohttp_relay: str) -> PqKeys:
-        config_fetch = pj_uri.pq_config_fetch()
-        self.assertIsNotNone(config_fetch)
-        request: RequestOhttpContext = config_fetch.create_request(ohttp_relay)
+        key_fetch = pj_uri.pq_key_fetch()
+        self.assertIsNotNone(key_fetch)
+        request: RequestOhttpContext = key_fetch.create_request(ohttp_relay)
         # The relay may have produced a response that can't be decapsulated.
-        step = config_fetch.process_response(bytes(1), request.ohttp_ctx)
+        step = key_fetch.process_response(bytes(1), request.ohttp_ctx)
         self.assertTrue(step.is_RETRY())
         self.assertTrue(step.inner.is_ohttp_decapsulation_failure())
-        # The step is still there to ask again.
-        request = config_fetch.create_request(ohttp_relay)
-        response = await self.post(request.request)
-        step = config_fetch.process_response(response.content, request.ohttp_ctx)
-        self.assertTrue(step.is_READY())
-        key_fetch = step.inner
+        # The fetch is still there to ask again.
         request = key_fetch.create_request(ohttp_relay)
         response = await self.post(request.request)
         step = key_fetch.process_response(response.content, request.ohttp_ctx)
@@ -457,9 +446,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             send_ctx: PollingForProposal = req_ctx.process_response(
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
-            self.assertEqual(
-                len(request_send.request.body), 9728 if post_quantum else 8192
-            )
+            self.assertEqual(len(request_send.request.body), 8192)
             # POST Original PSBT
 
             # **********************

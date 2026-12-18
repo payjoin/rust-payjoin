@@ -71,8 +71,6 @@ pub(crate) enum InternalDecapsulationError {
     Hpke(crate::hpke::HpkeError),
     /// The directory returned a bad response
     DirectoryResponse(DirectoryResponseError),
-    /// The directory offers no post-quantum OHTTP key configuration
-    NoPqOhttpKeys,
     /// The key message was malformed or didn't match the URI's receiver key
     PqKeyMessage(crate::pq::KeyMessageError),
     /// The directory has no key message for the URI's receiver key
@@ -86,7 +84,6 @@ impl fmt::Display for DecapsulationError {
         match &self.0 {
             Hpke(error) => write!(f, "HPKE error: {error}"),
             DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
-            NoPqOhttpKeys => write!(f, "The directory offers no post-quantum OHTTP keys"),
             PqKeyMessage(e) => write!(f, "Invalid post-quantum key message: {e}"),
             PqKeyMailboxEmpty =>
                 write!(f, "The directory has no post-quantum key message for this URI"),
@@ -101,7 +98,6 @@ impl std::error::Error for DecapsulationError {
         match &self.0 {
             Hpke(error) => Some(error),
             DirectoryResponse(e) => Some(e),
-            NoPqOhttpKeys => None,
             PqKeyMessage(e) => Some(e),
             PqKeyMailboxEmpty => None,
         }

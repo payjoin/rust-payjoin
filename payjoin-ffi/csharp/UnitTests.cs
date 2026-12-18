@@ -186,29 +186,13 @@ public class PostQuantumTests
         0x00, 0x01, 0x00, 0x03,
     };
 
-    // A directory's ML-KEM-768 key configuration.
-    private static byte[] PqConfig()
-    {
-        var pqConfig = new byte[3 + 1184 + 6];
-        new byte[] { 0x01, 0x00, 0x41 }.CopyTo(pqConfig, 0);
-        new byte[] { 0x00, 0x04, 0x00, 0x01, 0x00, 0x03 }.CopyTo(pqConfig, 3 + 1184);
-        return pqConfig;
-    }
-
     private static ReceiverBuilder NewReceiverBuilder() =>
         new("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4", "https://example.com", OhttpKeys.Decode(OhttpKeysData));
 
     [Fact]
-    public void PqOhttpKeysRoundTrip()
-    {
-        Assert.Equal(PqConfig(), PqOhttpKeys.Decode(PqConfig()).Encode());
-    }
-
-    [Fact]
     public void RetryCarriesTheError()
     {
-        var pqOhttpKeys = PqOhttpKeys.Decode(PqConfig());
-        var pqBuilder = NewReceiverBuilder().WithPostQuantum(pqOhttpKeys);
+        var pqBuilder = NewReceiverBuilder().WithPostQuantum();
         var request = pqBuilder.CreateKeyRequest("https://example.com");
         var step = pqBuilder.ProcessKeyResponse(new byte[1], request.ClientResponse);
         var retry = Assert.IsType<PqKeyPostStep.Retry>(step);

@@ -94,7 +94,8 @@ pub struct SessionContext {
     pq_reply_key: Option<ReplySecret>,
 }
 
-/// The post-quantum keys a receiver's key is tweaked to commit to.
+/// The ML-KEM key a receiver's key is tweaked to commit to, and the directory's post-quantum OHTTP
+/// key configuration the session's requests are nested in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ReceiverPq {
     mlkem_key: MlKemSecretKey,
@@ -944,8 +945,8 @@ impl ReceiverBuilder {
     }
 
     /// Offer BIP 77's post-quantum layer in this session. The receiver key in the Payjoin URI
-    /// becomes a fresh key tweaked to commit to a fresh ML-KEM-768 key and to the directory's
-    /// post-quantum OHTTP key configuration.
+    /// becomes a fresh key tweaked to commit to a fresh ML-KEM-768 key. Requests of the session
+    /// are nested in the directory's post-quantum OHTTP key configuration `pq_ohttp_keys`.
     ///
     /// A sender that finds no key message at the directory can't complete a post-quantum session,
     /// so the returned [`PqReceiverBuilder`] stores it there before it gives back the session's
@@ -967,21 +968,15 @@ impl ReceiverBuilder {
         // The key message reveals the internal key to anyone holding the URI, so reusing this
         // builder's key would link the session to any other URI built from it or its clones.
         let internal_key = HpkeKeyPair::gen_keypair();
-        let config = pq_ohttp_keys.encode();
-        // `PqOhttpKeys` is built only by `PqOhttpKeys::decode`, which accepts only what
-        // `validate_pq_config` accepts, so the configuration check in `tweak_receiver_key` passes.
-        // What is left is a tweak that reaches the curve order or cancels the internal key, which
+        // The tweak fails only if it reaches the curve order or cancels the internal key, which
         // for a fresh ML-KEM key has a probability of about 2^-128, small enough to accept a panic.
         let mlkem_key = MlKemSecretKey::generate();
         let receiver_key =
-            crate::pq::tweak_receiver_key(&internal_key, &mlkem_key.encapsulation_key(), &config)
+            crate::pq::tweak_receiver_key(&internal_key, &mlkem_key.encapsulation_key())
                 .expect("a tweak that reaches the curve order or cancels the key is negligible");
-        let (_, key_message) = crate::pq::seal_key_message(
-            internal_key.public_key(),
-            &mlkem_key.encapsulation_key(),
-            &config,
-        )
-        .expect("keys that tweaked the receiver key seal its key message");
+        let (_, key_message) =
+            crate::pq::seal_key_message(internal_key.public_key(), &mlkem_key.encapsulation_key())
+                .expect("keys that tweaked the receiver key seal its key message");
         let pq = ReceiverPq { mlkem_key, ohttp_keys: pq_ohttp_keys };
         PqReceiverBuilder {
             session_context: SessionContext { pq: Some(pq), receiver_key, ..self.0 },
@@ -4138,23 +4133,18 @@ pub mod test {
         Ok(())
     }
 
-    /// The session's receiver key is the internal key tweaked to commit to the ML-KEM key and the
-    /// directory's configuration, so a sender holding only it can open the key message.
+    /// The session's receiver key is the internal key tweaked to commit to the ML-KEM key, so a
+    /// sender holding only it can open the key message.
     #[test]
     fn with_post_quantum_tweaks_receiver_key() -> Result<(), BoxError> {
-        let (_, pq_ohttp_keys, builder) = pq_builder();
+        let (_, _, builder) = pq_builder();
         let session_context = &builder.session_context;
         let pq = session_context.pq.as_ref().expect("the session offers the post-quantum layer");
         let receiver_key = session_context.receiver_key.public_key();
 
-        let opened = crate::pq::open_key_message(
-            &builder.key_message,
-            receiver_key,
-            std::slice::from_ref(&pq_ohttp_keys),
-        )?
-        .expect("the key message holds ML-KEM-768 keys");
-        assert_eq!(opened.ek, pq.mlkem_key.encapsulation_key());
-        assert_eq!(opened.config, pq_ohttp_keys);
+        let ek = crate::pq::open_key_message(&builder.key_message, receiver_key)?
+            .expect("the key message holds an ML-KEM-768 key");
+        assert_eq!(ek, pq.mlkem_key.encapsulation_key());
         Ok(())
     }
 

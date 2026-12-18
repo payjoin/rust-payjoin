@@ -19,7 +19,7 @@ pub struct PqKeys {
     pub(super) receiver_key: HpkePublicKey,
     /// The receiver's ML-KEM-768 encapsulation key.
     pub(super) ek: Vec<u8>,
-    /// The directory's post-quantum OHTTP key configuration the receiver committed to.
+    /// The directory's post-quantum OHTTP key configuration the session's requests are nested in.
     pub(super) ohttp_keys: PqOhttpKeys,
 }
 
@@ -69,8 +69,8 @@ impl PqConfigFetch {
     /// configurations the directory lists, or an answer worth asking again for.
     ///
     /// An `Err` is fatal: the directory refused the request, sent a response that can't be read,
-    /// or lists no usable post-quantum configuration although the URI commits to one there. End
-    /// the session. The error is never a reason to pay the URI as classic BIP 77.
+    /// or lists no usable post-quantum configuration although the URI offers the layer. End the
+    /// session. The error is never a reason to pay the URI as classic BIP 77.
     pub fn process_response(
         &self,
         response: &[u8],
@@ -85,8 +85,8 @@ impl PqConfigFetch {
                     InternalDecapsulationError::DirectoryResponse(e).into(),
                 )),
         };
-        let first = listed.first().cloned().ok_or(InternalDecapsulationError::NoPqOhttpKeys)?;
-        Ok(PqConfigFetchStep::Ready(PqKeyFetch { pj_param: self.pj_param.clone(), first, listed }))
+        let first = listed.into_iter().next().ok_or(InternalDecapsulationError::NoPqOhttpKeys)?;
+        Ok(PqConfigFetchStep::Ready(PqKeyFetch { pj_param: self.pj_param.clone(), first }))
     }
 }
 
@@ -106,7 +106,7 @@ pub enum PqConfigFetchStep {
 ///
 /// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] GETs the key
 /// mailbox, and [`PqKeyFetch::process_response`] opens the receiver's key message against the
-/// receiver key and the configurations the directory lists.
+/// receiver key.
 ///
 /// A receiver shares its URI only once the directory has stored its key message, so the key
 /// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
@@ -116,8 +116,6 @@ pub struct PqKeyFetch {
     pj_param: PjParam,
     /// The first listed configuration, the one the directory names for new sessions.
     first: PqOhttpKeys,
-    /// Every post-quantum configuration the directory lists, in list order.
-    listed: Vec<PqOhttpKeys>,
 }
 
 /// The outcome of [`PqKeyFetch::process_response`].
@@ -155,10 +153,9 @@ impl PqKeyFetch {
     /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
     ///
     /// An `Err` is fatal: the key mailbox is empty, the directory refused the request or sent a
-    /// response that can't be read, or the key message is malformed, doesn't match the URI, or
-    /// names a supported OHTTP key configuration the directory doesn't list. End the session and
-    /// don't pay the URI as classic BIP 77: the directory can cause any of these, and paying
-    /// classic would let it strip the post-quantum layer. Only
+    /// response that can't be read, or the key message is malformed or doesn't match the URI. End
+    /// the session and don't pay the URI as classic BIP 77: the directory can cause any of these,
+    /// and paying classic would let it strip the post-quantum layer. Only
     /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(
         &self,
@@ -176,13 +173,13 @@ impl PqKeyFetch {
                 )),
         };
         let receiver_key = self.pj_param.receiver_pubkey();
-        let opened = crate::pq::open_key_message(&key_message, receiver_key, &self.listed)
+        let opened = crate::pq::open_key_message(&key_message, receiver_key)
             .map_err(InternalDecapsulationError::PqKeyMessage)?;
         Ok(match opened {
-            Some(keys) => PqKeyFetchStep::Ready(PqKeys {
+            Some(ek) => PqKeyFetchStep::Ready(PqKeys {
                 receiver_key: receiver_key.clone(),
-                ek: keys.ek.to_vec(),
-                ohttp_keys: keys.config,
+                ek: ek.to_vec(),
+                ohttp_keys: self.first.clone(),
             }),
             None => PqKeyFetchStep::UnsupportedSuite,
         })
@@ -223,7 +220,7 @@ pub(super) mod test {
     use crate::HpkeKeyPair;
 
     /// A receiver's keys at the directory of [`nested_gateway`], that directory's gateway and key
-    /// configuration list, the receiver's key message, and the URI parameter that commits to them.
+    /// configuration list, the receiver's key message, and the URI parameter that commits to it.
     struct Offer {
         gateway: ohttp::Server,
         config_list: Vec<u8>,
@@ -248,21 +245,15 @@ pub(super) mod test {
         .with_pq()
     }
 
-    /// An [`Offer`] that commits to `committed`, from a directory that lists its own
-    /// post-quantum configuration, its classic one and then `also_listed`.
-    fn offer(
-        committed: &PqOhttpKeys,
-        also_listed: Option<&PqOhttpKeys>,
-    ) -> Result<Offer, BoxError> {
+    /// An [`Offer`] from a directory that lists its own post-quantum configuration, its classic
+    /// one and then `also_listed`.
+    fn offer(also_listed: Option<&PqOhttpKeys>) -> Result<Offer, BoxError> {
         let (gateway, ohttp_keys, first) = nested_gateway();
         let mut listed = vec![first.encode(), ohttp_keys.encode()?];
         listed.extend(also_listed.map(PqOhttpKeys::encode));
         let ek = crate::pq::MlKemSecretKey::generate().encapsulation_key();
-        let (receiver_key, key_message) = crate::pq::seal_key_message(
-            HpkeKeyPair::gen_keypair().public_key(),
-            &ek,
-            &committed.encode(),
-        )?;
+        let (receiver_key, key_message) =
+            crate::pq::seal_key_message(HpkeKeyPair::gen_keypair().public_key(), &ek)?;
         Ok(Offer {
             gateway,
             config_list: config_list(&listed.iter().map(Vec::as_slice).collect::<Vec<_>>()),
@@ -334,7 +325,7 @@ pub(super) mod test {
     #[test]
     fn process_config_list() -> Result<(), BoxError> {
         let (_, _, pq_ohttp_keys) = nested_gateway();
-        let offer = offer(&pq_ohttp_keys, None)?;
+        let offer = offer(None)?;
         let fetch = config_fetch(&offer);
         let no_pq_ohttp_keys =
             DecapsulationError::from(InternalDecapsulationError::NoPqOhttpKeys).to_string();
@@ -354,7 +345,6 @@ pub(super) mod test {
         }
 
         let fetch = key_fetch(&offer)?;
-        assert_eq!(fetch.listed, vec![pq_ohttp_keys.clone()]);
         assert_eq!(fetch.first, pq_ohttp_keys);
         Ok(())
     }
@@ -363,8 +353,7 @@ pub(super) mod test {
     /// error is asked again.
     #[test]
     fn fatal_directory_error_ends_the_config_fetch() -> Result<(), BoxError> {
-        let (_, _, pq_ohttp_keys) = nested_gateway();
-        let offer = offer(&pq_ohttp_keys, None)?;
+        let offer = offer(None)?;
         let fetch = config_fetch(&offer);
         let bad_request = DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(
             DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::BAD_REQUEST),
@@ -391,7 +380,7 @@ pub(super) mod test {
     #[test]
     fn process_pq_key_message() -> Result<(), BoxError> {
         let (_, _, pq_ohttp_keys) = nested_gateway();
-        let offer = offer(&pq_ohttp_keys, None)?;
+        let offer = offer(None)?;
         let fetch = key_fetch(&offer)?;
         let empty = NestedAnswer::Inner(202, &[]);
         let error = fetch_key_message(&offer, &fetch, empty)?.expect_err("the mailbox is empty");
@@ -417,8 +406,7 @@ pub(super) mod test {
         use http::StatusCode;
         use DirectoryResponseError::*;
 
-        let (_, _, pq_ohttp_keys) = nested_gateway();
-        let offer = offer(&pq_ohttp_keys, None)?;
+        let offer = offer(None)?;
         let fetch = key_fetch(&offer)?;
         let unreadable = [0; 8];
         for (answer, expected) in [
@@ -448,8 +436,7 @@ pub(super) mod test {
     /// asked again.
     #[test]
     fn relay_corruption_is_an_ohttp_decapsulation_failure() -> Result<(), BoxError> {
-        let (_, _, pq_ohttp_keys) = nested_gateway();
-        let offer = offer(&pq_ohttp_keys, None)?;
+        let offer = offer(None)?;
         let config_fetch = config_fetch(&offer);
         let key_fetch = key_fetch(&offer)?;
         for corrupt in relay_corruptions() {
@@ -474,51 +461,41 @@ pub(super) mod test {
         Ok(())
     }
 
-    /// The directory's post-quantum configurations are kept in list order, around a classic
-    /// one: the key mailbox is fetched nested inside the first, and a key message that commits
-    /// to the second is accepted.
+    /// The first post-quantum configuration the directory lists, ahead of a classic one and
+    /// another post-quantum one, is the one the key mailbox is fetched in and the session uses.
     #[test]
-    fn key_fetch_keeps_every_listed_configuration() -> Result<(), BoxError> {
+    fn key_fetch_uses_the_first_listed_configuration() -> Result<(), BoxError> {
         let (_, _, first) = nested_gateway();
-        let second = other_pq_ohttp_keys();
-        let offer = offer(&second, Some(&second))?;
+        let offer = offer(Some(&other_pq_ohttp_keys()))?;
         let fetch = key_fetch(&offer)?;
-        assert_eq!(fetch.listed, vec![first.clone(), second.clone()]);
         assert_eq!(fetch.first, first);
 
         // The gateway holds only the first post-quantum configuration, so it opens only a
         // request nested inside that one.
         let answer = NestedAnswer::Inner(200, &offer.key_message);
         match fetch_key_message(&offer, &fetch, answer)?? {
-            PqKeyFetchStep::Ready(keys) => assert_eq!(keys.ohttp_keys, second),
+            PqKeyFetchStep::Ready(keys) => assert_eq!(keys.ohttp_keys, first),
             step => panic!("expected Ready, got {step:?}"),
         }
         Ok(())
     }
 
-    /// A key message that commits to a configuration the directory doesn't list, or that doesn't
-    /// match the URI, ends the fetch.
+    /// A key message that doesn't match the URI ends the fetch.
     #[test]
     fn bad_key_message_is_fatal() -> Result<(), BoxError> {
         use crate::pq::KeyMessageError;
 
-        let (_, _, pq_ohttp_keys) = nested_gateway();
-        let unlisted = offer(&other_pq_ohttp_keys(), None)?;
-        let offered = offer(&pq_ohttp_keys, None)?;
-        let other = offer(&pq_ohttp_keys, None)?;
-        for (offer, key_message, expected) in [
-            (&unlisted, &unlisted.key_message, KeyMessageError::ConfigNotListed),
-            (&offered, &other.key_message, KeyMessageError::Decryption),
-        ] {
-            let fetch = key_fetch(offer)?;
-            let answer = NestedAnswer::Inner(200, key_message);
-            let error =
-                fetch_key_message(offer, &fetch, answer)?.expect_err("the key message is unusable");
-            let expected =
-                DecapsulationError::from(InternalDecapsulationError::PqKeyMessage(expected));
-            assert_eq!(error.to_string(), expected.to_string());
-            assert!(!error.is_ohttp_decapsulation_failure());
-        }
+        let offer = offer(None)?;
+        let other = self::offer(None)?;
+        let fetch = key_fetch(&offer)?;
+        let answer = NestedAnswer::Inner(200, &other.key_message);
+        let error =
+            fetch_key_message(&offer, &fetch, answer)?.expect_err("the key message is unusable");
+        let expected = DecapsulationError::from(InternalDecapsulationError::PqKeyMessage(
+            KeyMessageError::Decryption,
+        ));
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(!error.is_ohttp_decapsulation_failure());
         Ok(())
     }
 
@@ -538,10 +515,9 @@ pub(super) mod test {
             Vec::<u8>::from_hex(case[field].as_str().expect("a hex string")).expect("valid hex")
         };
         let receiver_key = HpkePublicKey::from_compressed_bytes(&bytes("receiver_secp256k1_pk"))?;
-        let (_, _, pq_ohttp_keys) = nested_gateway();
         let offer = Offer {
             pj_param: offering_pj_param(receiver_key, Time::from_now(Duration::from_secs(60))?),
-            ..offer(&pq_ohttp_keys, None)?
+            ..offer(None)?
         };
         let fetch = key_fetch(&offer)?;
         let key_message = bytes("key_message");
@@ -560,7 +536,7 @@ pub(super) mod test {
         let pj_param = offering_pj_param(HpkeKeyPair::gen_keypair().1, expired);
         let config_fetch = PqConfigFetch::new(&pj_param).expect("the URI offers the layer");
         let first = other_pq_ohttp_keys();
-        let key_fetch = PqKeyFetch { pj_param, first: first.clone(), listed: vec![first] };
+        let key_fetch = PqKeyFetch { pj_param, first };
         let error = config_fetch.create_request(EXAMPLE_URL).err().expect("the URI has expired");
         assert!(error.is_expired());
         let error = key_fetch.create_request(EXAMPLE_URL).err().expect("the URI has expired");

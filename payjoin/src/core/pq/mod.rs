@@ -8,14 +8,13 @@
 //!
 //! The receiver's 1184-byte encapsulation key is too large for a URI. Instead the receiver key
 //! `RK` in the URI is tweaked, as BIP 341 tweaks a taproot output key, to commit to it:
-//! `RK = P + t·G` with `t = TaggedHash("PjV2PqTweak", P || kem_id || u16be(len(ek)) || ek ||
-//! u16be(len(config)) || config)`, where `P` is the receiver's internal key and `config` the
-//! directory's ML-KEM-768 OHTTP key configuration. The receiver stores `P` and the keys at the
-//! directory in a key message, encrypted under a key derived from `RK`, in a mailbox whose ID is
-//! derived from `RK`. A sender recomputes the tweak and checks it against `RK`. Because the
-//! tweak covers the KEM ID, a later suite needs no new URI parameter, and a sender that finds a
-//! suite it doesn't implement behind a matching tweak knows the receiver chose it and proceeds
-//! with classic BIP 77.
+//! `RK = P + t·G` with `t = TaggedHash("PjV2PqTweak", P || kem_id || u16be(len(ek)) || ek)`,
+//! where `P` is the receiver's internal key. The receiver stores `P` and its key at the directory
+//! in a key message, encrypted under a key derived from `RK`, in a mailbox whose ID is derived
+//! from `RK`. A sender recomputes the tweak and checks it against `RK`. Because the tweak covers
+//! the KEM ID, a later suite needs no new URI parameter, and a sender that finds a suite it
+//! doesn't implement behind a matching tweak knows the receiver chose it and proceeds with
+//! classic BIP 77.
 
 use std::fmt;
 
@@ -32,7 +31,6 @@ use crate::hpke::{
     HpkePublicKey, HpkeSecretKey, PADDED_MESSAGE_BYTES, PADDED_PLAINTEXT_A_LENGTH,
     PADDED_PLAINTEXT_B_LENGTH, POLY1305_TAG_SIZE,
 };
-use crate::ohttp::PqOhttpKeys;
 
 /// ML-KEM-768 encapsulation key size (FIPS 203).
 pub(crate) const EK_BYTES: usize = 1184;
@@ -74,22 +72,15 @@ type MlKemPublicKey = <MlKem768 as Kem>::PublicKey;
 type MlKemPrivateKey = <MlKem768 as Kem>::PrivateKey;
 type MlKemEncappedKey = <MlKem768 as Kem>::EncappedKey;
 
-/// The key message preimage `P || kem_id || u16be(len(ek)) || ek || u16be(len(config)) ||
-/// config`. Its tagged hash is the tweak, and zero-padded it is the key message plaintext.
-/// Every variable-length field is length-prefixed, so distinct keys never share a preimage.
-fn key_message_preimage(
-    internal_key: &HpkePublicKey,
-    kem_id: u16,
-    ek: &[u8],
-    config: &[u8],
-) -> Vec<u8> {
+/// The key message preimage `P || kem_id || u16be(len(ek)) || ek`. Its tagged hash is the
+/// tweak, and zero-padded it is the key message plaintext. The key is length-prefixed, so
+/// distinct keys never share a preimage.
+fn key_message_preimage(internal_key: &HpkePublicKey, kem_id: u16, ek: &[u8]) -> Vec<u8> {
     let mut preimage = Vec::with_capacity(KEY_MESSAGE_PLAINTEXT_BYTES);
     preimage.extend_from_slice(&internal_key.to_compressed_bytes());
     preimage.extend_from_slice(&kem_id.to_be_bytes());
     preimage.extend_from_slice(&(ek.len() as u16).to_be_bytes());
     preimage.extend_from_slice(ek);
-    preimage.extend_from_slice(&(config.len() as u16).to_be_bytes());
-    preimage.extend_from_slice(config);
     preimage
 }
 
@@ -104,8 +95,8 @@ fn tweak(preimage: &[u8]) -> [u8; 32] {
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-/// Tweak the receiver's internal key pair to commit to an ML-KEM-768 key and the directory's
-/// post-quantum OHTTP key configuration, giving the key pair whose public key is `RK`.
+/// Tweak the receiver's internal key pair to commit to an ML-KEM-768 key, giving the key pair
+/// whose public key is `RK`.
 ///
 /// Fails with [`KeyMessageError::TweakMismatch`] in the negligible case that the tweak is not
 /// below the curve order or cancels the internal key. A fresh ML-KEM key then gives another
@@ -113,10 +104,8 @@ fn tweak(preimage: &[u8]) -> [u8; 32] {
 pub(crate) fn tweak_receiver_key(
     internal_key: &HpkeKeyPair,
     ek: &[u8; EK_BYTES],
-    config: &[u8],
 ) -> Result<HpkeKeyPair, KeyMessageError> {
-    validate_pq_config(config)?;
-    let preimage = key_message_preimage(internal_key.public_key(), KEM_ML_KEM_768, ek, config);
+    let preimage = key_message_preimage(internal_key.public_key(), KEM_ML_KEM_768, ek);
     internal_key.add_tweak(&tweak(&preimage)).ok_or(KeyMessageError::TweakMismatch)
 }
 
@@ -145,10 +134,8 @@ fn key_message_key(receiver_key: &HpkePublicKey) -> [u8; 32] {
 pub(crate) fn seal_key_message(
     internal_key: &HpkePublicKey,
     ek: &[u8; EK_BYTES],
-    config: &[u8],
 ) -> Result<(HpkePublicKey, Vec<u8>), KeyMessageError> {
-    validate_pq_config(config)?;
-    let mut message = key_message_preimage(internal_key, KEM_ML_KEM_768, ek, config);
+    let mut message = key_message_preimage(internal_key, KEM_ML_KEM_768, ek);
     let receiver_key =
         internal_key.add_tweak(&tweak(&message)).ok_or(KeyMessageError::TweakMismatch)?;
     message.resize(KEY_MESSAGE_PLAINTEXT_BYTES, 0);
@@ -159,26 +146,16 @@ pub(crate) fn seal_key_message(
     Ok((receiver_key, message))
 }
 
-/// The receiver keys a sender recovered from a key message and checked against `RK`.
-#[derive(Clone)]
-pub(crate) struct OpenedKeyMessage {
-    pub(crate) ek: [u8; EK_BYTES],
-    pub(crate) config: PqOhttpKeys,
-}
-
-/// Open a key message, check it against the URI's receiver key, and check that its OHTTP key
-/// configuration is one the directory lists.
+/// Open a key message and check it against the URI's receiver key, returning the receiver's
+/// ML-KEM-768 encapsulation key.
 ///
-/// `listed` holds the post-quantum key configurations from the directory's key configuration
-/// list, fetched for this session. Returns `None` when the keys match `RK` but name an E2EE
-/// KEM or an OHTTP KEM this implementation doesn't implement. Only the receiver could have
-/// committed to them, so the sender proceeds with classic BIP 77, which receivers accept while
-/// they migrate.
+/// Returns `None` when the key matches `RK` but names a KEM this implementation doesn't
+/// implement. Only the receiver could have committed to it, so the sender proceeds with classic
+/// BIP 77, which receivers accept while they migrate.
 pub(crate) fn open_key_message(
     message: &[u8],
     receiver_key: &HpkePublicKey,
-    listed: &[PqOhttpKeys],
-) -> Result<Option<OpenedKeyMessage>, KeyMessageError> {
+) -> Result<Option<[u8; EK_BYTES]>, KeyMessageError> {
     if message.len() != PADDED_MESSAGE_BYTES {
         return Err(KeyMessageError::Length(message.len()));
     }
@@ -193,7 +170,6 @@ pub(crate) fn open_key_message(
     let kem_id = take(&mut fields, KEM_ID_BYTES)?;
     let kem_id = u16::from_be_bytes([kem_id[0], kem_id[1]]);
     let ek = take_length_prefixed(&mut fields)?;
-    let config = take_length_prefixed(&mut fields)?;
     let preimage_len = KEY_MESSAGE_PLAINTEXT_BYTES - fields.len();
     let tweaked = HpkePublicKey::from_compressed_bytes(internal_key)
         .ok()
@@ -212,17 +188,7 @@ pub(crate) fn open_key_message(
     }
     let ek: [u8; EK_BYTES] = ek.try_into().map_err(|_| KeyMessageError::InvalidEncapsulationKey)?;
     MlKemPublicKey::from_bytes(&ek).map_err(|_| KeyMessageError::InvalidEncapsulationKey)?;
-    if config.len() < CONFIG_HEADER_BYTES {
-        return Err(KeyMessageError::Config);
-    }
-    if u16::from_be_bytes([config[1], config[2]]) != KEM_ML_KEM_768 {
-        return Ok(None);
-    }
-    let config = PqOhttpKeys::decode(config).map_err(|_| KeyMessageError::Config)?;
-    if !listed.contains(&config) {
-        return Err(KeyMessageError::ConfigNotListed);
-    }
-    Ok(Some(OpenedKeyMessage { ek, config }))
+    Ok(Some(ek))
 }
 
 /// The internal key a key message reveals to anyone who holds the URI's receiver key.
@@ -254,26 +220,16 @@ fn take_length_prefixed<'a>(fields: &mut &'a [u8]) -> Result<&'a [u8], KeyMessag
 /// key_id(1) || kem_id(2) of an RFC 9458 key configuration.
 const CONFIG_HEADER_BYTES: usize = 1 + 2;
 
-/// The longest key configuration a key message holds: the key message's plaintext less its fixed
-/// fields, which are the internal key, the KEM ID, the length-prefixed encapsulation key and the
-/// configuration's own length prefix.
-const MAX_PQ_CONFIG_BYTES: usize = KEY_MESSAGE_PLAINTEXT_BYTES
-    - (COMPRESSED_KEY_BYTES + KEM_ID_BYTES + LEN_PREFIX_BYTES + EK_BYTES + LEN_PREFIX_BYTES);
-
 /// Check that `config` is one RFC 9458 key configuration for ML-KEM-768 with a valid key that
-/// offers HKDF-SHA256 with ChaCha20Poly1305 and is short enough to fit a key message.
+/// offers HKDF-SHA256 with ChaCha20Poly1305.
 pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
-    if config.len() > MAX_PQ_CONFIG_BYTES {
-        return Err(KeyMessageError::ConfigLength(config.len()));
-    }
     // key_id(1) || kem_id(2) || public key(1184) || u16be(suites length) || suites
     let kem_id = config.get(1..CONFIG_HEADER_BYTES).ok_or(KeyMessageError::Config)?;
     if kem_id != KEM_ML_KEM_768.to_be_bytes() {
         return Err(KeyMessageError::Config);
     }
     // The rest goes through the decoder that the OHTTP requests use. It refuses a configuration
-    // that lists any KDF or AEAD it does not know, even beside a usable suite, and a receiver
-    // commits its key to the configuration and cannot change it later.
+    // that lists any KDF or AEAD it does not know, even beside a usable suite.
     let key_config = ohttp::KeyConfig::decode(config).map_err(|_| KeyMessageError::Config)?;
     key_config.select(SUITE).map_err(|_| KeyMessageError::Config)?;
     Ok(())
@@ -594,13 +550,9 @@ pub(crate) enum KeyMessageError {
     Padding,
     /// The encapsulation key fails the FIPS 203 encapsulation key check.
     InvalidEncapsulationKey,
-    /// The configuration is too long to fit a key message.
-    ConfigLength(usize),
     /// The ML-KEM-768 configuration is malformed, lists a suite the OHTTP client does not know,
     /// or lacks HKDF-SHA256 with ChaCha20Poly1305.
     Config,
-    /// The OHTTP key configuration is not in the directory's key configuration list.
-    ConfigNotListed,
 }
 
 impl fmt::Display for KeyMessageError {
@@ -613,16 +565,10 @@ impl fmt::Display for KeyMessageError {
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
             Padding => write!(f, "key message padding is not zero"),
             InvalidEncapsulationKey => write!(f, "invalid ML-KEM-768 encapsulation key"),
-            ConfigLength(len) => write!(
-                f,
-                "key configuration is {len} bytes, more than the {MAX_PQ_CONFIG_BYTES} a key message holds"
-            ),
             Config => write!(
                 f,
                 "key configuration is not ML-KEM-768 with HKDF-SHA256 and ChaCha20Poly1305"
             ),
-            ConfigNotListed =>
-                write!(f, "key configuration is not in the directory's key configuration list"),
         }
     }
 }
@@ -695,33 +641,6 @@ mod tests {
         }
     }
 
-    /// The longest configuration that is accepted fills the key message plaintext, and one byte
-    /// more does not fit.
-    #[test]
-    fn validate_pq_config_fits_key_message() {
-        let longest = config_with_suites(1185);
-        assert_eq!(validate_pq_config(&longest), Ok(()));
-        let internal_key = HpkeKeyPair::gen_keypair();
-        let preimage = key_message_preimage(
-            internal_key.public_key(),
-            KEM_ML_KEM_768,
-            &[0; EK_BYTES],
-            &longest,
-        );
-        assert_eq!(preimage.len(), KEY_MESSAGE_PLAINTEXT_BYTES);
-
-        let mut too_long = longest;
-        too_long.push(0);
-        assert_eq!(
-            validate_pq_config(&too_long),
-            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 1))
-        );
-        assert_eq!(
-            validate_pq_config(&config_with_suites(1186)),
-            Err(KeyMessageError::ConfigLength(MAX_PQ_CONFIG_BYTES + 4))
-        );
-    }
-
     /// A configuration that offers HKDF-SHA256 with ChaCha20Poly1305 beside a suite the OHTTP
     /// client does not know is refused, since no request could use it, and one that validates
     /// gives a key configuration for requests.
@@ -737,7 +656,7 @@ mod tests {
             assert!(ohttp::KeyConfig::decode(&config).is_err(), "{unknown:?}");
         }
         for suites in [1, 2, 1185] {
-            let keys = PqOhttpKeys::decode(&config_with_suites(suites)).unwrap();
+            let keys = crate::ohttp::PqOhttpKeys::decode(&config_with_suites(suites)).unwrap();
             assert!(keys.key_config().is_ok(), "{suites}");
         }
     }

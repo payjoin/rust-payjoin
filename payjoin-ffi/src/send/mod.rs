@@ -369,7 +369,7 @@ impl PqConfigFetch {
     /// Returns the step that fetches the receiver's keys, or an answer worth asking again for.
     ///
     /// An error is fatal: the directory refused the request, sent a response that can't be read,
-    /// or lists no usable post-quantum configuration although the URI commits to one there. End
+    /// or lists no usable post-quantum configuration although the URI offers the layer. End
     /// the session. The error is never a reason to pay the URI as classic BIP 77.
     pub fn process_response(
         &self,

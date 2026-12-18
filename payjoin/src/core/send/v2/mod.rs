@@ -284,7 +284,7 @@ pub struct SessionContext {
 
 impl SessionContext {
     /// The key configurations every request of this session is encapsulated to: nested inside
-    /// the committed post-quantum configuration when the session uses the post-quantum layer.
+    /// the directory's post-quantum configuration when the session uses the post-quantum layer.
     fn encapsulation(&self) -> Encapsulation<'_> {
         match &self.pq {
             Some(keys) => Encapsulation::Nested(self.pj_param.ohttp_keys(), &keys.ohttp_keys),

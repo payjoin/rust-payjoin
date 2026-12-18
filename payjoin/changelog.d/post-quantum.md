@@ -5,7 +5,7 @@
   `ReceiverBuilder::process_pq_config_response` learn whether the
   directory offers a post-quantum OHTTP key configuration,
   `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` gives the
-  session a fresh receiver key, tweaked to commit to it and to a fresh
+  session a fresh receiver key, tweaked to commit to a fresh
   ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
   receiver's key message at the directory and then gives back the
   session's initial state transition in a `PqKeyPostStep`. The amount,

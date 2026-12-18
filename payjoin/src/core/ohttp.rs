@@ -946,10 +946,7 @@ pub(crate) mod test {
         let mut aes_only = pq.clone();
         let n = aes_only.len();
         aes_only[n - 4..].copy_from_slice(&[0x00, 0x01, 0x00, 0x01]);
-        // Too long for a key message, with every suite usable.
-        let suite = SYMMETRIC[0];
-        let too_long = encoded_config(ohttp::hpke::Kem::MlKem768, &[suite; 1300]);
-        let unusable: [(&str, Vec<u8>); 5] = [
+        let unusable: [(&str, Vec<u8>); 4] = [
             ("unknown KEM, no key and one suite", vec![KEY_ID, 0xff, 0xf0, 0, 4, 0, 1, 0, 3]),
             (
                 "unknown KEM with a key",
@@ -957,7 +954,6 @@ pub(crate) mod test {
             ),
             ("classic", classic),
             ("pq without ChaCha20Poly1305", aes_only),
-            ("pq too long for a key message", too_long),
         ];
         for (name, entry) in &unusable {
             assert!(PqOhttpKeys::decode(entry).is_err(), "{name}");

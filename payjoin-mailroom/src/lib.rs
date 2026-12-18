@@ -751,60 +751,6 @@ mod tests {
         }
     }
 
-    /// A directory from before post-quantum OHTTP holds only 1.ikm. It keeps
-    /// that key and gains a 2.ikm.
-    #[test]
-    fn init_ohttp_config_adds_the_ml_kem_key_to_an_old_directory() {
-        let tempdir = tempdir().unwrap();
-        init_ohttp_config(tempdir.path()).expect("first start");
-        std::fs::remove_file(tempdir.path().join("2.ikm")).unwrap();
-        let ikm = std::fs::read(tempdir.path().join("1.ikm")).unwrap();
-
-        init_ohttp_config(tempdir.path()).expect("start after upgrading");
-
-        assert_eq!(std::fs::read(tempdir.path().join("1.ikm")).unwrap(), ikm);
-        assert_eq!(std::fs::read(tempdir.path().join("2.ikm")).unwrap().len(), 32);
-    }
-
-    /// Deleting 1.ikm rotates the secp256k1 key. A 2.ikm left in place must
-    /// not stop the next start.
-    #[test]
-    fn init_ohttp_config_after_deleting_the_secp256k1_key() {
-        let tempdir = tempdir().unwrap();
-        init_ohttp_config(tempdir.path()).expect("first start");
-        let pq_ikm = std::fs::read(tempdir.path().join("2.ikm")).unwrap();
-        std::fs::remove_file(tempdir.path().join("1.ikm")).unwrap();
-
-        init_ohttp_config(tempdir.path()).expect("start after deleting 1.ikm");
-
-        assert_eq!(std::fs::read(tempdir.path().join("2.ikm")).unwrap(), pq_ikm);
-    }
-
-    /// A directory from before post-quantum OHTTP holds only 1.ikm. If 2.ikm
-    /// can't be written there, the error must say why instead of reporting
-    /// that 1.ikm exists.
-    #[cfg(unix)]
-    #[test]
-    fn init_ohttp_config_reports_why_the_ml_kem_key_cannot_be_written() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tempdir = tempdir().unwrap();
-        init_ohttp_config(tempdir.path()).expect("first start");
-        std::fs::remove_file(tempdir.path().join("2.ikm")).unwrap();
-        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        // Root ignores directory permissions, so there is nothing to test.
-        if std::fs::write(tempdir.path().join("probe"), b"").is_ok() {
-            return;
-        }
-
-        let result = init_ohttp_config(tempdir.path());
-        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let err = result.expect_err("2.ikm can't be written").to_string();
-        assert!(!err.contains("File exists"), "{err}");
-        assert!(err.contains("Permission denied"), "{err}");
-    }
-
     /// With no process-wide default installed, every TLS client and server
     /// the mailroom builds takes aws-lc-rs, so it must rank the hybrid
     /// post-quantum group first. A rustls client sends a full key share only

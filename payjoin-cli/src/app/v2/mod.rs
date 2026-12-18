@@ -17,7 +17,7 @@ use payjoin::receive::v2::{
 };
 use payjoin::send::v2::{
     replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
-    PollingForProposal, PqConfigFetch, SendSession, Sender, SenderBuilder,
+    PollingForProposal, PqKeyFetch, SendSession, Sender, SenderBuilder,
     SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
 use payjoin::{ImplementationError, PjParam, Uri, Url};
@@ -523,7 +523,7 @@ impl AppTrait for App {
                     None => {
                         // Fetch the keys first, so that a fetch that fails
                         // leaves no session and no locked coins.
-                        let pq_keys = match PqConfigFetch::new(pj_param) {
+                        let pq_keys = match PqKeyFetch::new(pj_param) {
                             Some(fetch) => {
                                 let mut interrupt = self.interrupt.clone();
                                 tokio::select! {
@@ -1040,16 +1040,15 @@ impl App {
         }
     }
 
-    /// A receiver session for `directory`, to be saved. If the directory
-    /// serves a post-quantum OHTTP configuration, the session offers BIP 77's
-    /// post-quantum layer, and its key message is stored at the directory
-    /// before this returns, so the URI can be shared as soon as the session
-    /// exists. Returns `None` if the configured expiration passed before that,
-    /// which says nothing about the directory.
+    /// A receiver session for `directory`, to be saved. The session offers
+    /// BIP 77's post-quantum layer, and its key message is stored at the
+    /// directory before this returns, so the URI can be shared as soon as the
+    /// session exists. Returns `None` if the configured expiration passed
+    /// before that, which says nothing about the directory.
     ///
-    /// Fails if no relay returns the directory's key configuration list or if
-    /// the directory doesn't store the key message. Making the session classic
-    /// then would let a relay that drops the request decide that it is.
+    /// Fails if the directory doesn't store the key message. Making the
+    /// session classic then would let a relay that drops the request decide
+    /// that it is.
     async fn build_receiver(
         &self,
         directory: &Url,
@@ -1071,16 +1070,7 @@ impl App {
         if let Some(expire_in_secs) = self.config.expire_in_secs {
             builder = builder.with_expiration(std::time::Duration::from_secs(expire_in_secs));
         }
-        let asked = self.mailroom_manager.post_via_relay(builder.clone(), &()).await?;
-        let pq_ohttp_keys = match asked {
-            RelayOutcome::Done(pq_ohttp_keys) => pq_ohttp_keys,
-            RelayOutcome::Transient(_, reason) =>
-                return Err(anyhow!("No relay returned a usable key configuration list: {reason}")),
-            RelayOutcome::Expired => return Ok(None),
-            RelayOutcome::Failed(never) => match never {},
-        };
-        let Some(pq_ohttp_keys) = pq_ohttp_keys else { return Ok(Some(builder.build())) };
-        let builder = builder.with_post_quantum(pq_ohttp_keys);
+        let builder = builder.with_post_quantum();
         match self.mailroom_manager.post_via_relay(builder, &()).await? {
             RelayOutcome::Done(session) => Ok(Some(session)),
             RelayOutcome::Transient(_, reason) =>
@@ -1090,10 +1080,9 @@ impl App {
         }
     }
 
-    /// Fetch the post-quantum keys of a receiver from its directory: first the
-    /// directory's post-quantum OHTTP key configurations, then the key
-    /// message. The configurations are held only here, so another run fetches
-    /// them again.
+    /// Fetch the post-quantum keys of a receiver from its directory, the
+    /// receiver's key message. The keys are held only here, so another run
+    /// fetches them again.
     ///
     /// A receiver shares its URI only once the directory has stored the key
     /// message, so an empty key mailbox ends the fetch like any other fatal
@@ -1102,17 +1091,11 @@ impl App {
     /// An error means nothing was sent to the receiver. It never falls back to
     /// classic BIP 77, since that would let a relay or the directory decide
     /// that the session is.
-    async fn fetch_pq_keys(&self, fetch: PqConfigFetch) -> Result<ReceiverKeys> {
+    async fn fetch_pq_keys(&self, fetch: PqKeyFetch) -> Result<ReceiverKeys> {
         let failed = |reason: String| {
             anyhow!("Could not fetch the receiver's post-quantum keys: {reason}. Nothing was sent.")
         };
         let expired = || failed("the Payjoin URI has expired".to_owned());
-        let fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
-            RelayOutcome::Done(fetch) => fetch,
-            RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
-            RelayOutcome::Expired => return Err(expired()),
-            RelayOutcome::Failed(e) => return Err(failed(e.to_string())),
-        };
         let keys = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
             RelayOutcome::Done(keys) => keys,
             RelayOutcome::Transient(_, reason) => return Err(failed(reason)),

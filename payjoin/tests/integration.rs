@@ -1249,16 +1249,12 @@ mod integration {
             use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
             use payjoin::receive::v2::{Initialized, PqKeyPostStep};
             use payjoin::send::v2::{
-                DecapsulationError, PqConfigFetch, PqConfigFetchStep, PqKeyFetch, PqKeyFetchStep,
-                PqKeys, SendSession,
+                DecapsulationError, PqKeyFetch, PqKeyFetchStep, PqKeys, SendSession,
             };
             use payjoin::PjParam;
             use payjoin_test_utils::rfc9458;
 
             use super::*;
-
-            const PQ_REQUEST_BYTES: usize = payjoin::directory::PQ_ENCAPSULATED_REQUEST_BYTES;
-            const PQ_RESPONSE_BYTES: usize = payjoin::directory::PQ_ENCAPSULATED_RESPONSE_BYTES;
 
             /// Every request a client sent through the relay and the response it got back:
             /// exactly the bytes the relay sees.
@@ -1301,12 +1297,7 @@ mod integration {
                     services.directory_url().as_str(),
                     services.fetch_ohttp_keys().await?,
                 )?;
-                let (req, ctx) = builder.create_pq_config_request(relay.as_str())?;
-                let res = exchange(services, req, wire).await?;
-                let pq_ohttp_keys = builder
-                    .process_pq_config_response(&res, ctx)?
-                    .expect("the test directory serves a post-quantum key");
-                let builder = builder.with_post_quantum(pq_ohttp_keys);
+                let builder = builder.with_post_quantum();
                 let (req, ctx) = builder.create_key_request(relay.as_str())?;
                 let res = exchange(services, req, wire).await?;
                 let receiver = match builder.process_key_response(&res, ctx)? {
@@ -1317,28 +1308,12 @@ mod integration {
                 Ok(receiver)
             }
 
-            /// The first step of fetching the keys `pj_uri` offers, or `None` if it offers none.
-            fn pq_config_fetch(pj_uri: &PjUri) -> Option<PqConfigFetch> {
+            /// The fetch of the keys `pj_uri` offers.
+            fn pq_key_fetch(pj_uri: &PjUri) -> PqKeyFetch {
                 match pj_uri.extras().pj_param() {
-                    PjParam::V2(pj_param) => PqConfigFetch::new(pj_param),
+                    PjParam::V2(pj_param) =>
+                        PqKeyFetch::new(pj_param).expect("the URI offers the layer"),
                     _ => panic!("the URI is a BIP 77 URI"),
-                }
-            }
-
-            /// Fetch the post-quantum OHTTP key configurations the directory lists, to get the
-            /// second step of fetching the keys `pj_uri` offers.
-            async fn pq_key_fetch(
-                services: &TestServices,
-                pj_uri: &PjUri,
-                wire: &Wire,
-            ) -> Result<PqKeyFetch, BoxError> {
-                let fetch = pq_config_fetch(pj_uri).expect("the URI offers the layer");
-                let (req, ctx) = fetch.create_request(services.ohttp_relay_url().as_str())?;
-                let res = exchange(services, req, wire).await?;
-                match fetch.process_response(&res, ctx)? {
-                    PqConfigFetchStep::Ready(fetch) => Ok(fetch),
-                    PqConfigFetchStep::Retry(e) =>
-                        panic!("the test directory lists its configurations, got {e}"),
                 }
             }
 
@@ -1382,10 +1357,10 @@ mod integration {
                 let pj_uri = parse_pj_uri(&session.pj_uri())?;
                 let mut pq_keys = None;
                 if asks_for_pq {
-                    // A sender stopped after the first step has persisted nothing of it, so it
-                    // starts again at the first step.
-                    pq_key_fetch(services, &pj_uri, wire).await?;
-                    let fetch = pq_key_fetch(services, &pj_uri, wire).await?;
+                    // A sender stopped after the fetch has persisted nothing of it, so it fetches
+                    // the keys again.
+                    let fetch = pq_key_fetch(&pj_uri);
+                    fetch_pq_keys(services, &fetch, wire).await??;
                     pq_keys = Some(fetch_pq_keys(services, &fetch, wire).await??);
                 }
                 let psbt = build_sweep_psbt(sender, &pj_uri)?;
@@ -1577,12 +1552,6 @@ mod integration {
                     recovered.push(bhttp.clone());
                     let mut cursor = std::io::Cursor::new(&bhttp);
                     if let Ok(request) = bhttp::Message::read_bhttp(&mut cursor) {
-                        if let Some((inner, _)) = rfc9458::open_secp256k1_request(
-                            &secrets.directory_sk,
-                            request.content(),
-                        ) {
-                            recovered.push(inner);
-                        }
                         recovered.extend(open_message(secrets, request.content()));
                     }
                     if let Some(response) = rfc9458::open_response(&secret, &res) {
@@ -1678,9 +1647,10 @@ mod integration {
                 ids
             }
 
-            /// J1: a post-quantum receiver and sender complete a payjoin, and nothing in the
-            /// relay's records opens with every secp256k1 secret of the session. The same
-            /// procedure run on a classic session recovers mailbox IDs and PSBTs.
+            /// J1: a post-quantum receiver and sender complete a payjoin. With every secp256k1
+            /// secret of the session, the relay's records open to the requests' mailbox IDs, which
+            /// the post-quantum layer does not cover, but to no PSBT and not the reply key. The
+            /// same procedure run on a classic session also recovers PSBTs and the reply key.
             #[tokio::test]
             async fn pq_receiver_pq_sender() -> Result<(), BoxSendSyncError> {
                 init_tracing();
@@ -1707,32 +1677,16 @@ mod integration {
                 assert_confirms(&bitcoind, &receiver, &pq_tx).map_err(|e| e.to_string())?;
                 assert_confirms(&bitcoind, &receiver, &classic_tx).map_err(|e| e.to_string())?;
 
-                // Only the key configuration list requests are classic: the receiver's, and the
-                // sender's before and after it starts over. Every other request and response is
-                // nested, and exactly the nested sizes.
-                let exchanges = pq_wire.exchanges();
-                let classic: Vec<_> = exchanges
-                    .iter()
-                    .filter(|(req, _)| req.len() == ENCAPSULATED_MESSAGE_BYTES)
-                    .collect();
-                assert_eq!(classic.len(), 3);
-                for (req, res) in &classic {
-                    let (bhttp, ..) =
-                        rfc9458::open_secp256k1_request(&pq_secrets.directory_sk, req).unwrap();
-                    assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
+                // Every request and response of the session is the size of a classic one.
+                for (req, res) in pq_wire.exchanges() {
+                    assert_eq!(req.len(), ENCAPSULATED_MESSAGE_BYTES);
                     assert_eq!(res.len(), ENCAPSULATED_MESSAGE_BYTES);
-                }
-                for (req, res) in
-                    exchanges.iter().filter(|(req, _)| req.len() != ENCAPSULATED_MESSAGE_BYTES)
-                {
-                    assert_eq!(req.len(), PQ_REQUEST_BYTES);
-                    assert_eq!(res.len(), PQ_RESPONSE_BYTES);
                 }
 
                 let storage = services.directory_storage();
                 let pq_harvest = harvest(&pq_wire, storage, &pq_secrets);
-                assert!(!pq_harvest.wire.is_empty(), "the outer layer opens");
-                assert!(!has_any(&pq_harvest.wire, &pq_ids), "a mailbox ID leaked");
+                assert!(!pq_harvest.wire.is_empty(), "the OHTTP layer opens");
+                assert!(has_any(&pq_harvest.wire, &pq_ids), "the mailbox IDs open with OHTTP");
                 assert!(!has_psbt(&pq_harvest.wire), "a PSBT leaked from the relay's records");
                 assert!(!has_psbt(&pq_harvest.stored), "a PSBT leaked from stored messages");
                 let pq_reply_pk = reply_pk(&pq_secrets);
@@ -1860,22 +1814,17 @@ mod integration {
                 std::fs::write(&stored, key_message)?;
 
                 let send_wire = Wire::default();
-                let fetch = pq_key_fetch(services, &pj_uri, &send_wire).await?;
-                let fetched = fetch_pq_keys(services, &fetch, &send_wire).await?;
+                let fetched = fetch_pq_keys(services, &pq_key_fetch(&pj_uri), &send_wire).await?;
                 assert!(fetched.is_err(), "the sender must reject the altered key message");
 
-                // The sender asked for the directory's configurations, then for the key message
-                // inside the post-quantum one, and sent nothing else.
+                // The sender asked for the key message and sent nothing else.
                 let exchanges = send_wire.exchanges();
-                let [(config_req, _), (key_req, _)] = exchanges.as_slice() else {
-                    panic!("expected two exchanges, got {}", exchanges.len())
+                let [(key_req, _)] = exchanges.as_slice() else {
+                    panic!("expected one exchange, got {}", exchanges.len())
                 };
-                assert_eq!(config_req.len(), ENCAPSULATED_MESSAGE_BYTES);
                 let directory_sk = Secrets::directory_sk(services)?;
-                let (bhttp, ..) =
-                    rfc9458::open_secp256k1_request(&directory_sk, config_req).unwrap();
-                assert!(contains(&bhttp, b"/.well-known/ohttp-gateway?config_list"));
-                assert_eq!(key_req.len(), PQ_REQUEST_BYTES);
+                let (bhttp, ..) = rfc9458::open_secp256k1_request(&directory_sk, key_req).unwrap();
+                assert!(contains(&bhttp, mailbox.as_bytes()));
 
                 // No Original PSBT reached the receiver.
                 let (req, ctx) =

@@ -61,13 +61,6 @@ const TWEAK_TAG: &[u8] = b"PjV2PqTweak";
 
 /// KEM ID of ML-KEM-768 (draft-ietf-hpke-pq).
 pub(crate) const KEM_ML_KEM_768: u16 = 0x0041;
-/// The (KDF, AEAD) pair BIP 77 uses at every layer: HKDF-SHA256 with ChaCha20Poly1305.
-const SUITE: ohttp::SymmetricSuite =
-    ohttp::SymmetricSuite::new(ohttp::hpke::Kdf::HkdfSha256, ohttp::hpke::Aead::ChaCha20Poly1305);
-/// [`SUITE`] as RFC 9458 encodes it in a key configuration.
-#[cfg(test)]
-const SUITE_HKDF_SHA256_CHACHA20POLY1305: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
-
 type MlKemPublicKey = <MlKem768 as Kem>::PublicKey;
 type MlKemPrivateKey = <MlKem768 as Kem>::PrivateKey;
 type MlKemEncappedKey = <MlKem768 as Kem>::EncappedKey;
@@ -215,24 +208,6 @@ fn take<'a>(fields: &mut &'a [u8], len: usize) -> Result<&'a [u8], KeyMessageErr
 fn take_length_prefixed<'a>(fields: &mut &'a [u8]) -> Result<&'a [u8], KeyMessageError> {
     let len = take(fields, LEN_PREFIX_BYTES)?;
     take(fields, u16::from_be_bytes([len[0], len[1]]) as usize)
-}
-
-/// key_id(1) || kem_id(2) of an RFC 9458 key configuration.
-const CONFIG_HEADER_BYTES: usize = 1 + 2;
-
-/// Check that `config` is one RFC 9458 key configuration for ML-KEM-768 with a valid key that
-/// offers HKDF-SHA256 with ChaCha20Poly1305.
-pub(crate) fn validate_pq_config(config: &[u8]) -> Result<(), KeyMessageError> {
-    // key_id(1) || kem_id(2) || public key(1184) || u16be(suites length) || suites
-    let kem_id = config.get(1..CONFIG_HEADER_BYTES).ok_or(KeyMessageError::Config)?;
-    if kem_id != KEM_ML_KEM_768.to_be_bytes() {
-        return Err(KeyMessageError::Config);
-    }
-    // The rest goes through the decoder that the OHTTP requests use. It refuses a configuration
-    // that lists any KDF or AEAD it does not know, even beside a usable suite.
-    let key_config = ohttp::KeyConfig::decode(config).map_err(|_| KeyMessageError::Config)?;
-    key_config.select(SUITE).map_err(|_| KeyMessageError::Config)?;
-    Ok(())
 }
 
 /// A receiver's ML-KEM-768 key for one session, stored as its 64-byte seed.
@@ -535,7 +510,7 @@ fn aead_open(
     .decrypt(content, tag, None)
 }
 
-/// Why a key message or a post-quantum key configuration was rejected.
+/// Why a key message was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeyMessageError {
     /// The key message is not 7168 bytes.
@@ -550,9 +525,6 @@ pub(crate) enum KeyMessageError {
     Padding,
     /// The encapsulation key fails the FIPS 203 encapsulation key check.
     InvalidEncapsulationKey,
-    /// The ML-KEM-768 configuration is malformed, lists a suite the OHTTP client does not know,
-    /// or lacks HKDF-SHA256 with ChaCha20Poly1305.
-    Config,
 }
 
 impl fmt::Display for KeyMessageError {
@@ -565,10 +537,6 @@ impl fmt::Display for KeyMessageError {
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
             Padding => write!(f, "key message padding is not zero"),
             InvalidEncapsulationKey => write!(f, "invalid ML-KEM-768 encapsulation key"),
-            Config => write!(
-                f,
-                "key configuration is not ML-KEM-768 with HKDF-SHA256 and ChaCha20Poly1305"
-            ),
         }
     }
 }
@@ -580,86 +548,7 @@ mod bip77_vectors;
 
 #[cfg(test)]
 mod tests {
-    use hpke::Serializable;
-
     use super::*;
-
-    /// An ML-KEM-768 key configuration offering HKDF-SHA256 with ChaCha20Poly1305 `suites` times.
-    fn config_with_suites(suites: usize) -> Vec<u8> {
-        let (_, pk) = MlKem768::derive_keypair(&[2; 64]);
-        let mut config = vec![1];
-        config.extend_from_slice(&KEM_ML_KEM_768.to_be_bytes());
-        config.extend_from_slice(&pk.to_bytes());
-        config.extend_from_slice(&u16::try_from(suites * 4).unwrap().to_be_bytes());
-        for _ in 0..suites {
-            config.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
-        }
-        config
-    }
-
-    /// A configuration needs its key, its suites length and at least one suite.
-    #[test]
-    fn validate_pq_config_needs_one_suite() {
-        let config = config_with_suites(1);
-        assert_eq!(validate_pq_config(&config), Ok(()));
-        let suites_at = CONFIG_HEADER_BYTES + EK_BYTES;
-        for len in [0, CONFIG_HEADER_BYTES, suites_at, suites_at + 1, config.len() - 1] {
-            assert_eq!(validate_pq_config(&config[..len]), Err(KeyMessageError::Config), "{len}");
-        }
-    }
-
-    /// A configuration is refused when it is incorrectly encoded, is for another KEM, carries an
-    /// invalid key, or lacks HKDF-SHA256 with ChaCha20Poly1305.
-    #[test]
-    fn validate_pq_config_refuses_bad_configs() {
-        let config = config_with_suites(1);
-        let suites_at = CONFIG_HEADER_BYTES + EK_BYTES;
-        let with = |at: usize, bytes: &[u8]| {
-            let mut config = config[..at].to_vec();
-            config.extend_from_slice(bytes);
-            config
-        };
-        let mut trailing = config.clone();
-        trailing.push(0);
-        let mut invalid_key = config.clone();
-        invalid_key[CONFIG_HEADER_BYTES..suites_at].fill(0xff);
-        let classic = ohttp::KeyConfig::new(1, ohttp::hpke::Kem::K256Sha256, vec![SUITE])
-            .unwrap()
-            .encode()
-            .unwrap();
-        let cases = [
-            ("no suites", with(suites_at, &[0, 0])),
-            ("partial suite", with(suites_at, &[0, 6, 0, 1, 0, 3, 0, 1])),
-            ("suites length past the end", with(suites_at, &[0, 8, 0, 1, 0, 3])),
-            ("trailing byte", trailing),
-            ("invalid key", invalid_key),
-            ("AES-128-GCM only", with(suites_at, &[0, 4, 0, 1, 0, 1])),
-            ("secp256k1", classic),
-        ];
-        for (name, config) in cases {
-            assert_eq!(validate_pq_config(&config), Err(KeyMessageError::Config), "{name}");
-        }
-    }
-
-    /// A configuration that offers HKDF-SHA256 with ChaCha20Poly1305 beside a suite the OHTTP
-    /// client does not know is refused, since no request could use it, and one that validates
-    /// gives a key configuration for requests.
-    #[test]
-    fn validate_pq_config_agrees_with_ohttp_decoding() {
-        for unknown in
-            [[0x00, 0x00, 0x00, 0x00], [0x00, 0x04, 0x00, 0x03], [0x00, 0x01, 0x00, 0x04]]
-        {
-            let mut config = config_with_suites(2);
-            let last = config.len() - 4;
-            config[last..].copy_from_slice(&unknown);
-            assert_eq!(validate_pq_config(&config), Err(KeyMessageError::Config), "{unknown:?}");
-            assert!(ohttp::KeyConfig::decode(&config).is_err(), "{unknown:?}");
-        }
-        for suites in [1, 2, 1185] {
-            let keys = crate::ohttp::PqOhttpKeys::decode(&config_with_suites(suites)).unwrap();
-            assert!(keys.key_config().is_ok(), "{suites}");
-        }
-    }
 
     /// A receiver that offered the post-quantum layer still opens a classic Message A, from a
     /// sender that does not implement it, and gets no reply secret.

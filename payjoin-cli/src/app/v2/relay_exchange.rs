@@ -6,20 +6,18 @@
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
 //! a transient rejection so the request can be retried.
-use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{NextStateTransition, OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
-    PqReceiverBuilder, Receiver, ReceiverBuilder, SessionEvent, UncheckedOriginalPayload,
+    PqReceiverBuilder, Receiver, SessionEvent, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
-    PollingForProposal, PqConfigFetch, PqConfigFetchStep, PqKeyFetch, PqKeyFetchStep, PqKeys,
-    Sender, WithReplyKey,
+    PollingForProposal, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
 };
-use payjoin::{OhttpResponse, PqOhttpKeys};
+use payjoin::OhttpResponse;
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -209,32 +207,6 @@ pub(crate) enum ReceiverKeys {
     Classic,
 }
 
-/// A receiver asking its directory whether it serves a post-quantum OHTTP
-/// configuration.
-impl RelayExchange for ReceiverBuilder {
-    type Persister = ();
-    type Ctx = OhttpResponse;
-    type Output = Option<PqOhttpKeys>;
-    type Error = Infallible;
-    type BuildError = payjoin::receive::v2::CreateRequestError;
-
-    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
-        self.create_pq_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
-    }
-
-    fn process(
-        self,
-        body: &[u8],
-        ctx: OhttpResponse,
-        _: &(),
-    ) -> Processed<Self, Self::Output, Infallible> {
-        match self.process_pq_config_response(body, ctx) {
-            Ok(pq_ohttp_keys) => Processed::Done(pq_ohttp_keys),
-            Err(e) => Processed::retry(self, e),
-        }
-    }
-}
-
 /// A receiver storing its post-quantum key message at the directory. Its
 /// session, to be saved, comes back once the key message is stored.
 impl RelayExchange for PqReceiverBuilder {
@@ -257,31 +229,6 @@ impl RelayExchange for PqReceiverBuilder {
         match self.process_key_response(body, ctx) {
             Ok(PqKeyPostStep::Stored(session)) => Processed::Done(session),
             Ok(PqKeyPostStep::Retry(builder, e)) => Processed::retry(builder, e),
-            Err(e) => Processed::Fatal(e),
-        }
-    }
-}
-
-impl RelayExchange for PqConfigFetch {
-    type Persister = ();
-    type Ctx = OhttpResponse;
-    type Output = PqKeyFetch;
-    type Error = payjoin::send::v2::DecapsulationError;
-    type BuildError = payjoin::send::v2::CreateRequestError;
-
-    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
-        self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))
-    }
-
-    fn process(
-        self,
-        body: &[u8],
-        ctx: OhttpResponse,
-        _: &(),
-    ) -> Processed<Self, Self::Output, Self::Error> {
-        match self.process_response(body, ctx) {
-            Ok(PqConfigFetchStep::Ready(fetch)) => Processed::Done(fetch),
-            Ok(PqConfigFetchStep::Retry(e)) => Processed::retry(self, e),
             Err(e) => Processed::Fatal(e),
         }
     }

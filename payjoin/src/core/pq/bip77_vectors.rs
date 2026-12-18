@@ -25,7 +25,6 @@
 
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::hex::DisplayHex;
-use hpke::kem::MlKem768;
 use hpke::rand_core::{CryptoRng, RngCore};
 use hpke::{Kem, Serializable};
 use serde_json::{json, Value};
@@ -78,17 +77,6 @@ fn input(label: &str, len: usize) -> Vec<u8> {
     out
 }
 
-/// Deterministic bytes for padding, which is longer than `input` can produce: the blocks
-/// `SHA256(seed || u64be(i))` with `seed = input(label, 32)`. Every vector lists the padded bytes
-/// themselves.
-fn padding(label: &str, len: usize) -> Vec<u8> {
-    let seed: [u8; 32] = input(label, 32).try_into().unwrap();
-    let mut out: Vec<u8> =
-        (0..).map(|i| seeded_block(&seed, i)).take(len.div_ceil(32)).flatten().collect();
-    out.truncate(len);
-    out
-}
-
 fn hex(bytes: &[u8]) -> String { bytes.to_lower_hex_string() }
 
 fn secp_keypair(label: &str) -> (Vec<u8>, HpkeKeyPair) {
@@ -97,19 +85,8 @@ fn secp_keypair(label: &str) -> (Vec<u8>, HpkeKeyPair) {
     (sk, HpkeKeyPair::from_secret_key(&secret_key))
 }
 
-/// The directory's post-quantum key configuration: ML-KEM-768 DeriveKeyPair(ikm) as the key,
-/// one suite (HKDF-SHA256, ChaCha20Poly1305).
-fn pq_config(key_id: u8, ikm: &[u8]) -> Vec<u8> {
-    let (_, pk) = MlKem768::derive_keypair(ikm);
-    let mut config = vec![key_id];
-    config.extend_from_slice(&KEM_ML_KEM_768.to_be_bytes());
-    config.extend_from_slice(&pk.to_bytes());
-    config.extend_from_slice(&4u16.to_be_bytes());
-    config.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
-    config
-}
-
-/// The directory's secp256k1 key configuration, key ID 1.
+/// The directory's secp256k1 key configuration, key ID 1, with one suite (HKDF-SHA256,
+/// ChaCha20Poly1305).
 fn classic_config_for_vectors() -> Vec<u8> {
     let (_, pk) = <hpke::kem::SecpK256HkdfSha256 as Kem>::derive_keypair(&input(
         "directory secp256k1 ikm",
@@ -118,24 +95,13 @@ fn classic_config_for_vectors() -> Vec<u8> {
     let mut c = vec![1u8, 0x00, 0x16];
     c.extend_from_slice(&pk.to_bytes());
     c.extend_from_slice(&4u16.to_be_bytes());
-    c.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
+    c.extend_from_slice(&[0x00, 0x01, 0x00, 0x03]);
     c
 }
 
-/// `config` with its suites replaced by `len` bytes of `suite` repeated, every one a suite that
-/// RFC 9180 defines, so a configuration fails only on its length or on which suite it offers.
-fn with_suites_len(config: &[u8], suite: [u8; 4], len: usize) -> Vec<u8> {
-    assert_eq!(len % suite.len(), 0, "suites are whole");
-    let suites_at = config.len() - 4;
-    let mut out = config[..suites_at - 2].to_vec();
-    out.extend_from_slice(&(len as u16).to_be_bytes());
-    out.extend(suite.iter().copied().cycle().take(len));
-    out
-}
-
 /// The tweak preimage, and key message plaintext, for `internal_key` and ML-KEM-768.
-fn preimage(internal_key: &HpkePublicKey, ek: &[u8], config: &[u8]) -> Vec<u8> {
-    key_message_preimage(internal_key, KEM_ML_KEM_768, ek, config)
+fn preimage(internal_key: &HpkePublicKey, ek: &[u8]) -> Vec<u8> {
+    key_message_preimage(internal_key, KEM_ML_KEM_768, ek)
 }
 
 /// Seal arbitrary key-message plaintext under the key that `receiver_key` derives, to build
@@ -147,12 +113,8 @@ fn seal_raw_key_message(receiver_key: &HpkePublicKey, mut plaintext: Vec<u8>) ->
     plaintext
 }
 
-fn key_message_error(
-    message: &[u8],
-    receiver_key: &HpkePublicKey,
-    listed: &[PqOhttpKeys],
-) -> &'static str {
-    match open_key_message(message, receiver_key, listed) {
+fn key_message_error(message: &[u8], receiver_key: &HpkePublicKey) -> &'static str {
+    match open_key_message(message, receiver_key) {
         Ok(Some(_)) => "accepted",
         Ok(None) => "classic",
         Err(KeyMessageError::Length(_)) => "length",
@@ -161,20 +123,7 @@ fn key_message_error(
         Err(KeyMessageError::TweakMismatch) => "tweak_mismatch",
         Err(KeyMessageError::Padding) => "padding",
         Err(KeyMessageError::InvalidEncapsulationKey) => "invalid_encapsulation_key",
-        Err(KeyMessageError::ConfigLength(_)) => "config_length",
-        Err(KeyMessageError::Config) => "config",
-        Err(KeyMessageError::ConfigNotListed) => "config_not_listed",
     }
-}
-
-/// An `application/ohttp-keys` list of `configs`, each prefixed by its 2-byte length.
-fn config_list(configs: &[&[u8]]) -> Vec<u8> {
-    let mut list = Vec::new();
-    for config in configs {
-        list.extend_from_slice(&(config.len() as u16).to_be_bytes());
-        list.extend_from_slice(config);
-    }
-    list
 }
 
 /// Parse a directory endpoint the way a sender parses the `pj` parameter of a BIP 21 URI.
@@ -197,21 +146,13 @@ fn generate() -> Value {
         input("receiver ML-KEM seed", MLKEM_SEED_BYTES).try_into().unwrap();
     let mlkem_key = MlKemSecretKey::from_seed(mlkem_seed);
     let ek = mlkem_key.encapsulation_key();
-    let pq_key_id = 2u8;
-    let gateway_pq_ikm = input("directory ML-KEM ikm", 32);
-    let config = pq_config(pq_key_id, &gateway_pq_ikm);
     let classic_config = classic_config_for_vectors();
-    let list = config_list(&[&classic_config, &config]);
-    let listed = crate::ohttp::PqOhttpKeys::all_from_config_list(&list);
-    assert_eq!(listed, vec![PqOhttpKeys::decode(&config).unwrap()]);
 
-    let receiver = tweak_receiver_key(&internal, &ek, &config).unwrap();
-    let t = tweak(&preimage(internal.public_key(), &ek, &config));
-    let (receiver_key, key_message) =
-        seal_key_message(internal.public_key(), &ek, &config).unwrap();
+    let receiver = tweak_receiver_key(&internal, &ek).unwrap();
+    let t = tweak(&preimage(internal.public_key(), &ek));
+    let (receiver_key, key_message) = seal_key_message(internal.public_key(), &ek).unwrap();
     assert_eq!(&receiver_key, receiver.public_key());
-    let opened = open_key_message(&key_message, &receiver_key, &listed).unwrap().unwrap();
-    assert_eq!((opened.ek, opened.config.encode()), (ek, config.clone()));
+    assert_eq!(open_key_message(&key_message, &receiver_key).unwrap(), Some(ek));
     let key_mailbox = key_mailbox_id(&receiver_key);
 
     let ohttp_keys = crate::OhttpKeys::decode(&classic_config).unwrap();
@@ -276,8 +217,6 @@ fn generate() -> Value {
             "receiver_internal_sk": hex(&internal_sk),
             "reply_secp256k1_sk": hex(&reply_sk),
             "receiver_mlkem_seed": hex(&mlkem_seed),
-            "directory_pq_key_id": pq_key_id,
-            "directory_pq_ikm": hex(&gateway_pq_ikm),
             "directory_classic_ikm": hex(&input("directory secp256k1 ikm", 32)),
             "directory_classic_config": hex(&classic_config),
             "directory_url": "https://payjo.in/",
@@ -287,11 +226,9 @@ fn generate() -> Value {
             "receiver_internal_pk": hex(&internal.public_key().to_compressed_bytes()),
             "reply_secp256k1_pk": hex(&reply.public_key().to_compressed_bytes()),
             "receiver_mlkem_ek": hex(&ek),
-            "directory_pq_config": hex(&config),
-            "directory_config_list": hex(&list),
         },
         "tweak": {
-            "preimage": hex(&preimage(internal.public_key(), &ek, &config)),
+            "preimage": hex(&preimage(internal.public_key(), &ek)),
             "t": hex(&t),
             "receiver_secp256k1_sk": hex(&receiver.secret_key().to_bytes()),
             "receiver_secp256k1_pk": hex(&receiver.public_key().to_compressed_bytes()),
@@ -319,279 +256,15 @@ fn generate() -> Value {
             "message_b": hex(&message_b),
         },
         "negative": negative_vectors(
-            &ek, &config, &listed, &internal, &key_message, &mlkem_key, &receiver, &reply,
-            &sender_secret, &message_a, &endpoint,
-        ),
-        "ohttp": ohttp_vectors(
-            &input("directory secp256k1 ikm", 32),
-            &gateway_pq_ikm,
-            pq_key_id,
-            &crate::uri::ShortId::from(receiver.public_key()),
-            &crate::uri::ShortId::from(reply.public_key()),
-            &message_a,
+            &ek, &internal, &key_message, &mlkem_key, &receiver, &reply, &sender_secret,
+            &message_a, &endpoint,
         ),
     })
-}
-
-/// The gateway's half of a nested exchange, framed as payjoin-mailroom frames it.
-enum Answer {
-    /// The inner response's status and body, wrapped in a `200` outer response.
-    Inner(u16, Vec<u8>),
-    /// An inner request the gateway can't open with the key configuration it names: an outer
-    /// `400` carrying the RFC 9458 key rejection problem document.
-    KeyRejection,
-}
-
-/// The RFC 9458 key rejection problem document, as payjoin-mailroom sends it.
-const OHTTP_KEY_REJECTION: &str = r#"{"type":"https://iana.org/assignments/http-problem-types#ohttp-key", "title": "key identifier unknown"}"#;
-
-/// A known-length BHTTP response, zero-padded to `padded_len`.
-fn bhttp_response(
-    status: u16,
-    header: Option<(&str, &str)>,
-    body: &[u8],
-    padded_len: usize,
-) -> Vec<u8> {
-    let mut msg = bhttp::Message::response(bhttp::StatusCode::try_from(status).unwrap());
-    if let Some((name, value)) = header {
-        msg.put_header(name, value);
-    }
-    msg.write_content(body);
-    let mut out = Vec::new();
-    msg.write_bhttp(bhttp::Mode::KnownLength, &mut out).unwrap();
-    assert!(out.len() <= padded_len);
-    out.resize(padded_len, 0);
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn nested_exchange(
-    label: &str,
-    classic: (u8, &[u8]),
-    inner_key: (u8, u16, &[u8]),
-    inner_bhttp: Vec<u8>,
-    answer: Answer,
-    server: &ohttp::Server,
-) -> Value {
-    use payjoin_test_utils::rfc9458;
-
-    use crate::ohttp::{
-        bhttp_request, OHTTP_GATEWAY_PATH, OHTTP_REQ_CONTENT_TYPE, PQ_PADDED_OUTER_BHTTP_REQ_BYTES,
-    };
-    let url = crate::Url::parse("https://payjo.in/").unwrap();
-    let inner_ikm_e = input(&format!("{label} inner ikmE"), 32);
-    let (inner_request, inner_secret) = rfc9458::encapsulate_request(
-        inner_key.0,
-        inner_key.1,
-        inner_key.2,
-        &inner_ikm_e,
-        &inner_bhttp,
-    );
-    let outer_padding = padding(&format!("{label} outer padding"), PQ_PADDED_OUTER_BHTTP_REQ_BYTES);
-    let outer_bhttp = bhttp_request(
-        "POST",
-        &url,
-        OHTTP_GATEWAY_PATH,
-        Some(OHTTP_REQ_CONTENT_TYPE),
-        Some(&inner_request),
-        PQ_PADDED_OUTER_BHTTP_REQ_BYTES,
-        &mut FixedRng(outer_padding),
-    )
-    .unwrap();
-    let outer_ikm_e = input(&format!("{label} outer ikmE"), 32);
-    let (outer_request, outer_secret) = rfc9458::encapsulate_request(
-        classic.0,
-        rfc9458::KEM_SECP256K1,
-        classic.1,
-        &outer_ikm_e,
-        &outer_bhttp,
-    );
-    assert_eq!(outer_request.len(), crate::directory::PQ_ENCAPSULATED_REQUEST_BYTES);
-
-    let (opened, _) = server.decapsulate(&outer_request).expect("outer layer opens");
-    assert_eq!(opened, outer_bhttp);
-
-    let inner_res_nonce = input(&format!("{label} inner response nonce"), 32);
-    let outer_res_nonce = input(&format!("{label} outer response nonce"), 32);
-    let outer_status = match answer {
-        Answer::Inner(..) => 200,
-        Answer::KeyRejection => 400,
-    };
-    let (inner_res_bhttp, inner_response, outer_res_bhttp) = match answer {
-        Answer::Inner(status, body) => {
-            assert_eq!(inner_request.len(), crate::ohttp::PQ_INNER_REQUEST_BYTES);
-            let (opened, _) = server.decapsulate(&inner_request).expect("inner layer opens");
-            assert_eq!(opened, inner_bhttp);
-            let inner_res_bhttp = bhttp_response(status, None, &body, 8144);
-            let inner_response =
-                rfc9458::seal_response(&inner_secret, &inner_res_nonce, &inner_res_bhttp);
-            assert_eq!(inner_response.len(), crate::directory::ENCAPSULATED_MESSAGE_BYTES);
-            let outer_res_bhttp = bhttp_response(
-                200,
-                Some(("content-type", "message/ohttp-res")),
-                &inner_response,
-                8272,
-            );
-            (Some(inner_res_bhttp), Some(inner_response), outer_res_bhttp)
-        }
-        Answer::KeyRejection => (
-            None,
-            None,
-            bhttp_response(
-                400,
-                Some(("content-type", "application/problem+json")),
-                OHTTP_KEY_REJECTION.as_bytes(),
-                8272,
-            ),
-        ),
-    };
-    let outer_response = rfc9458::seal_response(&outer_secret, &outer_res_nonce, &outer_res_bhttp);
-    assert_eq!(outer_response.len(), crate::directory::PQ_ENCAPSULATED_RESPONSE_BYTES);
-
-    let mut v = json!({
-        "name": label,
-        "inner_bhttp_request": hex(&inner_bhttp),
-        "inner_key_id": inner_key.0,
-        "inner_kem_id": inner_key.1,
-        "inner_ikm_e": hex(&inner_ikm_e),
-        "inner_request": hex(&inner_request),
-        "outer_bhttp_request": hex(&outer_bhttp),
-        "outer_ikm_e": hex(&outer_ikm_e),
-        "outer_request": hex(&outer_request),
-        "outer_response_nonce": hex(&outer_res_nonce),
-        "outer_bhttp_response": hex(&outer_res_bhttp),
-        "outer_response": hex(&outer_response),
-        "outer_status": outer_status,
-    });
-    if let (Some(bhttp), Some(response)) = (inner_res_bhttp, inner_response) {
-        v["inner_response_nonce"] = json!(hex(&inner_res_nonce));
-        v["inner_bhttp_response"] = json!(hex(&bhttp));
-        v["inner_response"] = json!(hex(&response));
-    }
-    v
-}
-
-/// Nested OHTTP exchanges: a mailbox POST, a GET answered with `200` and with `202`, and inner
-/// requests the gateway must refuse. One the gateway can't open with the key configuration it
-/// names is refused with a same-size outer `400` carrying the RFC 9458 key rejection. One it opens
-/// but won't serve is refused with an inner `400`, as the mailbox's errors are.
-fn ohttp_vectors(
-    classic_ikm: &[u8],
-    pq_ikm: &[u8],
-    pq_key_id: u8,
-    receiver_mailbox: &crate::uri::ShortId,
-    reply_mailbox: &crate::uri::ShortId,
-    message_a: &[u8],
-) -> Value {
-    use ohttp::hpke::{Aead, Kdf, Kem as OhttpKem};
-    use payjoin_test_utils::rfc9458;
-
-    use crate::ohttp::{bhttp_request, OHTTP_GATEWAY_PATH, OHTTP_REQ_CONTENT_TYPE};
-    let suite = vec![ohttp::SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305)];
-    let server = ohttp::Server::new_with_configs(vec![
-        ohttp::KeyConfig::derive(1, OhttpKem::K256Sha256, suite.clone(), classic_ikm).unwrap(),
-        ohttp::KeyConfig::derive(pq_key_id, OhttpKem::MlKem768, suite, pq_ikm).unwrap(),
-    ])
-    .unwrap();
-    let (_, classic_pk) = rfc9458::secp256k1_keypair(classic_ikm);
-    let pq_pk = rfc9458::ml_kem_768_public_key(pq_ikm);
-    let classic = (1u8, classic_pk.as_slice());
-    let pq = (pq_key_id, rfc9458::KEM_ML_KEM_768, pq_pk.as_slice());
-
-    let url = crate::Url::parse("https://payjo.in/").unwrap();
-    let inner = |label: &str, method: &str, path: &str, ct: Option<&str>, body: Option<&[u8]>| {
-        bhttp_request(
-            method,
-            &url,
-            path,
-            ct,
-            body,
-            crate::ohttp::PADDED_BHTTP_REQ_BYTES,
-            &mut FixedRng(padding(
-                &format!("{label} inner padding"),
-                crate::ohttp::PADDED_BHTTP_REQ_BYTES,
-            )),
-        )
-        .unwrap()
-    };
-    let receiver_path = format!("/{receiver_mailbox}");
-    let reply_path = format!("/{reply_mailbox}");
-
-    let mut cases = vec![
-        nested_exchange(
-            "post_message_a",
-            classic,
-            pq,
-            inner("post_message_a", "POST", &receiver_path, None, Some(message_a)),
-            Answer::Inner(200, vec![]),
-            &server,
-        ),
-        nested_exchange(
-            "get_200",
-            classic,
-            pq,
-            inner("get_200", "GET", &receiver_path, None, None),
-            Answer::Inner(200, message_a.to_vec()),
-            &server,
-        ),
-        nested_exchange(
-            "get_202",
-            classic,
-            pq,
-            inner("get_202", "GET", &reply_path, None, None),
-            Answer::Inner(202, vec![]),
-            &server,
-        ),
-        nested_exchange(
-            "inner_unknown_key_id",
-            classic,
-            (9, rfc9458::KEM_ML_KEM_768, pq.2),
-            inner("inner_unknown_key_id", "GET", &receiver_path, None, None),
-            Answer::KeyRejection,
-            &server,
-        ),
-        nested_exchange(
-            "inner_to_classic_config",
-            classic,
-            (1, rfc9458::KEM_SECP256K1, classic.1),
-            inner("inner_to_classic_config", "GET", &receiver_path, None, None),
-            Answer::KeyRejection,
-            &server,
-        ),
-        nested_exchange(
-            "inner_targets_gateway",
-            classic,
-            pq,
-            inner(
-                "inner_targets_gateway",
-                "POST",
-                OHTTP_GATEWAY_PATH,
-                Some(OHTTP_REQ_CONTENT_TYPE),
-                Some(&[0u8; 16]),
-            ),
-            Answer::Inner(400, vec![]),
-            &server,
-        ),
-    ];
-
-    let bhttp = inner("non_nested_pq", "GET", &receiver_path, None, None);
-    let ikm_e = input("non_nested_pq ikmE", 32);
-    let (request, _) = rfc9458::encapsulate_request(pq.0, pq.1, pq.2, &ikm_e, &bhttp);
-    cases.push(json!({
-        "name": "non_nested_pq",
-        "inner_bhttp_request": hex(&bhttp),
-        "ikm_e": hex(&ikm_e),
-        "request": hex(&request),
-        "expected": "reject",
-    }));
-    Value::Array(cases)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn negative_vectors(
     ek: &[u8; EK_BYTES],
-    config: &[u8],
-    listed: &[PqOhttpKeys],
     internal: &HpkeKeyPair,
     key_message: &[u8],
     mlkem_key: &MlKemSecretKey,
@@ -624,7 +297,7 @@ fn negative_vectors(
 
     let mut key_message_case =
         |name: &str, rk: &HpkePublicKey, message: Vec<u8>, expected: &str| {
-            assert_eq!(key_message_error(&message, rk, listed), expected, "{name}");
+            assert_eq!(key_message_error(&message, rk), expected, "{name}");
             cases.push(json!({"name": name, "kind": "key_message",
             "receiver_secp256k1_pk": hex(&rk.to_compressed_bytes()),
             "key_message": hex(&message), "expected": expected}));
@@ -652,21 +325,13 @@ fn negative_vectors(
     key_message_case(
         "tweak_mismatch_ek",
         receiver_key,
-        seal_raw_key_message(receiver_key, preimage(internal_pk, &flipped_ek, config)),
-        "tweak_mismatch",
-    );
-    let mut flipped_config = config.to_vec();
-    flipped_config[10] ^= 1;
-    key_message_case(
-        "tweak_mismatch_config",
-        receiver_key,
-        seal_raw_key_message(receiver_key, preimage(internal_pk, ek, &flipped_config)),
+        seal_raw_key_message(receiver_key, preimage(internal_pk, &flipped_ek)),
         "tweak_mismatch",
     );
     key_message_case(
         "tweak_mismatch_internal_key",
         receiver_key,
-        seal_raw_key_message(receiver_key, preimage(other.public_key(), ek, config)),
+        seal_raw_key_message(receiver_key, preimage(other.public_key(), ek)),
         "tweak_mismatch",
     );
     // The receiver key itself as the internal key, which is what a receiver that skipped the
@@ -674,11 +339,11 @@ fn negative_vectors(
     key_message_case(
         "tweak_mismatch_untweaked",
         receiver_key,
-        seal_raw_key_message(receiver_key, preimage(receiver_key, ek, config)),
+        seal_raw_key_message(receiver_key, preimage(receiver_key, ek)),
         "tweak_mismatch",
     );
     // 0x04 is no compressed point prefix, so there is no internal key to tweak.
-    let mut not_a_point = preimage(internal_pk, ek, config);
+    let mut not_a_point = preimage(internal_pk, ek);
     not_a_point[0] = 0x04;
     key_message_case(
         "internal_key_not_a_point",
@@ -686,13 +351,11 @@ fn negative_vectors(
         seal_raw_key_message(receiver_key, not_a_point),
         "tweak_mismatch",
     );
-    // The config length one short: the parsed config drops its last byte and no longer tweaks
-    // to `RK`.
+    // The key length one short: the parsed key drops its last byte and no longer tweaks to `RK`.
     let header = COMPRESSED_KEY_BYTES + KEM_ID_BYTES + LEN_PREFIX_BYTES;
-    let config_len_at = header + EK_BYTES;
-    let mut short_len = preimage(internal_pk, ek, config);
-    short_len[config_len_at..config_len_at + 2]
-        .copy_from_slice(&(config.len() as u16 - 1).to_be_bytes());
+    let mut short_len = preimage(internal_pk, ek);
+    short_len[header - LEN_PREFIX_BYTES..header]
+        .copy_from_slice(&(EK_BYTES as u16 - 1).to_be_bytes());
     key_message_case(
         "tweak_mismatch_len",
         receiver_key,
@@ -700,7 +363,7 @@ fn negative_vectors(
         "tweak_mismatch",
     );
 
-    let mut ek_len_too_large = preimage(internal_pk, &[], &[]);
+    let mut ek_len_too_large = preimage(internal_pk, &[]);
     ek_len_too_large.truncate(header - LEN_PREFIX_BYTES);
     ek_len_too_large
         .extend_from_slice(&((KEY_MESSAGE_PLAINTEXT_BYTES - header + 1) as u16).to_be_bytes());
@@ -710,27 +373,14 @@ fn negative_vectors(
         seal_raw_key_message(receiver_key, ek_len_too_large),
         "field_length",
     );
-    let mut len_too_large = preimage(internal_pk, ek, &[]);
-    len_too_large.truncate(config_len_at);
-    len_too_large.extend_from_slice(
-        &((KEY_MESSAGE_PLAINTEXT_BYTES - config_len_at - 1) as u16).to_be_bytes(),
-    );
+    // The largest key length that fits: the length check passes and the tweak check fails.
+    let mut ek_len_max = preimage(internal_pk, &[]);
+    ek_len_max.truncate(header - LEN_PREFIX_BYTES);
+    ek_len_max.extend_from_slice(&((KEY_MESSAGE_PLAINTEXT_BYTES - header) as u16).to_be_bytes());
     key_message_case(
-        "config_len_too_large",
+        "ek_len_max",
         receiver_key,
-        seal_raw_key_message(receiver_key, len_too_large),
-        "field_length",
-    );
-    // The largest config length that fits: the length check passes and the tweak check fails.
-    let mut len_max = preimage(internal_pk, ek, &[]);
-    len_max.truncate(config_len_at);
-    len_max.extend_from_slice(
-        &((KEY_MESSAGE_PLAINTEXT_BYTES - config_len_at - 2) as u16).to_be_bytes(),
-    );
-    key_message_case(
-        "config_len_max",
-        receiver_key,
-        seal_raw_key_message(receiver_key, len_max),
+        seal_raw_key_message(receiver_key, ek_len_max),
         "tweak_mismatch",
     );
 
@@ -739,65 +389,31 @@ fn negative_vectors(
     let mut keyed_padded = |name: &str, preimage: Vec<u8>, padding: &[u8], expected: &str| {
         let rk = internal_pk.add_tweak(&tweak(&preimage)).unwrap();
         let message = seal_raw_key_message(&rk, [&preimage[..], padding].concat());
-        assert_eq!(key_message_error(&message, &rk, listed), expected, "{name}");
+        assert_eq!(key_message_error(&message, &rk), expected, "{name}");
         cases.push(json!({"name": name, "kind": "key_message",
             "receiver_secp256k1_pk": hex(&rk.to_compressed_bytes()),
             "key_message": hex(&message), "expected": expected}));
     };
     // A nonzero byte where the zero padding starts, after a preimage the tweak matches.
-    keyed_padded("key_message_nonzero_padding", preimage(internal_pk, ek, config), &[1], "padding");
+    keyed_padded("key_message_nonzero_padding", preimage(internal_pk, ek), &[1], "padding");
     let mut keyed =
         |name: &str, preimage: Vec<u8>, expected: &str| keyed_padded(name, preimage, &[], expected);
     keyed(
         "kem_id_unknown",
-        key_message_preimage(
-            internal_pk,
-            0xfff0,
-            &input("unknown KEM encapsulation key", 1568),
-            config,
-        ),
+        key_message_preimage(internal_pk, 0xfff0, &input("unknown KEM encapsulation key", 1568)),
         "classic",
     );
-    let mut classic_kem = config.to_vec();
-    classic_kem[1..3].copy_from_slice(&0x0016u16.to_be_bytes());
-    keyed("config_kem_unsupported", preimage(internal_pk, ek, &classic_kem), "classic");
     keyed(
         "ek_len_not_mlkem768",
-        preimage(internal_pk, &ek[..EK_BYTES - 1], config),
+        preimage(internal_pk, &ek[..EK_BYTES - 1]),
         "invalid_encapsulation_key",
     );
-    keyed("config_empty", preimage(internal_pk, ek, &[]), "config");
-    // Just a key ID and a KEM ID: too short for an ML-KEM-768 config, but another KEM's config
-    // is the receiver's choice, so the session is classic.
-    keyed("config_header_only_other_kem", preimage(internal_pk, ek, &[2, 0x00, 0x16]), "classic");
-    let mut aes_suite = config.to_vec();
-    let n = aes_suite.len();
-    aes_suite[n - 2..].copy_from_slice(&0x0001u16.to_be_bytes());
-    keyed("config_without_chacha20poly1305", preimage(internal_pk, ek, &aes_suite), "config");
-    keyed("config_truncated", preimage(internal_pk, ek, &config[..config.len() - 5]), "config");
-    let mut odd_suites = config.to_vec();
-    let n = odd_suites.len();
-    odd_suites[n - 6..n - 4].copy_from_slice(&6u16.to_be_bytes());
-    odd_suites.extend_from_slice(&[0, 0]);
-    keyed("config_suites_len_not_multiple_of_4", preimage(internal_pk, ek, &odd_suites), "config");
-    // Exactly as long as a key message allows (`1223 + len = 7152`), offering only HKDF-SHA256
-    // with AES-128-GCM, so only the lack of ChaCha20Poly1305 fails.
-    let exact = with_suites_len(config, [0x00, 0x01, 0x00, 0x01], 4740);
-    keyed("config_max_len_bad_suites", preimage(internal_pk, ek, &exact), "config");
     // FIPS 203 §7.2: every 12-bit coefficient of `ek` must be below q = 3329. Setting the first
     // coefficient to 0xFFF breaks that.
     let mut bad_ek = *ek;
     bad_ek[0] = 0xFF;
     bad_ek[1] |= 0x0F;
-    keyed(
-        "ek_fails_modulus_check",
-        preimage(internal_pk, &bad_ek, config),
-        "invalid_encapsulation_key",
-    );
-    // A valid configuration the directory did not list for this session: the receiver may have
-    // been given a tagged configuration, or the sender a different list.
-    let unlisted = pq_config(3, &input("unlisted directory ML-KEM ikm", 32));
-    keyed("config_not_listed", preimage(internal_pk, ek, &unlisted), "config_not_listed");
+    keyed("ek_fails_modulus_check", preimage(internal_pk, &bad_ek), "invalid_encapsulation_key");
 
     let mut inner = open_base(message_a, receiver.secret_key(), INFO_A_PQ).unwrap();
     inner[MLKEM_CT_BYTES + 5] ^= 1;
@@ -852,53 +468,6 @@ fn negative_vectors(
     cases.push(json!({"name": "message_b_wrong_psk", "kind": "message_b",
         "body": hex(&body), "reply_secret": hex(&wrong_psk.0), "ikm_e": hex(&b_ikm_e),
         "message_b": hex(&wrong_psk_b), "expected": "reject"}));
-
-    // RFC 9458 §3.2: an incorrectly encoded entry voids the whole list, while a correctly
-    // encoded entry the sender cannot use is skipped.
-    let mut broken_suites = config.to_vec();
-    let n = broken_suites.len();
-    broken_suites[n - 6..n - 4].copy_from_slice(&6u16.to_be_bytes());
-    let unknown_kem = [&[1, 0xff, 0xf0][..], &[7; 32], &[0, 4, 0, 1, 0, 3]].concat();
-    for (name, list, expected) in [
-        ("config_list_empty_entry", config_list(&[&[], config]), "no_pq"),
-        ("config_list_malformed_pq_entry", config_list(&[config, &broken_suites]), "no_pq"),
-        ("config_list_unknown_kem_entry", config_list(&[&unknown_kem, config]), "pq"),
-        ("config_list_short_unknown_kem_entry", config_list(&[&[1, 0xff, 0xf0], config]), "no_pq"),
-    ] {
-        let offered = crate::ohttp::PqOhttpKeys::all_from_config_list(&list);
-        assert_eq!(!offered.is_empty(), expected == "pq", "{name}");
-        cases.push(json!({"name": name, "kind": "config_list", "config_list": hex(&list),
-            "expected": expected}));
-    }
-
-    let classic_only = classic_config_for_vectors();
-    let chacha = SUITE_HKDF_SHA256_CHACHA20POLY1305;
-    // Every oversized or largest config repeats the one required suite, so it is well formed
-    // and usable but for its length.
-    let huge = with_suites_len(config, chacha, 6000);
-    for (name, list, expected) in [
-        ("config_list_bare_classic_config", classic_only, "no_pq"),
-        ("config_list_oversized_config", config_list(&[&huge]), "no_pq"),
-        // The largest config with whole suites that fits a key message, and the next size up.
-        (
-            "config_list_largest_config",
-            config_list(&[&with_suites_len(config, chacha, 4740)]),
-            "pq",
-        ),
-        (
-            "config_list_config_too_long_by_4",
-            config_list(&[&with_suites_len(config, chacha, 4744)]),
-            "no_pq",
-        ),
-    ] {
-        let offered = crate::ohttp::PqOhttpKeys::all_from_config_list(&list);
-        assert_eq!(!offered.is_empty(), expected == "pq", "{name}");
-        for keys in offered {
-            assert!(keys.key_config().is_ok(), "{name}");
-        }
-        cases.push(json!({"name": name, "kind": "config_list", "config_list": hex(&list),
-            "expected": expected}));
-    }
 
     Value::Array(cases)
 }

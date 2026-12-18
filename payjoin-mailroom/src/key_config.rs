@@ -10,8 +10,6 @@ use tracing::info;
 
 const KEY_ID: u8 = 1;
 const KEM: Kem = Kem::K256Sha256;
-const PQ_KEY_ID: u8 = 2;
-const PQ_KEM: Kem = Kem::MlKem768;
 const SYMMETRIC: &[SymmetricSuite] =
     &[SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305)];
 
@@ -23,7 +21,6 @@ const SYMMETRIC: &[SymmetricSuite] =
 #[derive(Debug, Clone)]
 pub struct ServerKeyConfig {
     ikm: [u8; 32],
-    pq_ikm: [u8; 32],
     server: ohttp::Server,
 }
 
@@ -32,30 +29,22 @@ impl From<ServerKeyConfig> for ohttp::Server {
 }
 
 impl ServerKeyConfig {
-    /// The secp256k1 key configuration and, for BIP 77's post-quantum OHTTP, an ML-KEM-768 one.
-    fn new(ikm: [u8; 32], pq_ikm: [u8; 32]) -> Result<Self> {
-        let configs = vec![
-            ohttp::KeyConfig::derive(KEY_ID, KEM, Vec::from(SYMMETRIC), &ikm)?,
-            ohttp::KeyConfig::derive(PQ_KEY_ID, PQ_KEM, Vec::from(SYMMETRIC), &pq_ikm)?,
-        ];
-        Ok(ServerKeyConfig { ikm, pq_ikm, server: ohttp::Server::new_with_configs(configs)? })
+    fn new(ikm: [u8; 32]) -> Result<Self> {
+        let config = ohttp::KeyConfig::derive(KEY_ID, KEM, Vec::from(SYMMETRIC), &ikm)?;
+        Ok(ServerKeyConfig { ikm, server: ohttp::Server::new(config)? })
     }
 }
 
 /// Generate a new OHTTP server key configuration
 pub fn gen_ohttp_server_config() -> Result<ServerKeyConfig> {
-    ServerKeyConfig::new(
-        bitcoin::key::rand::random::<[u8; 32]>(),
-        bitcoin::key::rand::random::<[u8; 32]>(),
-    )
+    ServerKeyConfig::new(bitcoin::key::rand::random::<[u8; 32]>())
 }
 
 /// Persist an OHTTP Key Configuration to the default path
 pub fn persist_new_key_config(ohttp_config: ServerKeyConfig, dir: &Path) -> Result<PathBuf> {
-    let classic_path = key_path(dir, KEY_ID);
-    write_new_ikm(&classic_path, &ohttp_config.ikm)?;
-    write_new_ikm(&key_path(dir, PQ_KEY_ID), &ohttp_config.pq_ikm)?;
-    Ok(classic_path)
+    let path = key_path(dir, KEY_ID);
+    write_new_ikm(&path, &ohttp_config.ikm)?;
+    Ok(path)
 }
 
 fn write_new_ikm(path: &Path, ikm: &[u8; 32]) -> Result<()> {
@@ -74,15 +63,11 @@ fn write_new_ikm(path: &Path, ikm: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Load the key configurations in `dir`, creating whichever key file is missing.
-///
-/// A directory created before post-quantum OHTTP has only the secp256k1 key; it gets its
-/// ML-KEM-768 key here.
+/// Load the key configuration in `dir`, creating its key file if it is missing.
 pub fn load_or_create_server_config(dir: &Path) -> Result<ServerKeyConfig> {
     let ikm = load_or_create_ikm(&key_path(dir, KEY_ID))?;
-    let pq_ikm = load_or_create_ikm(&key_path(dir, PQ_KEY_ID))?;
     info!("Loaded OHTTP Key Configuration from {}", dir.display());
-    ServerKeyConfig::new(ikm, pq_ikm)
+    ServerKeyConfig::new(ikm)
 }
 
 fn load_or_create_ikm(path: &Path) -> Result<[u8; 32]> {
@@ -141,18 +126,15 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         load_or_create_server_config(temp_dir.path()).unwrap();
 
-        for key_id in [KEY_ID, PQ_KEY_ID] {
-            let mode =
-                fs::metadata(key_path(temp_dir.path(), key_id)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "{key_id}.ikm has mode {:o}", mode & 0o777);
-        }
+        let mode = fs::metadata(key_path(temp_dir.path(), KEY_ID)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the key file has mode {:o}", mode & 0o777);
     }
 
     #[cfg(unix)]
     #[test]
     fn dangling_symlink_as_key_file_is_named_in_the_error() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let path = key_path(temp_dir.path(), PQ_KEY_ID);
+        let path = key_path(temp_dir.path(), KEY_ID);
         std::os::unix::fs::symlink(temp_dir.path().join("missing"), &path).unwrap();
 
         let err = load_or_create_server_config(temp_dir.path()).unwrap_err().to_string();
@@ -171,8 +153,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let locked = temp_dir.path().join("locked");
         fs::create_dir(&locked).unwrap();
-        let path = key_path(temp_dir.path(), PQ_KEY_ID);
-        std::os::unix::fs::symlink(locked.join("2.ikm"), &path).unwrap();
+        let path = key_path(temp_dir.path(), KEY_ID);
+        std::os::unix::fs::symlink(locked.join("1.ikm"), &path).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         // Root ignores directory permissions, so there is nothing to test.
         let mode_binds = fs::read_dir(&locked).is_err();

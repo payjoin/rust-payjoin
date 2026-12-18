@@ -5,7 +5,7 @@ pub use error::{PjNotSupported, UriParseError, UrlParseError};
 use payjoin::bitcoin::address::NetworkChecked;
 
 use crate::error::FfiValidationError;
-use crate::send::PqConfigFetch;
+use crate::send::PqKeyFetch;
 use crate::validation::validate_amount_sat;
 
 pub mod error;
@@ -79,10 +79,10 @@ impl PjUri {
     ///
     /// Returns `None` if the URI doesn't offer the layer. A sender that doesn't fetch the keys
     /// pays a URI that does as classic BIP 77.
-    pub fn pq_config_fetch(&self) -> Option<Arc<PqConfigFetch>> {
+    pub fn pq_key_fetch(&self) -> Option<Arc<PqKeyFetch>> {
         match self.0.extras().pj_param() {
             payjoin::PjParam::V2(pj_param) =>
-                payjoin::send::v2::PqConfigFetch::new(pj_param).map(|fetch| Arc::new(fetch.into())),
+                payjoin::send::v2::PqKeyFetch::new(pj_param).map(|fetch| Arc::new(fetch.into())),
             _ => None,
         }
     }

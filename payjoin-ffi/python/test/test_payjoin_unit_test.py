@@ -72,9 +72,6 @@ OHTTP_KEYS = bytes.fromhex(
     "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003"
 )
 
-# A directory's ML-KEM-768 key configuration.
-PQ_CONFIG = bytes.fromhex("010041") + bytes(1184) + bytes.fromhex("000400010003")
-
 
 class TestPostQuantum(unittest.TestCase):
     def receiver_builder(self) -> payjoin.ReceiverBuilder:
@@ -84,12 +81,8 @@ class TestPostQuantum(unittest.TestCase):
             payjoin.OhttpKeys.decode(OHTTP_KEYS),
         )
 
-    def test_pq_ohttp_keys_round_trip(self):
-        self.assertEqual(payjoin.PqOhttpKeys.decode(PQ_CONFIG).encode(), PQ_CONFIG)
-
     def test_retry_carries_the_error(self):
-        pq_ohttp_keys = payjoin.PqOhttpKeys.decode(PQ_CONFIG)
-        pq_builder = self.receiver_builder().with_post_quantum(pq_ohttp_keys)
+        pq_builder = self.receiver_builder().with_post_quantum()
         request = pq_builder.create_key_request("https://example.com")
         step = pq_builder.process_key_response(bytes(1), request.client_response)
         self.assertTrue(step.is_RETRY())

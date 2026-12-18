@@ -215,7 +215,12 @@ impl<D: Db> Service<D> {
             }
         }
 
-        let mut response = match (parts.method, path_segments.as_slice()) {
+        // HEAD is served as GET, and the body is dropped before sending.
+        let method = match parts.method {
+            Method::HEAD => Method::GET,
+            method => method,
+        };
+        let mut response = match (method, path_segments.as_slice()) {
             (Method::POST, ["", ".well-known", "ohttp-gateway"]) =>
                 self.handle_ohttp_gateway(body).await,
             (Method::GET, ["", ".well-known", "ohttp-gateway"]) =>
@@ -2253,6 +2258,34 @@ mod tests {
         let (status, body) = collect_body(res).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("Page not found"));
+    }
+
+    #[tokio::test]
+    async fn head_gets_the_same_status_and_headers_as_get() {
+        let mut svc = test_service(None).await;
+        let mailbox = format!("/{}", valid_short_id_path());
+        for path in [
+            "/",
+            mailbox.as_str(),
+            "/favicon.ico",
+            "/health",
+            "/ohttp-keys",
+            "/.well-known/ohttp-gateway",
+        ] {
+            let mut responses = Vec::new();
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(format!("http://localhost{path}"))
+                    .body(Body::empty())
+                    .unwrap();
+                responses.push(tower::Service::call(&mut svc, req).await.unwrap());
+            }
+            let (get, head) = (&responses[0], &responses[1]);
+            assert_eq!(head.status(), get.status(), "{path}");
+            assert_eq!(head.headers().get(ALLOW), get.headers().get(ALLOW), "{path}");
+            assert_eq!(head.headers().get(CONTENT_TYPE), get.headers().get(CONTENT_TYPE), "{path}");
+        }
     }
 
     // MetricsDb decorator

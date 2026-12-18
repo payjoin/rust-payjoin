@@ -2702,6 +2702,7 @@ dependencies = [
  "bhttp",
  "bitcoin-hpke",
  "bitcoin-ohttp",
+ "chacha20-poly1305",
  "libfuzzer-sys",
  "payjoin",
  "payjoin-ffi",

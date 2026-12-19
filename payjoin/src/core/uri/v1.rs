@@ -105,19 +105,19 @@ mod tests {
         let uri =
             "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pjos=1&pjos=1&pj=HTTPS://EXAMPLE.COM/\
                    %23OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC";
-        let err = Uri::try_from(uri).expect_err("duplicate pjos param should fail to parse");
+        assert!(crate::uri::parses_without_payjoin(uri));
         assert!(matches!(
-            err.payjoin_params(),
-            Some(PjParseError(InternalPjParseError::DuplicateParams("pjos")))
+            crate::uri::payjoin_params_error(uri),
+            PjParseError(InternalPjParseError::DuplicateParams("pjos"))
         ));
         let uri =
             "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pjos=1&pj=HTTPS://EXAMPLE.COM/\
                    %23OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC&pj=HTTPS://EXAMPLE.COM/\
                    %23OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC";
-        let err = Uri::try_from(uri).expect_err("duplicate pj param should fail to parse");
+        assert!(crate::uri::parses_without_payjoin(uri));
         assert!(matches!(
-            err.payjoin_params(),
-            Some(PjParseError(InternalPjParseError::DuplicateParams("pj")))
+            crate::uri::payjoin_params_error(uri),
+            PjParseError(InternalPjParseError::DuplicateParams("pj"))
         ));
     }
 
@@ -209,7 +209,7 @@ mod tests {
     fn test_userinfo_endpoint_rejected() {
         let pj = "http://abcdefghijklmnop.onion:1@evil.com/pj";
         let uri = format!("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pj={pj}");
-        assert!(Uri::try_from(uri.as_str()).is_err());
+        assert!(crate::uri::parses_without_payjoin(&uri));
         assert!(PjParam::parse(pj).is_err());
     }
 }

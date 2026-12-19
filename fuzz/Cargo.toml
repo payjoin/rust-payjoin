@@ -14,7 +14,8 @@ default = []
 arbitrary = { version = "1.0.1" }
 async-trait = { version = "0.1.89" }
 bhttp = { version = "0.6.1" }
-hpke = { package = "bitcoin-hpke", version = "0.20.1" }
+chacha20-poly1305 = { version = "0.2.1" }
+hpke = { package = "bitcoin-hpke", version = "0.20.1", features = ["mlkem"] }
 libfuzzer-sys = { version = "0.4.10" }
 ohttp = { package = "bitcoin-ohttp", version = "0.20.0" }
 payjoin = { path = "../payjoin", default-features = false, features = [
@@ -107,5 +108,11 @@ bench = false
 [[bin]]
 name = "ohttp-relay-gateway-uri"
 path = "fuzz_targets/ohttp_relay/gateway_uri.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "sender-pq-key-fetch"
+path = "fuzz_targets/sender/pq_key_fetch.rs"
 doc = false
 bench = false

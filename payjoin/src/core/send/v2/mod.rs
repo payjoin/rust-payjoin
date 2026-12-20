@@ -1189,10 +1189,11 @@ mod test {
     }
 
     /// The reply secret stored when the session is created is the one that the posted
-    /// Message A exports, and the Created event persists it.
+    /// Message A exports, and the Created event persists it through serde.
     #[test]
     fn session_stores_the_reply_secret_of_its_message_a() -> Result<(), BoxError> {
         use crate::ohttp::test::{answer_classic, gateway};
+        use crate::persist::SessionPersister;
 
         let (gateway, _) = gateway();
         let persister = InMemoryPersister::default();
@@ -1205,7 +1206,12 @@ mod test {
                 crate::pq::decrypt_message_a(post.content(), &receiver.0, &mlkem_key)?;
             assert_eq!(secret.as_ref(), Some(&stored));
         }
-        let (replayed, _) = replay_event_log(&persister)?;
+        // InMemoryPersister keeps Rust values, so replay from events that went through JSON.
+        let restored = InMemoryPersister::<SessionEvent>::default();
+        for event in persister.load()? {
+            restored.save_event(serde_json::from_str(&serde_json::to_string(&event)?)?)?;
+        }
+        let (replayed, _) = replay_event_log(&restored)?;
         assert_eq!(replayed, SendSession::WithReplyKey(sender));
         Ok(())
     }

@@ -2,18 +2,17 @@
 //! against the RFC directly on HPKE so tests can produce reproducible vectors and open
 //! recorded traffic with a gateway's key.
 //!
-//! It supports the two key configurations BIP 77 uses, DHKEM(secp256k1, HKDF-SHA256) and
-//! ML-KEM-768, each with HKDF-SHA256 and ChaCha20Poly1305.
+//! It supports the key configuration BIP 77 uses, DHKEM(secp256k1, HKDF-SHA256) with
+//! HKDF-SHA256 and ChaCha20Poly1305.
 
 use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::{MlKem768, SecpK256HkdfSha256};
+use hpke::kem::SecpK256HkdfSha256;
 use hpke::rand_core::{CryptoRng, RngCore};
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 
-pub const KEM_SECP256K1: u16 = 0x0016;
-pub const KEM_ML_KEM_768: u16 = 0x0041;
+const KEM_SECP256K1: u16 = 0x0016;
 const KDF_HKDF_SHA256: u16 = 0x0001;
 const AEAD_CHACHA20POLY1305: u16 = 0x0003;
 const REQUEST_LABEL: &[u8] = b"message/bhttp request";
@@ -35,7 +34,7 @@ impl RngCore for FixedRng {
     fn next_u32(&mut self) -> u32 { unimplemented!("only fill_bytes draws randomness here") }
     fn next_u64(&mut self) -> u64 { unimplemented!("only fill_bytes draws randomness here") }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        assert_eq!(dest.len(), self.0.len(), "ikmE has the wrong length for this KEM");
+        assert_eq!(dest.len(), self.0.len(), "ikmE has the wrong length");
         dest.copy_from_slice(&self.0);
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), hpke::rand_core::Error> {
@@ -62,64 +61,29 @@ fn info(hdr: &[u8]) -> Vec<u8> {
     info
 }
 
-/// Encapsulate `bhttp` to the public key `pk` of key configuration `key_id` with KEM `kem`.
-/// `ikm_e` is the encapsulation randomness: DeriveKeyPair input for secp256k1, the FIPS 203
-/// message `m` for ML-KEM-768.
+/// Encapsulate `bhttp` to the secp256k1 public key `pk` of key configuration `key_id`. `ikm_e`
+/// is the DeriveKeyPair input of the encapsulation key.
 pub fn encapsulate_request(
     key_id: u8,
-    kem: u16,
     pk: &[u8],
     ikm_e: &[u8],
     bhttp: &[u8],
 ) -> (Vec<u8>, ResponseSecret) {
-    encapsulate_request_with_header_kem(key_id, kem, kem, pk, ikm_e, bhttp)
-}
-
-/// Like [`encapsulate_request`], but the header sent names `header_kem` while the request is
-/// sealed with `kem` and bound to a header naming `kem`, as a client trying to slip past a
-/// gateway's KEM checks would send it.
-pub fn encapsulate_request_with_header_kem(
-    key_id: u8,
-    header_kem: u16,
-    kem: u16,
-    pk: &[u8],
-    ikm_e: &[u8],
-    bhttp: &[u8],
-) -> (Vec<u8>, ResponseSecret) {
-    let info = info(&header(key_id, kem));
+    let hdr = header(key_id, KEM_SECP256K1);
     let mut rng = FixedRng(ikm_e.to_vec());
-    let (enc, ct, secret) = match kem {
-        KEM_SECP256K1 => {
-            let pk = <SecpK256HkdfSha256 as Kem>::PublicKey::from_bytes(pk).expect("valid key");
-            let (enc, mut ctx) = hpke::setup_sender::<
-                ChaCha20Poly1305,
-                HkdfSha256,
-                SecpK256HkdfSha256,
-                _,
-            >(&OpModeS::Base, &pk, &info, &mut rng)
-            .expect("encapsulation");
-            let ct = ctx.seal(bhttp, &[]).expect("seal");
-            let mut secret = [0u8; 32];
-            ctx.export(RESPONSE_LABEL, &mut secret).expect("export");
-            (enc.to_bytes().to_vec(), ct, secret)
-        }
-        KEM_ML_KEM_768 => {
-            let pk = <MlKem768 as Kem>::PublicKey::from_bytes(pk).expect("valid key");
-            let (enc, mut ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, MlKem768, _>(
-                &OpModeS::Base,
-                &pk,
-                &info,
-                &mut rng,
-            )
-            .expect("encapsulation");
-            let ct = ctx.seal(bhttp, &[]).expect("seal");
-            let mut secret = [0u8; 32];
-            ctx.export(RESPONSE_LABEL, &mut secret).expect("export");
-            (enc.to_bytes().to_vec(), ct, secret)
-        }
-        other => panic!("unsupported KEM {other:#06x}"),
-    };
-    let mut request = header(key_id, header_kem);
+    let pk = <SecpK256HkdfSha256 as Kem>::PublicKey::from_bytes(pk).expect("valid key");
+    let (enc, mut ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, SecpK256HkdfSha256, _>(
+        &OpModeS::Base,
+        &pk,
+        &info(&hdr),
+        &mut rng,
+    )
+    .expect("encapsulation");
+    let ct = ctx.seal(bhttp, &[]).expect("seal");
+    let mut secret = [0u8; 32];
+    ctx.export(RESPONSE_LABEL, &mut secret).expect("export");
+    let enc = enc.to_bytes().to_vec();
+    let mut request = hdr;
     request.extend_from_slice(&enc);
     request.extend_from_slice(&ct);
     (request, ResponseSecret { secret, enc })
@@ -202,43 +166,30 @@ pub fn secp256k1_keypair(ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
 }
 
-/// The ML-KEM-768 encapsulation key a gateway derives from `ikm`.
-pub fn ml_kem_768_public_key(ikm: &[u8]) -> Vec<u8> {
-    MlKem768::derive_keypair(ikm).1.to_bytes().to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The codec interoperates with bitcoin-ohttp in both directions for both KEMs.
+    /// The codec interoperates with bitcoin-ohttp in both directions.
     #[test]
     fn interoperates_with_bitcoin_ohttp() {
         use ohttp::hpke::{Aead, Kdf, Kem};
         let suite = vec![ohttp::SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305)];
         let ikm = [7u8; 32];
-        for (key_id, kem, pk, ikm_e) in [
-            (1, Kem::K256Sha256, secp256k1_keypair(&ikm).1, vec![9u8; 32]),
-            (2, Kem::MlKem768, ml_kem_768_public_key(&ikm), vec![9u8; 32]),
-        ] {
-            let config = ohttp::KeyConfig::derive(key_id, kem, suite.clone(), &ikm).unwrap();
-            let server = ohttp::Server::new(config.clone()).unwrap();
-            let (request, secret) =
-                encapsulate_request(key_id, u16::from(kem), &pk, &ikm_e, b"request");
-            let (bhttp, server_response) = server.decapsulate(&request).unwrap();
-            assert_eq!(bhttp, b"request");
-            let response = server_response.encapsulate(b"response").unwrap();
-            assert_eq!(open_response(&secret, &response).unwrap(), b"response");
+        let (sk, pk) = secp256k1_keypair(&ikm);
+        let config = ohttp::KeyConfig::derive(1, Kem::K256Sha256, suite, &ikm).unwrap();
+        let server = ohttp::Server::new(config.clone()).unwrap();
+        let (request, secret) = encapsulate_request(1, &pk, &[9u8; 32], b"request");
+        let (bhttp, server_response) = server.decapsulate(&request).unwrap();
+        assert_eq!(bhttp, b"request");
+        let response = server_response.encapsulate(b"response").unwrap();
+        assert_eq!(open_response(&secret, &response).unwrap(), b"response");
 
-            let (request, client_response) =
-                ohttp::ClientRequest::from_config(&config).unwrap().encapsulate(b"hello").unwrap();
-            if kem == Kem::K256Sha256 {
-                let (bhttp, secret) =
-                    open_secp256k1_request(&secp256k1_keypair(&ikm).0, &request).expect("opens");
-                assert_eq!(bhttp, b"hello");
-                let response = seal_response(&secret, &[3u8; 32], b"world");
-                assert_eq!(client_response.decapsulate(&response).unwrap(), b"world");
-            }
-        }
+        let (request, client_response) =
+            ohttp::ClientRequest::from_config(&config).unwrap().encapsulate(b"hello").unwrap();
+        let (bhttp, secret) = open_secp256k1_request(&sk, &request).expect("opens");
+        assert_eq!(bhttp, b"hello");
+        let response = seal_response(&secret, &[3u8; 32], b"world");
+        assert_eq!(client_response.decapsulate(&response).unwrap(), b"world");
     }
 }

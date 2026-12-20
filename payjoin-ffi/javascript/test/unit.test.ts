@@ -39,14 +39,6 @@ const OHTTP_KEYS = new Uint8Array([
     0x00, 0x03,
 ]).buffer;
 
-// A directory's ML-KEM-768 key configuration.
-const PQ_CONFIG = (() => {
-    const pqConfig = new Uint8Array(3 + 1184 + 6);
-    pqConfig.set([0x01, 0x00, 0x41]);
-    pqConfig.set([0x00, 0x04, 0x00, 0x01, 0x00, 0x03], 3 + 1184);
-    return pqConfig.buffer;
-})();
-
 // A consensus-encoded transaction with one input and one output. It spends
 // nothing a fresh session holds.
 const UNRELATED_TX = new Uint8Array(
@@ -201,16 +193,8 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 payjoin.OhttpKeys.decode(OHTTP_KEYS),
             );
 
-        test("post-quantum keys round trip", () => {
-            assert.deepEqual(
-                new Uint8Array(payjoin.PqOhttpKeys.decode(PQ_CONFIG).encode()),
-                new Uint8Array(PQ_CONFIG),
-            );
-        });
-
         test("retry carries the error", () => {
-            const pqOhttpKeys = payjoin.PqOhttpKeys.decode(PQ_CONFIG);
-            const pqBuilder = receiverBuilder().withPostQuantum(pqOhttpKeys);
+            const pqBuilder = receiverBuilder().withPostQuantum();
             const request = pqBuilder.createKeyRequest("https://example.com");
             const step = pqBuilder.processKeyResponse(
                 new Uint8Array(1).buffer,

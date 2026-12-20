@@ -21,13 +21,6 @@ final ohttpKeys = Uint8List.fromList(
   ),
 );
 
-/// A directory's ML-KEM-768 key configuration.
-final pqConfig = Uint8List.fromList([
-  ...[0x01, 0x00, 0x41],
-  ...Uint8List(1184),
-  ...[0x00, 0x04, 0x00, 0x01, 0x00, 0x03],
-]);
-
 payjoin.ReceiverBuilder receiverBuilder() => payjoin.ReceiverBuilder(
   address: "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
   directory: "https://example.com",
@@ -184,18 +177,8 @@ void main() {
   });
 
   group("Test Post-Quantum", () {
-    test("Test post-quantum keys round trip", () {
-      expect(
-        payjoin.PqOhttpKeys.decode(bytes: pqConfig).encode(),
-        equals(pqConfig),
-      );
-    });
-
     test("Test retry carries the error", () {
-      final pqOhttpKeys = payjoin.PqOhttpKeys.decode(bytes: pqConfig);
-      final pqBuilder = receiverBuilder().withPostQuantum(
-        pqOhttpKeys: pqOhttpKeys,
-      );
+      final pqBuilder = receiverBuilder().withPostQuantum();
       final request = pqBuilder.createKeyRequest(
         ohttpRelay: "https://example.com",
       );

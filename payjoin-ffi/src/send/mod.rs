@@ -335,81 +335,25 @@ impl InitialSendTransition {
     }
 }
 
-/// Fetches the post-quantum OHTTP key configurations of the directory named in a URI that offers
-/// BIP 77's post-quantum layer, the first of two steps that fetch the receiver's keys before a
+/// Fetches the receiver's key message for a URI that offers BIP 77's post-quantum layer, before a
 /// session exists.
 ///
-/// Returned by [`PjUri::pq_config_fetch`]. [`PqConfigFetch::create_request`] asks the directory for
-/// its key configuration list, and [`PqConfigFetch::process_response`] returns the second step, a
-/// [`PqKeyFetch`], in a [`PqConfigFetchStep`].
-///
-/// Nothing of either step is persisted, so an interrupted fetch starts again here. The fetch needs
-/// no PSBT. Finish both steps before funding the Original PSBT, so that a fetch that fails leaves
-/// no coins reserved.
-#[derive(Clone, Debug, uniffi::Object)]
-pub struct PqConfigFetch(payjoin::send::v2::PqConfigFetch);
-
-impl From<payjoin::send::v2::PqConfigFetch> for PqConfigFetch {
-    fn from(value: payjoin::send::v2::PqConfigFetch) -> Self { Self(value) }
-}
-
-#[uniffi::export]
-impl PqConfigFetch {
-    /// Construct an OHTTP encapsulated request for the directory's key configuration list.
-    pub fn create_request(
-        &self,
-        ohttp_relay: String,
-    ) -> Result<RequestOhttpContext, CreateRequestError> {
-        let (req, ctx) = self.0.create_request(ohttp_relay)?;
-        Ok(RequestOhttpContext { request: req.into(), ohttp_ctx: Arc::new(ctx.into()) })
-    }
-
-    /// Process the directory's response to the request from [`PqConfigFetch::create_request`].
-    ///
-    /// Returns the step that fetches the receiver's keys, or an answer worth asking again for.
-    ///
-    /// An error is fatal: the directory refused the request, sent a response that can't be read,
-    /// or lists no usable post-quantum configuration although the URI commits to one there. End
-    /// the session. The error is never a reason to pay the URI as classic BIP 77.
-    pub fn process_response(
-        &self,
-        response: &[u8],
-        ohttp_ctx: &ClientResponse,
-    ) -> Result<PqConfigFetchStep, SenderError> {
-        use payjoin::send::v2::PqConfigFetchStep as Step;
-        let step = self
-            .0
-            .process_response(response, ohttp_ctx.into())
-            .map_err(|e| SenderError::Decapsulation(Arc::new(e.into())))?;
-        Ok(match step {
-            Step::Ready(fetch) => PqConfigFetchStep::Ready { inner: Arc::new(PqKeyFetch(fetch)) },
-            Step::Retry(e) => PqConfigFetchStep::Retry { inner: Arc::new(e.into()) },
-        })
-    }
-}
-
-/// The outcome of [`PqConfigFetch::process_response`].
-#[derive(uniffi::Enum)]
-pub enum PqConfigFetchStep {
-    /// The directory lists a post-quantum configuration. Fetch the receiver's key message with
-    /// this [`PqKeyFetch`].
-    Ready { inner: Arc<PqKeyFetch> },
-    /// The directory's answer is unusable for now. Ask again with the same [`PqConfigFetch`]. The
-    /// [`DecapsulationError`] tells whether the relay may have caused the failure.
-    Retry { inner: Arc<DecapsulationError> },
-}
-
-/// Fetches the receiver's key message, the second of two steps that fetch the receiver's keys
-/// before a session exists.
-///
-/// Returned by [`PqConfigFetch::process_response`]. [`PqKeyFetch::create_request`] asks for the key
-/// message, and [`PqKeyFetch::process_response`] checks it against the URI.
+/// Returned by [`PjUri::pq_key_fetch`]. [`PqKeyFetch::create_request`] asks for the key message,
+/// and [`PqKeyFetch::process_response`] checks it against the URI.
 ///
 /// A receiver shares its URI only once the directory has stored its key message, so the key
 /// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
 /// key message, and [`PqKeyFetch::process_response`] returns an error that ends the session.
+///
+/// Nothing of the fetch is persisted, so an interrupted fetch starts again. The fetch needs no
+/// PSBT. Finish it before funding the Original PSBT, so that a fetch that fails leaves no coins
+/// reserved.
 #[derive(Clone, Debug, uniffi::Object)]
 pub struct PqKeyFetch(payjoin::send::v2::PqKeyFetch);
+
+impl From<payjoin::send::v2::PqKeyFetch> for PqKeyFetch {
+    fn from(value: payjoin::send::v2::PqKeyFetch) -> Self { Self(value) }
+}
 
 /// The receiver's post-quantum keys, checked against the URI they were fetched for.
 ///
@@ -444,10 +388,9 @@ impl PqKeyFetch {
     /// Process the directory's response to the request from [`PqKeyFetch::create_request`].
     ///
     /// An error is fatal: the key mailbox is empty, the directory refused the request or sent a
-    /// response that can't be read, or the key message is malformed, doesn't match the URI, or
-    /// names a supported OHTTP key configuration the directory doesn't list. End the session and
-    /// don't pay the URI as classic BIP 77: the directory can cause any of these, and paying
-    /// classic would let it strip the post-quantum layer. Only
+    /// response that can't be read, or the key message is malformed or doesn't match the URI. End
+    /// the session and don't pay the URI as classic BIP 77: the directory can cause any of these,
+    /// and paying classic would let it strip the post-quantum layer. Only
     /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(
         &self,

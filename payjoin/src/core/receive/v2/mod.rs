@@ -4039,10 +4039,12 @@ pub mod test {
         Ok(())
     }
 
-    /// A post-quantum Message A makes every reply of the session post-quantum, live and when the session is replayed from its event log.
+    /// A post-quantum Message A makes every reply of the session post-quantum, live and when the
+    /// session is replayed through serde from its event log.
     #[test]
     fn process_pq_message_a() -> Result<(), BoxError> {
         use crate::ohttp::test::answer_classic;
+        use crate::persist::SessionPersister;
 
         let (gateway, session_context) = pq_session();
         let persister = InMemoryPersister::default();
@@ -4082,7 +4084,12 @@ pub mod test {
         )?;
         assert_eq!(&opened[..5], b"reply");
 
-        let (replayed, _) = replay_event_log(&persister)?;
+        // InMemoryPersister keeps Rust values, so replay from events that went through JSON.
+        let restored = InMemoryPersister::<SessionEvent>::default();
+        for event in persister.load()? {
+            restored.save_event(serde_json::from_str(&serde_json::to_string(&event)?)?)?;
+        }
+        let (replayed, _) = replay_event_log(&restored)?;
         assert_eq!(replayed, ReceiveSession::UncheckedOriginalPayload(unchecked));
         Ok(())
     }

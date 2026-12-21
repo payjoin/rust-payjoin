@@ -1136,6 +1136,110 @@ mod tests {
         assert!(reached, "a body at the limit must still reach the gateway");
     }
 
+    /// A client holding as many bootstrap tunnels as one client may is
+    /// refused another, while a client at another address still gets one.
+    /// The relay tells clients apart by the peer address the listener
+    /// attached to the request.
+    #[cfg(feature = "connect-bootstrap")]
+    #[tokio::test]
+    async fn one_client_is_limited_in_how_many_tunnels_it_holds() {
+        use std::net::SocketAddr;
+
+        use axum::extract::ConnectInfo;
+        use axum::http::Request;
+        use hyper::body::Incoming;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tower::ServiceExt;
+
+        use crate::ohttp_relay::bootstrap::MAX_TUNNELS_PER_CLIENT;
+
+        /// Serve `app` as the listener does, with upgrades, attaching `peer`
+        /// to every request as the address of its connection.
+        async fn listen_as(app: Router, peer: SocketAddr) -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let app = app.clone();
+                    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        ServiceExt::<Request<Incoming>>::oneshot(app.clone(), req)
+                    });
+                    tokio::spawn(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .with_upgrades(),
+                    );
+                }
+            });
+            addr
+        }
+
+        /// Ask the relay at `relay` for a tunnel to `gateway`, and return the
+        /// status it answers with and the connection.
+        async fn open_tunnel(relay: SocketAddr, gateway: SocketAddr) -> (u16, TcpStream) {
+            let mut stream = TcpStream::connect(relay).await.unwrap();
+            let request = format!("CONNECT {gateway} HTTP/1.1\r\nHost: {gateway}\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+            (status, stream)
+        }
+
+        // A gateway that holds every tunnel open.
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = gateway.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let tempdir = tempdir().unwrap();
+        let config = test_config(tempdir.path());
+        let sentinel_tag = generate_sentinel_tag();
+        let metrics = MetricsService::new(None);
+        // The gateway is the relay's default, so no probe asks it whether it
+        // opts in, and a relay built with its own roots reaches it on
+        // loopback.
+        let relay = crate::ohttp_relay::Service::new_with_roots(
+            sentinel_tag,
+            RootCertStore::empty(),
+            Some(format!("https://{gateway_addr}").parse().unwrap()),
+            metrics.clone(),
+            crate::ohttp_relay::AllowedPurposes::default(),
+        )
+        .await
+        .unwrap();
+        let app = build_app(Services {
+            directory: init_directory(&config, sentinel_tag, &metrics).await.unwrap(),
+            relay,
+            metrics,
+            #[cfg(feature = "access-control")]
+            geoip: None,
+        });
+        let first = listen_as(app.clone(), "8.8.8.8:40000".parse().unwrap()).await;
+        let second = listen_as(app, "9.9.9.9:40000".parse().unwrap()).await;
+
+        let mut tunnels = Vec::new();
+        for _ in 0..MAX_TUNNELS_PER_CLIENT {
+            let (status, tunnel) = open_tunnel(first, gateway_addr).await;
+            assert_eq!(status, 200, "a client gets tunnels up to its limit");
+            tunnels.push(tunnel);
+        }
+        let (status, _) = open_tunnel(first, gateway_addr).await;
+        assert_eq!(status, 503, "a client is refused a tunnel past its limit");
+        let (status, _tunnel) = open_tunnel(second, gateway_addr).await;
+        assert_eq!(status, 200, "another client still gets a tunnel");
+        holder.abort();
+    }
+
     #[tokio::test]
     async fn middleware_records_metrics() {
         use axum::body::Body;

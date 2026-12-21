@@ -48,11 +48,11 @@ pub const DEFAULT_GATEWAY: &str = "https://payjo.in";
 /// The address a request came from, as the relay's listener saw it, set as a
 /// request extension by whoever accepts the connection.
 ///
-/// Each client may have only a few gateway probes in flight at once.
-/// Requests without this extension are subject only to the relay-wide probe
-/// limit. Behind a TCP proxy that does not pass on client addresses, every
-/// request comes from the proxy, so the per-client limit is in effect a
-/// relay-wide one.
+/// Each client may have only a few gateway probes in flight, and a few
+/// bootstrap tunnels open, at once. Requests without this extension are
+/// subject only to the relay-wide probe and tunnel limits. Behind a TCP proxy
+/// that does not pass on client addresses, every request comes from the
+/// proxy, so the per-client limits are in effect relay-wide ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClientAddr(pub(crate) std::net::IpAddr);
 
@@ -295,6 +295,7 @@ async fn serve_ohttp_relay(
                         config.client.address_policy(),
                         &config.tunnel_limits,
                         &config.metrics,
+                        client,
                     )
                     .await,
                 Err(e) => Err(e),

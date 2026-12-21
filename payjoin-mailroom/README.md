@@ -60,12 +60,12 @@ file descriptor count and soft limit: the local view of connection pressure.
 Four integers a week. Each covers the most recently completed
 Monday-to-Monday UTC week:
 
-| Gauge                           | Meaning                                                |
-| ------------------------------- | ------------------------------------------------------ |
-| `http_requests_weekly`          | HTTP requests completed                                |
-| `http_requests_started_weekly`  | HTTP requests started                                  |
-| `db_entries_weekly`             | mailbox entries written                                |
-| `bootstrap_tunnel_sheds_weekly` | OHTTP bootstrap tunnels refused at the concurrency cap |
+| Gauge                           | Meaning                                                               |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `http_requests_weekly`          | HTTP requests completed                                               |
+| `http_requests_started_weekly`  | HTTP requests started                                                 |
+| `db_entries_weekly`             | mailbox entries written                                               |
+| `bootstrap_tunnel_sheds_weekly` | OHTTP bootstrap tunnels refused at the relay-wide or per-client limit |
 
 The rules, each pinned by a unit test in `src/metrics.rs` or `src/telemetry.rs`:
 
@@ -176,6 +176,13 @@ socket, are therefore not limited per client, only by the relay-wide number of
 probes. If your proxy connects from a public address, all clients share that
 address's limit of two probes. A probe gives up after 3 seconds, or 2 seconds
 if it cannot connect.
+
+Bootstrap tunnels, the CONNECT and WebSocket requests that fetch a gateway's
+keys, are limited the same way: each client may have 16 open at once, out of
+1024 for the whole relay, and a request past either limit gets `503 Service
+Unavailable` with a `Retry-After` of the 60 seconds a tunnel may stay open.
+Clients are told apart as for probes, so behind a proxy on a loopback or
+private address only the relay-wide limit applies.
 
 The relay connects only to publicly routable gateway addresses, for probes,
 forwarded requests and bootstrap tunnels alike, so clients cannot use it to

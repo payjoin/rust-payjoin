@@ -285,7 +285,8 @@ pub struct MetricsService {
     http_requests_in_flight: UpDownCounter<i64>,
     /// Number of OHTTP bootstrap tunnels open right now
     active_tunnels: UpDownCounter<i64>,
-    /// Total OHTTP bootstrap tunnels shed at the concurrency cap
+    /// Total OHTTP bootstrap tunnels shed at the relay-wide or per-client
+    /// concurrency limit
     tunnel_sheds_total: Counter<u64>,
     /// Total v1/v2 mailbox entries written, labelled by `version`
     db_entries_total: Counter<u64>,
@@ -357,7 +358,10 @@ impl MetricsService {
 
         let tunnel_sheds_total = meter
             .u64_counter(TUNNEL_SHEDS)
-            .with_description("Total OHTTP bootstrap tunnels shed at the concurrency cap")
+            .with_description(
+                "Total OHTTP bootstrap tunnels shed at the relay-wide or per-client \
+                 concurrency limit",
+            )
             .build();
 
         let db_entries_total = meter

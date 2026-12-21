@@ -153,9 +153,13 @@ mod integration {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.add(cert.clone()).unwrap();
 
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
             let https = HttpsConnectorBuilder::new()
                 .with_tls_config(config)
@@ -238,9 +242,13 @@ mod integration {
 
                 let mut root_store = rustls::RootCertStore::empty();
                 root_store.add(cert).unwrap();
-                let config = tokio_rustls::rustls::ClientConfig::builder()
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth();
+                let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+                    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
 
                 let (ws_stream, _res) =
                     connect_async(format!("ws://0.0.0.0:{}/{}", relay_port, gateway.to_uri()))
@@ -395,10 +403,14 @@ mod integration {
 
         fn build_tls_acceptor(cert: Certificate) -> TlsAcceptor {
             let (key, cert) = cert_to_key_cert_der(cert);
-            let server_config = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap();
+            let server_config = ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
             tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
         }
     }

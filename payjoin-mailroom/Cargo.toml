@@ -100,7 +100,7 @@ url = { version = "2.5.0", optional = true }
 ignored = ["psm"]
 
 [dev-dependencies]
-mockito = "1.7.0"
+mockito = { version = "1.7.0", default-features = false, features = ["color"] }
 opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 payjoin-test-utils = { path = "../payjoin-test-utils" }
 rcgen = "0.12"

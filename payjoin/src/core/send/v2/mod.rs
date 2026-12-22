@@ -123,9 +123,10 @@ impl SenderBuilder {
     /// Use BIP 77's post-quantum layer in this session, with the receiver's keys from a
     /// [`PqKeyFetch`].
     ///
-    /// Every message of the session then carries the ML-KEM-768 layer. A session built without
-    /// this call is classic, also when the URI offers the layer. Keys passed in a later call
-    /// replace those of an earlier one.
+    /// The Message A that carries the Original PSBT then has the ML-KEM-768 layer inside its
+    /// secp256k1 HPKE encryption. The receiver's replies are secp256k1 HPKE encryptions keyed with
+    /// a secret exported from that layer. A session built without this call is classic, also when
+    /// the URI offers the layer. Keys passed in a later call replace those of an earlier one.
     ///
     /// The session can't be downgraded: a classic reply fails it. To pay as classic instead, start
     /// from a new [`SenderBuilder`].

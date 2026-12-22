@@ -5,8 +5,8 @@
 This release adds BIP 77's optional post-quantum layer to the v2 receiver
 and sender, parses URIs under BIP 321, and fixes a set of receiver bugs
 that could lose funds, panic, or weaken privacy. The `io` feature now
-falls back to aws-lc-rs, whose client prefers a hybrid post-quantum TLS
-key exchange, when no rustls `CryptoProvider` is installed.
+falls back to aws-lc-rs, which prefers a hybrid post-quantum TLS key
+exchange, when no rustls `CryptoProvider` is installed.
 
 Selected Improvements:
 
@@ -43,7 +43,7 @@ Selected Improvements:
   outcome in a `PqKeyFetchStep`. It returns an error when the
   directory's answer won't change on another request. An empty key
   mailbox is such an error, since a receiver shares its URI only once
-  the directory has stored the key message. An error ends the session,
+  the directory has stored the key message. An error ends the attempt,
   and the sender must not then pay the URI as classic BIP 77, since
   the directory can cause any of these errors and paying classic would
   let it strip the layer. Only `PqKeyFetchStep::UnsupportedSuite`, which
@@ -106,14 +106,13 @@ Selected Improvements:
 ### Stricter URI Parsing
 
 - Some URIs that parsed before are now rejected under BIP 321's rules. Code
-  that relied on them parsing could see this as a breaking change, though it
-  is unlikely that anyone depends on it (#1975):
+  that relied on them parsing could see this as a breaking change (#1975):
   - A repeated `amount`, `label`, `message` or `pop` is an error, including
     the same key in another case (`amount=1&AMOUNT=1`). For a repeated
     `amount`, `label` or `message` the last value used to win, `pop` was
     not read at all, and a key in another case was ignored.
   - `pj` or `pjos` repeated in another case (`pj=...&PJ=...`) is an error, as
-    repeating them in the same case already was.
+    repeating them in lowercase already was.
   - A single `amount`, `pj` or `pjos` in another case is now read, so an
     invalid value (`AMOUNT=invalid`, `PJOS=2`, or a `PJ` endpoint that does not
     parse) is an error, as is `PJOS` without a `pj`. Such a key used to be

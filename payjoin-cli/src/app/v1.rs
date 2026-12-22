@@ -516,8 +516,10 @@ where
 mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use hyper::body::Frame;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -561,6 +563,35 @@ mod tests {
     #[tokio::test]
     async fn body_with_declared_length_over_limit_is_rejected_before_reading() {
         let err = read_limited_body(body(MAX_CONTENT_LENGTH + 1)).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds the maximum"), "unexpected error: {err}");
+    }
+
+    /// Goes through reqwest, as the sender does, to check that its response
+    /// still carries the declared length after the conversion.
+    #[tokio::test]
+    async fn response_with_declared_length_over_limit_is_rejected_before_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let addr = listener.local_addr().expect("listener should have an address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept should succeed");
+            let _ = stream.read(&mut [0; 4096]).await;
+            let len = MAX_CONTENT_LENGTH + 1;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.expect("write should succeed");
+            // Hold the connection open without sending the body.
+            std::future::pending::<()>().await;
+        });
+
+        // reqwest needs the process-wide provider. Another test may have
+        // installed it already.
+        let _ = crate::install_crypto_provider();
+        let response =
+            reqwest::get(format!("http://{addr}")).await.expect("request should succeed");
+        let body = Response::from(response).into_body();
+        let err = tokio::time::timeout(Duration::from_secs(5), read_limited_body(body))
+            .await
+            .expect("the declared length should be refused without waiting for the body")
+            .unwrap_err();
         assert!(err.to_string().contains("exceeds the maximum"), "unexpected error: {err}");
     }
 

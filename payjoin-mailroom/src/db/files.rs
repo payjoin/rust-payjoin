@@ -24,7 +24,7 @@ const DEFAULT_CAPACITY: usize = 1 << (1 + 12 + 8);
 #[derive(Debug)]
 struct V2WaitMapEntry {
     receiver: future::Shared<oneshot::Receiver<Arc<Vec<u8>>>>,
-    sender: oneshot::Sender<Arc<Vec<u8>>>, // TODO [u8; 7168]
+    sender: oneshot::Sender<Arc<Vec<u8>>>,
 }
 
 #[derive(Debug)]

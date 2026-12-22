@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hpke::{
     open_auth_psk, open_base, pad_plaintext, seal_auth_psk, seal_base, HpkeError, HpkeKeyPair,
-    HpkePublicKey, HpkeSecretKey, POLY1305_TAG_SIZE,
+    HpkePublicKey, HpkeSecretKey, PADDED_MESSAGE_BYTES, POLY1305_TAG_SIZE,
 };
 
 /// ML-KEM-768 encapsulation key size (FIPS 203).
@@ -43,20 +43,16 @@ const COMPRESSED_KEY_BYTES: usize = 33;
 const LEN_PREFIX_BYTES: usize = 2;
 const KEM_ID_BYTES: usize = 2;
 
-/// The size of every post-quantum message: the key message and Messages A and B. It is larger
-/// than a classic message to make room for the ML-KEM ciphertext in Message A, and leaves room in
-/// the OHTTP request for the bhttp framing and the target URL.
-pub(crate) const PQ_PADDED_MESSAGE_BYTES: usize = 7680;
 /// Room for the PSBT length prefix, the Original PSBT and the query string in a post-quantum
 /// Message A: what the outer encapsulated key and AEAD tag, the ML-KEM ciphertext, the reply key
 /// and the inner AEAD tag leave of the message.
-pub(crate) const PQ_PLAINTEXT_A_LENGTH: usize = PQ_PADDED_MESSAGE_BYTES
+pub(crate) const PQ_PLAINTEXT_A_LENGTH: usize = PADDED_MESSAGE_BYTES
     - (ELLSWIFT_ENCODING_SIZE + POLY1305_TAG_SIZE)
     - (MLKEM_CT_BYTES + COMPRESSED_KEY_BYTES + POLY1305_TAG_SIZE);
 /// Room for the reply in a post-quantum Message B.
 pub(crate) const PQ_PLAINTEXT_B_LENGTH: usize =
-    PQ_PADDED_MESSAGE_BYTES - (ELLSWIFT_ENCODING_SIZE + POLY1305_TAG_SIZE);
-const KEY_MESSAGE_PLAINTEXT_BYTES: usize = PQ_PADDED_MESSAGE_BYTES - POLY1305_TAG_SIZE;
+    PADDED_MESSAGE_BYTES - (ELLSWIFT_ENCODING_SIZE + POLY1305_TAG_SIZE);
+const KEY_MESSAGE_PLAINTEXT_BYTES: usize = PADDED_MESSAGE_BYTES - POLY1305_TAG_SIZE;
 
 pub(crate) const INFO_A_PQ: &[u8] = b"PjV2PqMsgA";
 pub(crate) const INFO_B_PQ: &[u8] = b"PjV2PqMsgB";
@@ -157,7 +153,7 @@ pub(crate) fn open_key_message(
     message: &[u8],
     receiver_key: &HpkePublicKey,
 ) -> Result<Option<[u8; EK_BYTES]>, KeyMessageError> {
-    if message.len() != PQ_PADDED_MESSAGE_BYTES {
+    if message.len() != PADDED_MESSAGE_BYTES {
         return Err(KeyMessageError::Length(message.len()));
     }
     let (ciphertext, tag) = message.split_at(KEY_MESSAGE_PLAINTEXT_BYTES);
@@ -363,16 +359,17 @@ where
 
 /// Open a Message A as a receiver that offered the post-quantum layer.
 ///
-/// A message of [`PQ_PADDED_MESSAGE_BYTES`] is tried in the post-quantum form first. If its
-/// post-quantum outer layer opens but its inner layer does not, it is rejected, never retried as
-/// classic. A message of any other length is only opened as classic, so a post-quantum one of the
-/// wrong length is rejected.
+/// Both forms are [`PADDED_MESSAGE_BYTES`] long, so the HPKE info string tells them apart: the
+/// post-quantum outer layer is tried first, and the message is opened as classic if that fails. If
+/// the outer layer opens but the inner layer does not, the message is rejected, never retried as
+/// classic. A message of any other length, such as the 7168 bytes that releases up to 1.3.0 send,
+/// is only opened as classic, so a post-quantum one of the wrong length is rejected.
 pub(crate) fn decrypt_message_a(
     message_a: &[u8],
     receiver_sk: &HpkeSecretKey,
     mlkem_sk: &MlKemSecretKey,
 ) -> Result<(Vec<u8>, HpkePublicKey, Option<ReplySecret>), HpkeError> {
-    let inner = (message_a.len() == PQ_PADDED_MESSAGE_BYTES)
+    let inner = (message_a.len() == PADDED_MESSAGE_BYTES)
         .then(|| open_base(message_a, receiver_sk, INFO_A_PQ).ok())
         .flatten();
     let inner = match inner {
@@ -412,7 +409,7 @@ pub(crate) fn encrypt_message_b<R: CryptoRng + RngCore>(
     seal_auth_psk(&body, receiver_keypair, reply_pk, INFO_B_PQ, reply_secret.psk(), rng)
 }
 
-/// Open a post-quantum Message B, which must be [`PQ_PADDED_MESSAGE_BYTES`] long. A classic
+/// Open a post-quantum Message B, which must be [`PADDED_MESSAGE_BYTES`] long. A classic
 /// Message B never opens here, so a sender that sent a post-quantum Message A rejects it.
 pub(crate) fn decrypt_message_b(
     message_b: &[u8],
@@ -420,10 +417,10 @@ pub(crate) fn decrypt_message_b(
     receiver_pk: &HpkePublicKey,
     reply_sk: &HpkeSecretKey,
 ) -> Result<Vec<u8>, HpkeError> {
-    if message_b.len() != PQ_PADDED_MESSAGE_BYTES {
+    if message_b.len() != PADDED_MESSAGE_BYTES {
         return Err(HpkeError::UnexpectedLength {
             actual: message_b.len(),
-            expected: PQ_PADDED_MESSAGE_BYTES,
+            expected: PADDED_MESSAGE_BYTES,
         });
     }
     open_auth_psk(message_b, receiver_pk, reply_sk, INFO_B_PQ, reply_secret.psk())
@@ -550,8 +547,7 @@ impl fmt::Display for KeyMessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use KeyMessageError::*;
         match self {
-            Length(len) =>
-                write!(f, "key message is {len} bytes, expected {PQ_PADDED_MESSAGE_BYTES}"),
+            Length(len) => write!(f, "key message is {len} bytes, expected {PADDED_MESSAGE_BYTES}"),
             Decryption => write!(f, "key message does not decrypt under the URI's receiver key"),
             FieldLength => write!(f, "key message field overruns the message"),
             TweakMismatch => write!(f, "keys do not tweak to the URI's receiver key"),
@@ -571,21 +567,45 @@ mod tests {
     use super::*;
 
     /// A receiver that offered the post-quantum layer still opens a classic Message A, from a
-    /// sender that does not implement it, and gets no reply secret.
+    /// sender that does not implement it, and gets no reply secret. Senders pad it to
+    /// [`PADDED_MESSAGE_BYTES`], and those of 1.3.0 and earlier to 7168 bytes.
     #[test]
     fn decrypt_message_a_accepts_classic() {
-        let receiver = HpkeKeyPair::gen_keypair();
-        let reply = HpkeKeyPair::gen_keypair();
-        let mlkem_key = MlKemSecretKey::from_seed([3; MLKEM_SEED_BYTES]);
-        let body = b"classic body".to_vec();
-        let message_a =
-            crate::hpke::encrypt_message_a(body.clone(), reply.public_key(), receiver.public_key())
-                .unwrap();
-        let (opened, reply_pk, secret) =
-            decrypt_message_a(&message_a, receiver.secret_key(), &mlkem_key).unwrap();
-        assert_eq!(&opened[..body.len()], &body[..]);
-        assert_eq!(&reply_pk, reply.public_key());
-        assert_eq!(secret, None);
+        let session = Session::new();
+        for len in [PADDED_MESSAGE_BYTES, 7168] {
+            let body =
+                vec![42; len - ELLSWIFT_ENCODING_SIZE - COMPRESSED_KEY_BYTES - POLY1305_TAG_SIZE];
+            let message_a = crate::hpke::seal_message_a(
+                &body,
+                session.reply.public_key(),
+                session.receiver.public_key(),
+                crate::hpke::INFO_A,
+                &mut hpke::rand_core::OsRng,
+            )
+            .unwrap();
+            assert_eq!(message_a.len(), len);
+            let opened =
+                decrypt_message_a(&message_a, session.receiver.secret_key(), &session.mlkem_key);
+            assert_eq!(opened, Ok((body, session.reply.public_key().clone(), None)), "{len}");
+        }
+    }
+
+    /// A Message A whose post-quantum outer layer opens is post-quantum: if its inner layer does
+    /// not open, it is rejected.
+    #[test]
+    fn message_a_with_bad_inner_layer_is_rejected() {
+        let session = Session::new();
+        let (message_a, _) = session.message_a(vec![]).unwrap();
+        let receiver = &session.receiver;
+        let mut inner = open_base(&message_a, receiver.secret_key(), INFO_A_PQ).unwrap();
+        *inner.last_mut().unwrap() ^= 1;
+        let rng = &mut hpke::rand_core::OsRng;
+        let message_a = seal_base(&inner, receiver.public_key(), INFO_A_PQ, rng).unwrap();
+        assert_eq!(message_a.len(), PADDED_MESSAGE_BYTES);
+        assert_eq!(
+            decrypt_message_a(&message_a, receiver.secret_key(), &session.mlkem_key),
+            Err(HpkeError::Hpke(hpke::HpkeError::OpenError))
+        );
     }
 
     /// The parties of a session, with fixed ML-KEM randomness.
@@ -684,8 +704,8 @@ mod tests {
         assert!(!fits(6459));
     }
 
-    /// Messages A and B that are valid but for being padded to another length, the classic one
-    /// included, are rejected, and so is a key message of another length.
+    /// Messages A and B that are valid but for being padded to another length, that of
+    /// payjoin 1.3.0 included, are rejected, and so is a key message of another length.
     #[test]
     fn wrong_message_length_is_rejected() {
         let session = Session::new();
@@ -744,9 +764,9 @@ mod tests {
         }
     }
 
-    /// The classic encryption of a reply is rejected for its form, not only for its length.
+    /// A classic Message B is as long as a post-quantum one, and is rejected for its form.
     #[test]
-    fn classic_message_b_of_pq_length_is_rejected() {
+    fn classic_message_b_is_rejected() {
         let session = Session::new();
         let (_, secret) = session.message_a(vec![]).unwrap();
         let message_b = crate::hpke::seal_message_b(
@@ -757,7 +777,7 @@ mod tests {
             &mut hpke::rand_core::OsRng,
         )
         .unwrap();
-        assert_eq!(message_b.len(), PQ_PADDED_MESSAGE_BYTES);
+        assert_eq!(message_b.len(), PADDED_MESSAGE_BYTES);
         assert_eq!(
             decrypt_message_b(
                 &message_b,
@@ -802,9 +822,9 @@ mod tests {
     fn target_url_room() {
         use crate::ohttp::{ohttp_encapsulate, OhttpEncapsulationError, PADDED_BHTTP_REQ_BYTES};
 
-        assert_eq!(PADDED_BHTTP_REQ_BYTES - PQ_PADDED_MESSAGE_BYTES, 424);
+        assert_eq!(PADDED_BHTTP_REQ_BYTES - PADDED_MESSAGE_BYTES, 424);
         let (_, keys) = crate::ohttp::test::gateway();
-        let message = [0; PQ_PADDED_MESSAGE_BYTES];
+        let message = [0; PADDED_MESSAGE_BYTES];
         let post = |authority: &str, target_len: usize| {
             let path = "/AAAAAAAAAAAAA?q=";
             let query = "q".repeat(target_len - authority.len() - path.len());

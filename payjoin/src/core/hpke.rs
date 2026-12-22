@@ -11,7 +11,13 @@ use hpke::rand_core::{CryptoRng, OsRng, RngCore};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
 
-pub const PADDED_MESSAGE_BYTES: usize = 7168;
+/// The size of every BIP 77 message, classic or post-quantum. It makes room for the ML-KEM
+/// ciphertext in a post-quantum Message A, and leaves room in the OHTTP request for the bhttp
+/// framing and the target URL.
+///
+/// Releases up to 1.3.0 send classic messages of 7168 bytes, so a classic message is opened
+/// whatever its length.
+pub const PADDED_MESSAGE_BYTES: usize = 7680;
 pub const PADDED_PLAINTEXT_A_LENGTH: usize =
     PADDED_MESSAGE_BYTES - (ELLSWIFT_ENCODING_SIZE + PUBLIC_KEY_SIZE + POLY1305_TAG_SIZE);
 pub const PADDED_PLAINTEXT_B_LENGTH: usize =
@@ -669,16 +675,16 @@ mod test {
         );
     }
 
-    /// Classic messages are 7168 bytes, the size every released version sends.
+    /// Classic messages are 7680 bytes, the size of the post-quantum ones.
     #[test]
     fn classic_message_sizes() {
         let reply = HpkeKeyPair::gen_keypair();
         let receiver = HpkeKeyPair::gen_keypair();
         let message_a =
             encrypt_message_a(vec![], reply.public_key(), receiver.public_key()).unwrap();
-        assert_eq!(message_a.len(), 7168);
+        assert_eq!(message_a.len(), 7680);
         let message_b = encrypt_message_b(vec![], &receiver, reply.public_key()).unwrap();
-        assert_eq!(message_b.len(), 7168);
+        assert_eq!(message_b.len(), 7680);
     }
 
     /// Messages A and B that payjoin 1.3.0 sent open, and hold the PSBTs of their session.

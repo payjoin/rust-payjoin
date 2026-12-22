@@ -62,12 +62,16 @@ Selected Improvements:
 - A session that uses the post-quantum layer sends its requests over
   the same OHTTP as a classic one, so its requests and responses are
   8192 bytes each. Inside them, the receiver's key message and
-  post-quantum Messages A and B are padded to 7680 bytes, where classic
-  Messages A and B are 7168 bytes. A post-quantum Message A carries the
-  Original PSBT in BIP 174 binary form, where a classic one carries it
-  in base64.
-  Classic sessions keep their sizes and format. Session logs saved by
-  payjoin 1.3.0 still replay (#2118, #2121, #2160)
+  Messages A and B, classic and post-quantum alike, are padded to 7680
+  bytes, so a directory can no longer tell classic and post-quantum
+  sessions between upgraded clients apart by the size of their
+  messages. Classic messages were 7168 bytes in payjoin 1.3.0, which
+  does not check their length, so it opens the larger ones, and this
+  version still opens the 7168 byte messages that 1.3.0 sends. A
+  post-quantum Message A carries the Original PSBT in BIP 174 binary
+  form, where a classic one carries it in base64.
+  Classic sessions keep their format. Session logs saved by
+  payjoin 1.3.0 still replay (#2118, #2121, #2160, #2173)
 - Add `OhttpKeysError::UnsupportedKem`. `OhttpKeys::decode` returns it
   for a key configuration whose KEM is not DHKEM(secp256k1,
   HKDF-SHA256), such as an ML-KEM-768 configuration, where it

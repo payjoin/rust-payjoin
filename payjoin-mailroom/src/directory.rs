@@ -963,6 +963,24 @@ mod tests {
         (status, message.content().to_vec())
     }
 
+    /// A payload the size of a BIP 77 message, classic (7168 bytes) or
+    /// post-quantum (7680 bytes), is stored and handed back intact.
+    #[tokio::test]
+    async fn bip77_messages_round_trip_through_gateway() {
+        for len in [7168, 7680] {
+            let mut svc = test_service(None).await;
+            let path = format!("/{}", valid_short_id_path());
+            let payload = vec![0x42; len];
+
+            let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
+            assert_eq!(status, StatusCode::OK, "{len}");
+
+            let (status, content) = through_gateway(&mut svc, "GET", &path, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{len}");
+            assert_eq!(content, payload);
+        }
+    }
+
     /// The largest payload a client can fit in one request is stored and
     /// handed back intact.
     #[tokio::test]

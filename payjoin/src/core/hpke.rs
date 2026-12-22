@@ -427,6 +427,7 @@ pub enum HpkeError {
     InvalidKeyLength,
     PayloadTooLarge { actual: usize, max: usize },
     PayloadTooShort,
+    UnexpectedLength { actual: usize, expected: usize },
     UnexpectedSecp256k1Error,
 }
 
@@ -460,6 +461,9 @@ impl fmt::Display for HpkeError {
                 )
             }
             PayloadTooShort => write!(f, "Payload too small"),
+            UnexpectedLength { actual, expected } => {
+                write!(f, "Message is {actual} bytes, expected {expected} bytes")
+            }
             InvalidPublicKey => write!(f, "Invalid public key"),
             UnexpectedSecp256k1Error => write!(f, "Unexpected secp256k1 error"),
         }
@@ -472,7 +476,7 @@ impl error::Error for HpkeError {
 
         match &self {
             Hpke(e) => Some(e),
-            PayloadTooLarge { .. } => None,
+            PayloadTooLarge { .. } | UnexpectedLength { .. } => None,
             InvalidKeyLength | PayloadTooShort => None,
             InvalidPublicKey => None,
             UnexpectedSecp256k1Error => None,
@@ -663,6 +667,18 @@ mod test {
                 max: PADDED_PLAINTEXT_B_LENGTH
             })
         );
+    }
+
+    /// Classic messages are 7168 bytes, the size every released version sends.
+    #[test]
+    fn classic_message_sizes() {
+        let reply = HpkeKeyPair::gen_keypair();
+        let receiver = HpkeKeyPair::gen_keypair();
+        let message_a =
+            encrypt_message_a(vec![], reply.public_key(), receiver.public_key()).unwrap();
+        assert_eq!(message_a.len(), 7168);
+        let message_b = encrypt_message_b(vec![], &receiver, reply.public_key()).unwrap();
+        assert_eq!(message_b.len(), 7168);
     }
 
     /// Test that the encrypted payloads are uniform.

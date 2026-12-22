@@ -30,7 +30,7 @@ use hpke::{Kem, Serializable};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::hpke::{seal_message_b, HpkeKeyPair, HpkeSecretKey};
+use crate::hpke::{seal_message_b, HpkeKeyPair, HpkeSecretKey, PADDED_PLAINTEXT_B_LENGTH};
 
 const VECTORS: &str = include_str!("../../../tests/vectors/bip77-pq-vectors.json");
 

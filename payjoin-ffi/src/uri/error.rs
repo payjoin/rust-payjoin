@@ -25,20 +25,3 @@ pub struct UrlParseError(#[from] payjoin::UrlParseError);
 #[uniffi::export(Debug, Display)]
 #[error(transparent)]
 pub struct IntoUrlError(#[from] payjoin::IntoUrlError);
-
-#[derive(Debug, thiserror::Error, uniffi::Object)]
-#[uniffi::export(Debug, Display)]
-#[error("{msg}")]
-pub struct FeeRateError {
-    msg: String,
-}
-
-impl FeeRateError {
-    pub(crate) fn overflow(value_sat_per_vb: u64) -> Self {
-        Self {
-            msg: format!(
-                "Fee rate {value_sat_per_vb} sat/vB exceeds the supported range for this platform"
-            ),
-        }
-    }
-}

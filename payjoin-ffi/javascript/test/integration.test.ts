@@ -274,7 +274,10 @@ class ReceiverProcessor {
         proposal: PJ<"WantsFeeRange">,
     ): Promise<PJ<"PayjoinProposal">> {
         const provisionalProposal = proposal
-            .applyFeeRange(1n, 10n)
+            .applyFeeRange(
+                this.payjoin.feeRateFromSatPerVb(1),
+                this.payjoin.feeRateFromSatPerVb(10),
+            )
             .save(this.recvPersister) as PJ<"ProvisionalProposal">;
         return this.processProvisionalProposal(provisionalProposal);
     }
@@ -588,7 +591,7 @@ function testFfiValidation(payjoin: PayjoinModule): void {
     const psbt = testUtils.originalPsbt();
     try {
         new payjoin.SenderBuilder(psbt, v2PjUri).buildRecommended(
-            18446744073709551615n,
+            payjoin.FeeRate.create({ satPerKwu: 18446744073709551615n }),
         );
         assert.fail("Expected FeeRateOutOfRange error");
     } catch (e) {
@@ -658,7 +661,7 @@ async function testIntegrationV2ToV2(
     const pjUri = session.pjUri();
     const psbt = buildSweepPsbt(sender, pjUri as PJ<"PjUri">);
     const reqCtx = new payjoin.SenderBuilder(psbt, pjUri)
-        .buildRecommended(1000n)
+        .buildRecommended(payjoin.feeRateFromSatPerKwu(1000n))
         .save(senderPersister);
 
     const request = reqCtx.createV2PostRequest(ohttpRelay);

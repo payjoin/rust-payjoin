@@ -148,7 +148,7 @@ class IntegrationTests {
             pjUri.use {
                 val originalPsbt = buildSweepPsbt(senderRpc, pjUri)
                 val withReplyKey = SenderBuilder(originalPsbt, pjUri).use { senderBuilder ->
-                    senderBuilder.buildRecommended(1000u).use { it.save(sendPersister) }
+                    senderBuilder.buildRecommended(feeRateFromSatPerKwu(1000u)).use { it.save(sendPersister) }
                 }
                 withReplyKey.use {
                     val pollingForProposal = withReplyKey.createV2PostRequest(relay).useDisposable { posted ->
@@ -340,7 +340,8 @@ class IntegrationTests {
         receiverRpc: RpcClient,
         mode: TransitionMode,
     ): PayjoinProposal {
-        val provisional = proposal.applyFeeRange(1u, 10u).use { it.save(recvPersister) }
+        val provisional = proposal.applyFeeRange(feeRateFromSatPerVb(1.0), feeRateFromSatPerVb(10.0))
+            .use { it.save(recvPersister) }
         return provisional.use { processProvisionalProposal(it, recvPersister, receiverRpc, mode) }
     }
 

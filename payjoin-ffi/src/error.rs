@@ -41,6 +41,10 @@ pub enum FfiValidationError {
     WeightOutOfRange { weight_units: u64, max_wu: u64 },
     #[error("Fee rate out of range: {value} {unit}")]
     FeeRateOutOfRange { value: u64, unit: String },
+    #[error("Invalid or out-of-range fee rate: {sat_per_vb} sat/vB")]
+    FeeRateInvalid { sat_per_vb: f64 },
+    #[error("Fee rate {sat_per_vb} sat/vB cannot be represented in steps of 0.004 sat/vB")]
+    FeeRatePrecision { sat_per_vb: f64 },
     #[error("Expiration out of range: {seconds} seconds (max {max})")]
     ExpirationOutOfRange { seconds: u64, max: u64 },
 }

@@ -21,6 +21,16 @@ struct ReceivedByAddress {
     txids: Vec<String>,
 }
 
+/// The part of the gettransaction result used by the wallet.
+///
+/// Decoded by hand because bitcoind-async-client's typed `get_transaction`
+/// requires `bip125-replaceable`, which Bitcoin Core 32 no longer returns.
+#[derive(Debug, serde::Deserialize)]
+struct WalletTransaction {
+    hex: String,
+    confirmations: i64,
+}
+
 /// Bitcoin Core 32 returns a version 2 PSBT from `walletcreatefundedpsbt`
 /// unless asked otherwise.
 const PSBT_V2_DEFAULT_CORE_VERSION: u64 = 320000;
@@ -216,16 +226,10 @@ impl BitcoindWallet {
     /// transaction and then checked for key ownership. This covers coins that
     /// `listunspent` omits, such as locked and unconfirmed coins.
     pub fn is_my_outpoint(&self, outpoint: &OutPoint) -> Result<bool> {
-        let funding_tx = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                match self.rpc.get_transaction(&outpoint.txid).await {
-                    Ok(res) => Ok(Some(res.tx)),
-                    Err(e) if e.is_tx_not_found() => Ok(None),
-                    Err(e) => Err(e),
-                }
-            })
-        })
-        .context("Failed to look up outpoint funding transaction")?;
+        let funding_tx = self
+            .wallet_transaction(&outpoint.txid)
+            .context("Failed to look up outpoint funding transaction")?
+            .map(|(tx, _)| tx);
         match funding_tx.as_ref().and_then(|tx| tx.output.get(outpoint.vout as usize)) {
             Some(txout) => self.is_mine(&txout.script_pubkey),
             None => Ok(false),
@@ -250,16 +254,28 @@ impl BitcoindWallet {
     /// negative if it conflicts with a confirmed transaction.
     #[cfg(feature = "v2")]
     pub fn get_wallet_transaction(&self, txid: &Txid) -> Result<Option<(Transaction, i64)>> {
-        let res = tokio::task::block_in_place(|| {
+        self.wallet_transaction(txid)
+    }
+
+    /// Look up a wallet transaction and its confirmation count via
+    /// `gettransaction`, returning `None` if the wallet does not know it.
+    fn wallet_transaction(&self, txid: &Txid) -> Result<Option<(Transaction, i64)>> {
+        let params = [serde_json::json!(txid.to_string())];
+        let res: Option<WalletTransaction> = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                match self.rpc.get_transaction(txid).await {
-                    Ok(rpc_res) => Ok(Some((rpc_res.tx, rpc_res.confirmations))),
+                match self.rpc.call_raw("gettransaction", &params).await {
+                    Ok(res) => Ok(Some(res)),
                     Err(e) if e.is_tx_not_found() => Ok(None),
                     Err(e) => Err(e),
                 }
             })
         })?;
-        Ok(res)
+        res.map(|res| {
+            let tx = payjoin::bitcoin::consensus::encode::deserialize_hex(&res.hex)
+                .context("Invalid transaction hex from gettransaction")?;
+            Ok((tx, res.confirmations))
+        })
+        .transpose()
     }
 
     /// Returns the txids of all wallet transactions paying `address`,

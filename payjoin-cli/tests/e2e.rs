@@ -1261,7 +1261,13 @@ mod e2e {
                 .spawn()
                 .expect("Failed to execute payjoin-cli cancel on closed session");
 
-            let raw_tx = sender.get_transaction(fallback_txid)?.into_model()?.tx;
+            // getrawtransaction rather than gettransaction: Bitcoin Core 32
+            // dropped `bip125-replaceable`, which corepc's GetTransaction
+            // type still requires.
+            let raw_tx = sender
+                .get_raw_transaction(fallback_txid)?
+                .transaction()
+                .expect("fallback tx should be decodable");
             let expected_hex = payjoin::bitcoin::consensus::encode::serialize_hex(&raw_tx);
 
             let mut cancel_again_stdout = cli_cancel_again

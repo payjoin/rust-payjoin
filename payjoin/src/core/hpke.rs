@@ -681,6 +681,40 @@ mod test {
         assert_eq!(message_b.len(), 7168);
     }
 
+    /// Messages A and B that payjoin 1.3.0 sent open, and hold the PSBTs of their session.
+    ///
+    /// The vectors are the stored messages and the session keys of a session between two payjoin
+    /// 1.3.0 parties over a local directory.
+    #[test]
+    fn released_messages_open() {
+        use bitcoin::hex::FromHex;
+        use bitcoin::Psbt;
+        use payjoin_test_utils::{PARSED_ORIGINAL_PSBT, PARSED_PAYJOIN_PROPOSAL};
+
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/payjoin-1.3.0-messages.json"))
+                .unwrap();
+        let bytes = |name: &str| Vec::<u8>::from_hex(vectors[name].as_str().unwrap()).unwrap();
+        let key_pair = |name: &str| {
+            HpkeKeyPair::from_secret_key(&HpkeSecretKey::from_bytes(&bytes(name)).unwrap())
+        };
+        let (receiver, reply) = (key_pair("receiver_sk"), key_pair("reply_sk"));
+        let (message_a, message_b) = (bytes("message_a"), bytes("message_b"));
+        assert_eq!((message_a.len(), message_b.len()), (7168, 7168));
+
+        let (body, reply_pk) = decrypt_message_a(&message_a, receiver.secret_key()).unwrap();
+        assert_eq!(&reply_pk, reply.public_key());
+        let psbt = std::str::from_utf8(&body).unwrap().lines().next().unwrap();
+        let psbt: Psbt = psbt.parse().unwrap();
+        assert_eq!(psbt.unsigned_tx, PARSED_ORIGINAL_PSBT.unsigned_tx);
+
+        let body = decrypt_message_b(&message_b, receiver.public_key().clone(), reply.secret_key())
+            .unwrap();
+        let psbt = Psbt::deserialize(&body).unwrap();
+        let receiver_input = PARSED_PAYJOIN_PROPOSAL.unsigned_tx.input[1].previous_output;
+        assert!(psbt.unsigned_tx.input.iter().any(|i| i.previous_output == receiver_input));
+    }
+
     /// Test that the encrypted payloads are uniform.
     ///
     /// This randomized test will generate a false negative with negligible probability

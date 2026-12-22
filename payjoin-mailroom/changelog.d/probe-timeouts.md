@@ -1,1 +1,0 @@
-- Give up on a gateway's opt-in probe after 3 seconds instead of 10, and on its TCP connection after 2 seconds, so gateways that never answer hold the relay's probe slots for less time. A gateway that cannot be connected to is cached as unreachable for a few seconds, like other connection errors

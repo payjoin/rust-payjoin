@@ -1,1 +1,0 @@
-- Check the Content-Type of a gateway's `allowed_purposes` response before reading its body, and stop reading after 8 KiB, so a probed gateway cannot make the relay read an unbounded body

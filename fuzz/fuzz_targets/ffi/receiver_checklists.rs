@@ -13,7 +13,7 @@ use payjoin::receive::{
 };
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_receiver_event_log, CanBroadcast, IsInputOwned, IsOutputKnown, IsScriptOwned,
+    replay_receiver_event_log, CanBroadcast, FeeRate, IsInputOwned, IsOutputKnown, IsScriptOwned,
     JsonReceiverSessionPersister, JsonReceiverSessionPersisterAsync, MaybeInputsOwned, OutPoint,
     ReceiveSession, UncheckedOriginalPayload,
 };
@@ -345,7 +345,8 @@ fn broadcast_stage(
         false => None,
         true if rare(u)? => Some(u.arbitrary::<u64>()?),
         true => Some(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_KWU)?),
-    };
+    }
+    .map(|sat_per_kwu| FeeRate { sat_per_kwu });
     let suitable = !rare(u)?;
 
     if rare(u)? {

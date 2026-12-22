@@ -497,7 +497,7 @@ fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
 }
 
 /// Read an HTTP body, refusing one longer than `MAX_CONTENT_LENGTH`.
-async fn read_limited_body<B>(body: B) -> Result<Bytes>
+pub(crate) async fn read_limited_body<B>(body: B) -> Result<Bytes>
 where
     B: Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,

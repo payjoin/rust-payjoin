@@ -11,7 +11,13 @@ use hpke::rand_core::{CryptoRng, OsRng, RngCore};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
 
-pub const PADDED_MESSAGE_BYTES: usize = 7168;
+/// The size of every BIP 77 message, classic or post-quantum. It makes room for the ML-KEM
+/// ciphertext in a post-quantum Message A, and leaves room in the OHTTP request for the bhttp
+/// framing and the target URL.
+///
+/// Releases up to 1.3.0 send classic messages of 7168 bytes, so a classic message is opened
+/// whatever its length.
+pub const PADDED_MESSAGE_BYTES: usize = 7680;
 pub const PADDED_PLAINTEXT_A_LENGTH: usize =
     PADDED_MESSAGE_BYTES - (ELLSWIFT_ENCODING_SIZE + PUBLIC_KEY_SIZE + POLY1305_TAG_SIZE);
 pub const PADDED_PLAINTEXT_B_LENGTH: usize =
@@ -669,16 +675,50 @@ mod test {
         );
     }
 
-    /// Classic messages are 7168 bytes, the size every released version sends.
+    /// Classic messages are 7680 bytes, the size of the post-quantum ones.
     #[test]
     fn classic_message_sizes() {
         let reply = HpkeKeyPair::gen_keypair();
         let receiver = HpkeKeyPair::gen_keypair();
         let message_a =
             encrypt_message_a(vec![], reply.public_key(), receiver.public_key()).unwrap();
-        assert_eq!(message_a.len(), 7168);
+        assert_eq!(message_a.len(), 7680);
         let message_b = encrypt_message_b(vec![], &receiver, reply.public_key()).unwrap();
-        assert_eq!(message_b.len(), 7168);
+        assert_eq!(message_b.len(), 7680);
+    }
+
+    /// Messages A and B that payjoin 1.3.0 sent open, and hold the PSBTs of their session.
+    ///
+    /// The vectors are the stored messages and the session keys of a session between two payjoin
+    /// 1.3.0 parties over a local directory.
+    #[test]
+    fn released_messages_open() {
+        use bitcoin::hex::FromHex;
+        use bitcoin::Psbt;
+        use payjoin_test_utils::{PARSED_ORIGINAL_PSBT, PARSED_PAYJOIN_PROPOSAL};
+
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/payjoin-1.3.0-messages.json"))
+                .unwrap();
+        let bytes = |name: &str| Vec::<u8>::from_hex(vectors[name].as_str().unwrap()).unwrap();
+        let key_pair = |name: &str| {
+            HpkeKeyPair::from_secret_key(&HpkeSecretKey::from_bytes(&bytes(name)).unwrap())
+        };
+        let (receiver, reply) = (key_pair("receiver_sk"), key_pair("reply_sk"));
+        let (message_a, message_b) = (bytes("message_a"), bytes("message_b"));
+        assert_eq!((message_a.len(), message_b.len()), (7168, 7168));
+
+        let (body, reply_pk) = decrypt_message_a(&message_a, receiver.secret_key()).unwrap();
+        assert_eq!(&reply_pk, reply.public_key());
+        let psbt = std::str::from_utf8(&body).unwrap().lines().next().unwrap();
+        let psbt: Psbt = psbt.parse().unwrap();
+        assert_eq!(psbt.unsigned_tx, PARSED_ORIGINAL_PSBT.unsigned_tx);
+
+        let body = decrypt_message_b(&message_b, receiver.public_key().clone(), reply.secret_key())
+            .unwrap();
+        let psbt = Psbt::deserialize(&body).unwrap();
+        let receiver_input = PARSED_PAYJOIN_PROPOSAL.unsigned_tx.input[1].previous_output;
+        assert!(psbt.unsigned_tx.input.iter().any(|i| i.previous_output == receiver_input));
     }
 
     /// Test that the encrypted payloads are uniform.

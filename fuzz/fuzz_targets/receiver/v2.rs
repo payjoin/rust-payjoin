@@ -71,7 +71,7 @@ type KemEncappedKey = <HpkeKem as hpke::Kem>::EncappedKey;
 /// Wire-format constants of the payjoin v2 message framing, mirroring
 /// `payjoin/src/core/hpke.rs`. Kept honest by the seed test below.
 const POLY1305_TAG_SIZE: usize = 16;
-const PADDED_MESSAGE_BYTES: usize = 7168;
+const PADDED_MESSAGE_BYTES: usize = 7680;
 const PADDED_PLAINTEXT_A_LENGTH: usize =
     PADDED_MESSAGE_BYTES - (ELLSWIFT_ENCODING_SIZE + PUBLIC_KEY_SIZE + POLY1305_TAG_SIZE);
 const INFO_A: &[u8; 8] = b"PjV2MsgA";

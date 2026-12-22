@@ -963,8 +963,9 @@ mod tests {
         (status, message.content().to_vec())
     }
 
-    /// A payload the size of a BIP 77 message, classic (7168 bytes) or
-    /// post-quantum (7680 bytes), is stored and handed back intact.
+    /// A payload the size of a BIP 77 message (7680 bytes), or of a classic
+    /// one from payjoin 1.3.0 or earlier (7168 bytes), is stored and handed
+    /// back intact.
     #[tokio::test]
     async fn bip77_messages_round_trip_through_gateway() {
         for len in [7168, 7680] {

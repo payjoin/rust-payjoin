@@ -1,5 +1,214 @@
 # Payjoin Changelog
 
+## 1.4.0
+
+This release adds BIP 77's optional post-quantum layer to the v2 receiver
+and sender, parses URIs under BIP 321, and fixes a set of receiver bugs
+that could lose funds, panic, or weaken privacy. The `io` feature now
+falls back to aws-lc-rs, whose client prefers a hybrid post-quantum TLS
+key exchange, when no rustls `CryptoProvider` is installed.
+
+Selected Improvements:
+
+### Action Required
+
+- `io` no longer enables reqwest's ring provider. Applications whose own
+  reqwest or rustls clients relied on it should install a provider at
+  startup, e.g. `rustls::crypto::aws_lc_rs::default_provider().install_default()`
+  (#2107)
+- The URI parser rejects some URIs that 1.3.0 accepted. BIP 321 matches
+  parameter keys in any case and forbids a repeated `amount`, `label`,
+  `message` or `pop`, where BIP 21 treated keys as case sensitive. So
+  `bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?label=invoice&LABEL=metadata`,
+  which parsed in 1.3.0, now fails with a duplicate `LABEL` parameter
+  error. Applications that parse URIs from other software should expect
+  such errors. Stricter URI Parsing below describes the changes (#1975)
+
+### API Additions
+
+- Add BIP 77's post-quantum layer to the `v2` receiver, for callers
+  that ask for it. `ReceiverBuilder::with_post_quantum` gives the
+  session a fresh receiver key, tweaked to commit to a fresh
+  ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
+  receiver's key message at the directory and then gives back the
+  session's initial state transition in a `PqKeyPostStep`. The amount,
+  expiration and maximum fee rate are set on the `ReceiverBuilder`
+  before `with_post_quantum`. A session that offers the
+  layer still accepts and answers classic BIP 77 messages, and refuses
+  a plaintext BIP 78 Original PSBT and closes (#2117, #2160)
+- Add BIP 77's post-quantum layer to the `v2` sender, for callers that
+  ask for it. `send::v2::PqKeyFetch` fetches the keys of a receiver
+  whose URI offers the layer, before a session exists: it fetches the
+  receiver's key message and checks it against the URI, with the
+  outcome in a `PqKeyFetchStep`. It returns an error when the
+  directory's answer won't change on another request. An empty key
+  mailbox is such an error, since a receiver shares its URI only once
+  the directory has stored the key message. An error ends the session,
+  and the sender must not then pay the URI as classic BIP 77, since
+  the directory can cause any of these errors and paying classic would
+  let it strip the layer. Only `PqKeyFetchStep::UnsupportedSuite`, which
+  says the receiver chose a suite this crate does not implement,
+  permits paying the URI as classic. `SenderBuilder::with_pq_keys`
+  takes the `PqKeys` of a `PqKeyFetchStep::Ready`. In the session it
+  builds, the Message A that carries the Original PSBT holds, inside
+  its secp256k1 HPKE encryption to the receiver key, an HPKE encryption
+  to the receiver's ML-KEM-768 key of the binary PSBT, the sender's
+  parameters and the sender's reply key. The receiver's replies are secp256k1
+  HPKE encryptions keyed with a secret exported from that inner layer,
+  so they stay confidential while either secp256k1 or ML-KEM-768 holds,
+  and the session fails on a classic reply. A sender that never fetches
+  the keys pays a URI that offers the layer as classic BIP 77, as 1.3.0
+  did (#2118, #2152)
+- A session that uses the post-quantum layer sends its requests over
+  the same OHTTP as a classic one, so its requests and responses are
+  8192 bytes each. A post-quantum Message A carries the Original PSBT
+  in BIP 174 binary form, where a classic one carries it in base64.
+  Classic sessions keep their sizes and format. Session logs saved by
+  payjoin 1.3.0 still replay (#2118, #2121, #2160)
+- Add `OhttpKeysError::UnsupportedKem`. `OhttpKeys::decode` returns it
+  for a key configuration whose KEM is not DHKEM(secp256k1,
+  HKDF-SHA256), such as an ML-KEM-768 configuration, where it
+  returned `OhttpKeysError::Decode` (#2113)
+- Add `io::Error::is_directory_response_error`. It returns `true` when the
+  payjoin directory answered a request for its OHTTP keys, but with an
+  error status, a body that is too large, or keys that do not decode. For
+  an `https` directory the OHTTP relay only tunnels TLS to the directory,
+  so an application can blame the directory rather than the relay (#2110)
+- Add `is_ohttp_decapsulation_failure` to `send::v2::DecapsulationError`,
+  `send::ResponseError`, `send::ValidationError` and
+  `receive::ProtocolError`. It returns `true`
+  when the directory's response failed OHTTP decapsulation or was not the
+  size of an encapsulated response. The OHTTP relay may have produced such
+  a response, so an application can try another OHTTP relay right away
+  (#2110)
+
+### Dependencies
+
+- Upgrade `bitcoin_uri` from 0.1 to 0.2, which parses BIP 321 URIs. The `Uri`
+  and `PjUri` API is unchanged (#1975)
+- Upgrade `bitcoin-hpke` from 0.20.0 to 0.20.1 and `bitcoin-ohttp` from
+  0.7.0 to 0.20.0, their published crates.io releases (#2133)
+- `io` now uses aws-lc-rs instead of ring when no rustls `CryptoProvider`
+  is installed. Its client prefers the hybrid post-quantum
+  X25519MLKEM768 key exchange. Building it needs a C compiler and, on
+  some targets, CMake (#2107)
+- The `rustls` dependency, which `io` and `_manual-tls` enable, enables
+  rustls's `aws-lc-rs` and `prefer-post-quantum` features in place of
+  `ring` (#2107)
+- `io` now depends on `webpki-roots` 1.0 directly, enables the `rustls`
+  dependency itself, and enables reqwest's
+  `rustls-tls-webpki-roots-no-provider` feature in place of `rustls-tls`
+  (#2107, #2149)
+- `v2` now depends on `chacha20-poly1305` 0.2 and enables
+  `bitcoin-hpke`'s `mlkem` feature, which BIP 77's post-quantum layer
+  uses (#2115)
+
+### Stricter URI Parsing
+
+- Some URIs that parsed before are now rejected under BIP 321's rules. Code
+  that relied on them parsing could see this as a breaking change, though it
+  is unlikely that anyone depends on it (#1975):
+  - A repeated `amount`, `label`, `message` or `pop` is an error, including
+    the same key in another case (`amount=1&AMOUNT=1`). For a repeated
+    `amount`, `label` or `message` the last value used to win, `pop` was
+    not read at all, and a key in another case was ignored.
+  - `pj` or `pjos` repeated in another case (`pj=...&PJ=...`) is an error, as
+    repeating them in the same case already was.
+  - A single `amount`, `pj` or `pjos` in another case is now read, so an
+    invalid value (`AMOUNT=invalid`, `PJOS=2`, or a `PJ` endpoint that does not
+    parse) is an error, as is `PJOS` without a `pj`. Such a key used to be
+    ignored.
+  - An unknown `req-` parameter whose prefix is in another case (`REQ-foo=1`)
+    is an error, as one with a lowercase prefix already was. It used to be
+    ignored.
+  - An address parameter (`bc`, `tb` or `bcrt`) whose value is not a segwit
+    address of the network its key names, such as `bc=tb1...`, is an error.
+    These parameters used to be ignored.
+- `PjUri::set_amount` now leaves out a `label` or `message` that is not valid
+  UTF-8, where it used to keep the raw value (#1975)
+
+### Bug Fixes
+
+- Fix `Receiver<WantsInputs>::contribute_inputs` crediting a second
+  contribution to fees instead of the change output, so splitting the
+  receiver's inputs across calls lost funds to the miner and could
+  reject a smaller later batch as below the minimum (#2047)
+- Reject a drain script that a sender output carries. It let the change
+  index resolve to that sender output, crediting the receiver's change to
+  the sender and then panicking in `apply_fee_range` (#2047)
+- Keep inputs contributed through `contribute_inputs` unsigned in the
+  proposal. A `scriptSig` or witness left on the `TxIn` could make the
+  proposal fail to parse or stop matching the persisted session (#2047)
+- `Receiver<WantsFeeRange>::apply_fee_range` returns an error instead of
+  overflowing when heavy receiver inputs at a high fee rate push the fee
+  past the range of an amount. Each input weight and fee rate could be
+  valid on its own while their product panicked in debug builds or
+  wrapped to a tiny fee in release builds (#2126)
+- Reporting a fee above the receiver's maximum fee rate no longer
+  overflows while computing the proposed rate for a fee that large (#2126)
+- `Receiver<WantsOutputs>::replace_receiver_outputs` rejects a
+  replacement output identical to the output the sender designated for
+  its fee contribution. The sender's contribution could otherwise be
+  taken from the receiver's copy instead of the sender's output (#2126)
+- `WantsInputs::try_preserving_privacy` compares candidates against the
+  receiver output's value after the contribution. It used the value
+  before, so when the receiver output was the smaller one it could pick
+  a candidate that does not avoid UIH2 (#2126)
+- `WantsInputs::contribute_inputs` draws each insertion index from the
+  inputs present so far. It drew from the inputs before the call, so
+  when contributing several inputs the later ones could only land among
+  the first positions, skewing the input order (#2126)
+- The sender rejects a proposal in which an input contributed by the
+  receiver carries UTXO information that contradicts the outpoint it
+  spends: a `non_witness_utxo` whose txid differs from the outpoint, or a
+  `witness_utxo` that differs from the output of the `non_witness_utxo`.
+  An input that carries only a `witness_utxo` is accepted as before (#2109)
+- The sender computes the fees of the Original PSBT and of the proposal
+  from the same previous outputs its weight checks read, with checked
+  arithmetic, so the absolute fee, the fee contribution and the fee rate
+  checks agree on every spent value (#2109)
+- The sender rejects a proposal in which an input contributed by the
+  receiver is not finalized. A final script field that is present but empty
+  no longer counts as finalized (#2063)
+- A directory response that fails OHTTP decapsulation is now a transient
+  error instead of a fatal one. The OHTTP relay can return such a response
+  in place of the directory's, so a relay could close a sender session or
+  move a receiver session to its fallback. A response that decapsulates
+  but is not valid binary HTTP is still fatal (#2110)
+- `io::fetch_ohttp_keys` no longer follows a redirect from an `https`
+  directory to an `http` URL, where the OHTTP relay could change the
+  response (#2110)
+- Stop `io::Error` from repeating a wrapped error's message in its source
+  chain. `Display` now describes the failure and `source()` carries the
+  underlying cause, so a chain-aware printer such as anyhow's `{:#}`
+  reports the cause once instead of twice (#2098)
+- Accept URIs that mark the payjoin parameters as required with `req-pj` or
+  `req-pjos`. BIP 321 lets a URI require any parameter the payer must
+  understand, and payjoin understands both, but they were rejected as unknown
+  required parameters. Any other unknown `req-` parameter is still rejected
+  (#1975)
+- Match URI keys case-insensitively, as BIP 321 requires. Upper-case keys used
+  to be ignored, so a URI with `PJ=` did not request payjoin and one with
+  `AMOUNT=` parsed without an amount. Both are read now (#1975)
+- A `PjUri` parsed from a string prints that string unchanged. It used to be
+  rebuilt from the parameters payjoin reads, which dropped any other parameter
+  such as `lightning` or `sp`. `PjUri::set_amount` still rebuilds the URI and
+  drops them (#1975)
+- A v2 `pj` endpoint keeps BIP 77's `PQ` fragment parameter, as it appeared
+  in the URI, when it is parsed, written back out, and saved with a session.
+  It used to be dropped whenever payjoin rebuilt the endpoint, so the rebuilt
+  endpoint no longer offered the post-quantum layer (#2111)
+- Fix `Url::parse` parsing some IP hosts incorrectly by replacing the
+  hand-rolled parser with `core::net::Ipv4Addr` and `Ipv6Addr` (#2127)
+
+### Documentation
+
+- Point the crate docs at the v2 entry points, move the integration
+  examples into them, add `Uri` and `PjUri` parsing examples, dedupe the
+  OHTTP privacy warning, link the v2 sender typestates to `Sender`, and
+  name the typestate each v2 sender step yields (#1956, #1961, #1962,
+  #1964, #2076)
+
 ## 1.3.0
 
 This release changes how a receiver learns which transaction resolved its

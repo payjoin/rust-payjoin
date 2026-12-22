@@ -5,6 +5,7 @@ mod integration {
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use hex::FromHex;
     use http_body_util::combinators::BoxBody;
@@ -20,6 +21,7 @@ mod integration {
     use payjoin_mailroom::ohttp_relay::*;
     use payjoin_test_utils::init_ohttp_relay;
     use rcgen::Certificate;
+    use rustls::crypto::CryptoProvider;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tempfile::NamedTempFile;
     use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +35,12 @@ mod integration {
                 .install_default()
                 .expect("Failed to install default crypto provider");
         });
+    }
+
+    /// The provider `init_crypto_provider` installs.
+    fn crypto_provider() -> Arc<CryptoProvider> {
+        init_crypto_provider();
+        CryptoProvider::get_default().cloned().expect("crypto provider should be installed")
     }
 
     const ENCAPSULATED_REQ: &str = "010020000100014b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b4726374e469135906992e1268c594d2a10c695d858c40a026e7965e7d86b83dd440b2c0185204b4d63525";
@@ -153,13 +161,11 @@ mod integration {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.add(cert.clone()).unwrap();
 
-            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
 
             let https = HttpsConnectorBuilder::new()
                 .with_tls_config(config)
@@ -242,13 +248,12 @@ mod integration {
 
                 let mut root_store = rustls::RootCertStore::empty();
                 root_store.add(cert).unwrap();
-                let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(
-                    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-                )
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+                let config =
+                    tokio_rustls::rustls::ClientConfig::builder_with_provider(crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(root_store)
+                        .with_no_client_auth();
 
                 let (ws_stream, _res) =
                     connect_async(format!("ws://0.0.0.0:{}/{}", relay_port, gateway.to_uri()))
@@ -403,14 +408,12 @@ mod integration {
 
         fn build_tls_acceptor(cert: Certificate) -> TlsAcceptor {
             let (key, cert) = cert_to_key_cert_der(cert);
-            let server_config = ServerConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+            let server_config = ServerConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
             tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
         }
     }

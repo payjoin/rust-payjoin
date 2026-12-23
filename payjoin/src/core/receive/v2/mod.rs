@@ -2215,8 +2215,14 @@ impl Receiver<HasReplyableError> {
         }
     }
 
-    /// Construct an OHTTP encapsulated POST request to post the replyable error to the
+    /// Construct an OHTTP encapsulated request to post the replyable error to the
     /// Payjoin directory so it can be retrieved by the sender.
+    ///
+    /// - v2 sender (has a reply key): POST the error, encrypted as Message B, to the
+    ///   sender's reply mailbox.
+    /// - v1 sender (no reply key): PUT a generic `unavailable` error as cleartext to the
+    ///   receiver's own mailbox, where the directory answers the waiting BIP 78 request,
+    ///   as [`Receiver<PayjoinProposal>::create_post_request`] does with the proposal.
     pub fn create_error_request(
         &self,
         ohttp_relay: impl IntoUrl,
@@ -2225,21 +2231,23 @@ impl Receiver<HasReplyableError> {
         if session_context.expiration.elapsed() {
             return Err(InternalCreateRequestError::Expired(self.session_context.expiration).into());
         }
-        let mailbox =
-            mailbox_endpoint(&session_context.directory, &session_context.reply_mailbox_id());
-        let body = {
-            let error_reply = self.error_reply.to_json().to_string().into_bytes();
-            if let Some(reply) = session_context.encrypt_reply(error_reply)? {
-                reply
-            } else {
+        let error_reply = self.error_reply.to_json().to_string().into_bytes();
+        let (mailbox, body, method) = match session_context.encrypt_reply(error_reply)? {
+            Some(reply) => (session_context.reply_mailbox_id(), reply, "POST"),
+            None => {
                 // Post a generic unavailable error message in the case where we don't have a reply key
                 let err =
                     JsonReply::new(crate::error_codes::ErrorCode::Unavailable, "Receiver error");
-                err.to_json().to_string().as_bytes().to_vec()
+                (
+                    session_context.proposal_mailbox_id(),
+                    err.to_json().to_string().into_bytes(),
+                    "PUT",
+                )
             }
         };
+        let mailbox = mailbox_endpoint(&session_context.directory, &mailbox);
         let (body, ohttp_ctx) =
-            ohttp_encapsulate(&session_context.ohttp_keys, "POST", mailbox.as_str(), Some(&body))
+            ohttp_encapsulate(&session_context.ohttp_keys, method, mailbox.as_str(), Some(&body))
                 .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
         let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
         Ok((req, ohttp_ctx))
@@ -3472,6 +3480,43 @@ pub mod test {
 
         let (_req, _ctx) = receiver.create_error_request(EXAMPLE_URL)?;
 
+        Ok(())
+    }
+
+    /// A BIP 78 sender gets its error reply the way it gets a proposal, by a PUT to the
+    /// receiver's mailbox. A v2 sender gets it in its reply mailbox.
+    #[test]
+    fn create_error_request_targets_sender_version() -> Result<(), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let gateway = payjoin_test_utils::ohttp_server();
+        let error_request = |session_context: SessionContext| {
+            let receiver = Receiver {
+                state: HasReplyableError { error_reply: mock_err(), fallback_tx: None },
+                session_context,
+            };
+            let (req, _ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+            Ok::<_, BoxError>(answer_classic(&gateway, &req.body, 200, &[]).0)
+        };
+        let mailbox_path =
+            |id: ShortId| mailbox_endpoint(&SHARED_CONTEXT.directory, &id).path().to_string();
+
+        let v1 = error_request(SHARED_CONTEXT.clone())?;
+        assert_eq!(v1.control().method(), Some(&b"PUT"[..]));
+        assert_eq!(
+            v1.control().path(),
+            Some(mailbox_path(SHARED_CONTEXT.proposal_mailbox_id()).as_bytes())
+        );
+        let reply: serde_json::Value = serde_json::from_slice(v1.content())?;
+        assert_eq!(reply["errorCode"], "unavailable");
+
+        let reply_key = HpkeKeyPair::gen_keypair().public_key().clone();
+        let v2 = error_request(SessionContext {
+            reply_key: Some(reply_key.clone()),
+            ..SHARED_CONTEXT.clone()
+        })?;
+        assert_eq!(v2.control().method(), Some(&b"POST"[..]));
+        assert_eq!(v2.control().path(), Some(mailbox_path(ShortId::from(&reply_key)).as_bytes()));
         Ok(())
     }
 

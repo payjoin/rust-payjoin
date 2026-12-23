@@ -335,7 +335,10 @@ impl<D: Db> Service<D> {
         let req = collect_body(body).await?;
 
         let body_str = std::str::from_utf8(&req).map_err(|e| HandlerError::BadRequest(e.into()))?;
-        self.check_v1_blocklist(body_str).await?;
+        // An error reply holds no addresses to screen, and isn't a PSBT to parse.
+        if !is_v1_error_reply(body_str) {
+            self.check_v1_blocklist(body_str).await?;
+        }
 
         match self.db.post_v1_response(&id, req.into()).await {
             Ok(_) => Ok(ok_response),
@@ -664,6 +667,10 @@ fn not_found() -> Response<Body> {
 fn empty() -> Body { Body::empty() }
 
 fn full<T: Into<Bytes>>(chunk: T) -> Body { Body::from(chunk.into()) }
+
+/// Whether a receiver's V1 response is BIP 78 error JSON rather than a
+/// proposal PSBT, whose base64 never starts with `{`.
+fn is_v1_error_reply(body: &str) -> bool { body.trim_start().starts_with('{') }
 
 enum ScreenResult {
     Blocked,
@@ -1250,6 +1257,12 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, V1_REJECT_RES_JSON);
+    }
+
+    #[test]
+    fn v1_error_reply_is_told_from_a_psbt() {
+        assert!(is_v1_error_reply(r#"{"errorCode":"unavailable","message":"Receiver error"}"#));
+        assert!(!is_v1_error_reply(&make_test_psbt_base64("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")));
     }
 
     #[test]

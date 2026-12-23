@@ -174,13 +174,25 @@ pub(crate) fn process_get_res(
     }
 }
 
+/// What the directory did with a message posted to a mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Posted {
+    /// The mailbox holds the message: the directory stored it, or already held
+    /// these exact bytes (`200 OK`).
+    Stored,
+    /// The mailbox already holds a different message, which the directory
+    /// keeps (`409 Conflict`).
+    Conflict,
+}
+
 pub(crate) fn process_post_res(
     res: &[u8],
     ohttp_context: OhttpResponse,
-) -> Result<(), DirectoryResponseError> {
+) -> Result<Posted, DirectoryResponseError> {
     let response = process_ohttp_res(res, ohttp_context)?;
     match response.status() {
-        http::StatusCode::OK => Ok(()),
+        http::StatusCode::OK => Ok(Posted::Stored),
+        http::StatusCode::CONFLICT => Ok(Posted::Conflict),
         status_code => Err(DirectoryResponseError::UnexpectedStatusCode(status_code)),
     }
 }

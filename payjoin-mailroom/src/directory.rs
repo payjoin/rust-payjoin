@@ -289,17 +289,24 @@ impl<D: Db> Service<D> {
         }
     }
 
+    /// Store a message in a mailbox.
+    ///
+    /// Answers `200 OK` if the message is stored, or if the mailbox already
+    /// holds these exact bytes, so a client can repeat a request whose
+    /// response it lost. Answers `409 Conflict` if the mailbox holds
+    /// different bytes, which are kept.
     async fn post_mailbox(&self, id: &str, body: Body) -> Result<Response<Body>, HandlerError> {
-        let none_response = Response::builder().status(StatusCode::OK).body(empty())?;
         let id = ShortId::from_str(id)?;
         let req = collect_body(body).await?;
         if req.len() > MAX_MAILBOX_PAYLOAD_BYTES {
             return Err(HandlerError::PayloadTooLarge);
         }
-        match self.db.post_v2_payload(&id, req.into()).await {
-            Ok(_) => Ok(none_response),
-            Err(e) => Err(handle_db_error(e)),
-        }
+        let status = match self.db.post_v2_payload(&id, req.into()).await {
+            Ok(Some(())) => StatusCode::OK,
+            Ok(None) => StatusCode::CONFLICT,
+            Err(e) => return Err(handle_db_error(e)),
+        };
+        Ok(Response::builder().status(status).body(empty())?)
     }
 
     async fn get_mailbox(&self, id: &str) -> Result<Response<Body>, HandlerError> {
@@ -995,6 +1002,27 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{len}");
             assert_eq!(content, payload);
         }
+    }
+
+    /// Reposting the bytes a mailbox holds succeeds, so a client can repeat a
+    /// request whose response it lost. Posting different bytes is a conflict
+    /// and leaves the stored message in place.
+    #[tokio::test]
+    async fn mailbox_repost_succeeds_only_with_identical_bytes() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+        let payload = vec![0x42; 7680];
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
+        assert_eq!(status, StatusCode::OK, "an identical repost is not a conflict");
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &[0x43; 7680]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, content) = through_gateway(&mut svc, "GET", &path, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content, payload, "the first message is kept");
     }
 
     /// The largest payload a client can fit in one request is stored and

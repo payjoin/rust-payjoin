@@ -64,6 +64,9 @@ pub trait Db: Clone + Send + Sync + 'static {
     type OperationalError: SendableError + 'static;
 
     /// Store a v2 payload.
+    ///
+    /// Returns `None` if the mailbox already holds a different payload, which
+    /// is kept. Storing the payload a mailbox already holds succeeds.
     fn post_v2_payload(
         &self,
         mailbox_id: &ShortId,

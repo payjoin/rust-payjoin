@@ -41,7 +41,7 @@ use super::*;
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
-use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse};
+use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse, Posted};
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
@@ -538,7 +538,9 @@ impl Sender<WithReplyKey> {
     ///
     /// This function decapsulates the response using the provided OHTTP context. A
     /// successful encapsulated response status indicates that the Original PSBT has been
-    /// accepted. Otherwise, it returns an error with the encapsulated response status code.
+    /// accepted. So does `409 Conflict`, which means the receiver's mailbox already holds a
+    /// message, such as one from an earlier post whose response was lost, so the sender keeps
+    /// polling. Otherwise, it returns an error with the encapsulated response status code.
     ///
     /// Returns a [`MaybeFatalTransition`] that, once successfully persisted, yields a
     /// [`Sender<PollingForProposal>`] to poll for the receiver's Payjoin proposal.
@@ -549,7 +551,7 @@ impl Sender<WithReplyKey> {
     ) -> MaybeFatalTransition<SessionEvent, Sender<PollingForProposal>, DecapsulationError, (), Self>
     {
         match process_post_res(response, post_ctx) {
-            Ok(()) => {}
+            Ok(Posted::Stored | Posted::Conflict) => {}
             Err(e) =>
                 if e.is_fatal() {
                     return MaybeFatalTransition::fatal(
@@ -981,6 +983,25 @@ mod test {
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
         assert_nothing_persisted(&persister);
+        Ok(())
+    }
+
+    /// A conflict means the receiver's mailbox already holds a message, such as the Original
+    /// PSBT from an earlier post whose response was lost, so the sender goes on to poll.
+    #[test]
+    fn conflict_response_to_original_psbt_polls() -> Result<(), BoxError> {
+        let expiration = Time::from_now(Duration::from_secs(60))?;
+        let sender = create_sender_context(expiration)?;
+        let (req, ctx) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::default();
+
+        sender.process_response(&response, ctx).save(&persister)?;
+
+        let inner = persister.inner.lock().expect("Shouldn't be poisoned");
+        assert_eq!(inner.events, vec![SessionEvent::PostedOriginalPsbt()]);
+        assert!(!inner.is_closed);
         Ok(())
     }
 

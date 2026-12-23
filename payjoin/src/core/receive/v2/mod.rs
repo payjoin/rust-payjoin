@@ -51,8 +51,8 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse,
+    ohttp_encapsulate, process_get_res, process_post_res, DirectoryResponseError,
+    OhttpEncapsulationError, OhttpKeys, OhttpResponse, Posted,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -1003,13 +1003,22 @@ impl PqReceiverBuilder {
     ///
     /// An `Err` is fatal: the directory refused the request with a client error status or
     /// answered with a malformed response, so asking again would get the same answer. An error that another request may cure is returned in [`PqKeyPostStep::Retry`].
+    ///
+    /// A `409 Conflict` means the key mailbox holds a different key message, so a sender
+    /// would not find this session's key there. It is fatal, and the URI must not be shared.
     pub fn process_key_response(
         self,
         res: &[u8],
         ohttp_context: OhttpResponse,
     ) -> Result<PqKeyPostStep, ProtocolError> {
         match process_post_res(res, ohttp_context) {
-            Ok(()) => Ok(PqKeyPostStep::Stored(initialize(self.session_context))),
+            Ok(Posted::Stored) => Ok(PqKeyPostStep::Stored(initialize(self.session_context))),
+            Ok(Posted::Conflict) => Err(ProtocolError::V2(
+                InternalSessionError::DirectoryResponse(
+                    DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::CONFLICT),
+                )
+                .into(),
+            )),
             Err(e) => {
                 let is_fatal = e.is_fatal();
                 let e = ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
@@ -2148,7 +2157,9 @@ impl Receiver<PayjoinProposal> {
         Self,
     > {
         match process_post_res(res, ohttp_context) {
-            Ok(_) => MaybeFatalTransition::success(
+            // A conflict means the sender's reply mailbox already holds a message, most
+            // likely the proposal from an earlier post whose response was lost.
+            Ok(Posted::Stored | Posted::Conflict) => MaybeFatalTransition::success(
                 SessionEvent::PostedPayjoinProposal(),
                 Receiver {
                     state: Monitor { psbt_context: self.state.psbt_context.clone() },
@@ -2272,10 +2283,13 @@ impl Receiver<HasReplyableError> {
         let protocol_error =
             |e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
 
+        // A conflict means the sender's reply mailbox already holds a message, most likely
+        // the error from an earlier post whose response was lost.
         match (process_post_res(res, ohttp_context), pending) {
-            (Ok(_), Some(pending_fallback)) =>
+            (Ok(Posted::Stored | Posted::Conflict), Some(pending_fallback)) =>
                 MaybeTerminalSuccessTransition::advance(event, pending_fallback),
-            (Ok(_), None) => MaybeTerminalSuccessTransition::terminate(event),
+            (Ok(Posted::Stored | Posted::Conflict), None) =>
+                MaybeTerminalSuccessTransition::terminate(event),
             (Err(e), _) if !e.is_fatal() =>
                 MaybeTerminalSuccessTransition::transient(protocol_error(e), self),
             (Err(e), Some(pending_fallback)) => MaybeTerminalSuccessTransition::fatal_advance(
@@ -3566,6 +3580,47 @@ pub mod test {
         Ok(())
     }
 
+    /// A conflict means the sender's reply mailbox already holds a message, most likely the
+    /// error reply from an earlier post, so the error counts as delivered.
+    #[test]
+    fn process_error_response_conflict_is_delivered() -> Result<(), BoxError> {
+        let receiver = receiver(HasReplyableError {
+            error_reply: mock_err(),
+            fallback_tx: Some(mock_fallback_tx()),
+        });
+        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        let pending_fallback = receiver.process_error_response(&response, ctx).save(&persister)?;
+
+        assert!(pending_fallback.is_some());
+        assert_events(&persister, &[SessionEvent::ProtocolFailed], false);
+        Ok(())
+    }
+
+    /// A conflict means the sender's reply mailbox already holds a message, most likely the
+    /// proposal from an earlier post, so the receiver goes on to monitor for the payjoin
+    /// transaction.
+    #[test]
+    fn conflict_response_to_payjoin_proposal_monitors() -> Result<(), BoxError> {
+        let psbt_context = PsbtContext {
+            original_psbt: PARSED_ORIGINAL_PSBT.clone(),
+            payjoin_psbt: PARSED_PAYJOIN_PROPOSAL.clone(),
+        };
+        let proposal = receiver(PayjoinProposal { psbt_context });
+        let (req, ctx) = proposal.create_post_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        proposal.process_response(&response, ctx).save(&persister)?;
+
+        assert_events(&persister, &[SessionEvent::PostedPayjoinProposal()], false);
+        Ok(())
+    }
+
     #[test]
     fn process_error_response_success_without_fallback_closes_session() -> Result<(), BoxError> {
         let receiver = receiver(HasReplyableError { error_reply: mock_err(), fallback_tx: None });
@@ -3944,6 +3999,27 @@ pub mod test {
             err,
             ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
                 DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::BAD_REQUEST)
+            )))
+        ));
+        Ok(())
+    }
+
+    /// A key mailbox holding a different key message would not give a sender this session's key,
+    /// so a conflict is fatal.
+    #[test]
+    fn process_key_response_conflict_is_fatal() -> Result<(), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let (gateway, builder) = pq_builder();
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(&gateway, &request.body, 409, &[]);
+        let err = builder
+            .process_key_response(&response, ohttp_ctx)
+            .expect_err("a conflicting key message is a fatal error");
+        assert!(matches!(
+            err,
+            ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
+                DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::CONFLICT)
             )))
         ));
         Ok(())

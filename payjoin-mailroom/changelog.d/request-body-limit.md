@@ -1,1 +1,0 @@
-- Bound every request body before buffering it, closing an unbounded-memory read on the OHTTP gateway, the relay, and the V1 routes. The directory reads at most 8192 bytes, the size of every BIP77 message. The relay reads at most 64 KiB, for every purpose. Over-limit bodies get 413, except V1 senders, who get `original-psbt-rejected` (#2031)

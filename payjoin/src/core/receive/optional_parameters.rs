@@ -10,6 +10,10 @@ use crate::Version;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct Params {
     // version
+    //
+    // The `v` the sender wrote, or BIP 78's version 1 when it wrote none. A BIP 77 receiver
+    // replaces it with the version the message arrived by, since a plaintext body can claim
+    // `v=2` and a v2 sender may leave `v` out.
     pub v: Version,
     // disableoutputsubstitution
     pub output_substitution: OutputSubstitution,

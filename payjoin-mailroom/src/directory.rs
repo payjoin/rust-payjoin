@@ -407,8 +407,11 @@ impl<D: Db> Service<D> {
     }
 
     async fn get_ohttp_allowed_purposes(&self) -> Response<Body> {
-        // Encode the magic string in the same format as a TLS ALPN protocol list (a
-        // U16BE length encoded list of U8 length encoded strings).
+        // Encode the magic string as a U16BE entry count, then each entry as a
+        // U8 length encoded string. RFC 7301 section 3.1, which BIP 77 uses,
+        // puts the list's byte length (0x002b) where the count is, but relays
+        // that have not upgraded read only the count.
+        // TODO: write the byte length once relays read both forms.
         //
         // The string is just "BIP77" followed by a UUID, that signals to relays
         // that this OHTTP gateway will accept any requests associated with this

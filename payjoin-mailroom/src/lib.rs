@@ -876,7 +876,7 @@ mod tests {
         const OTHER_PURPOSE: &[u8] = b"Example v0 5f0a2b6e-6c1d-4f8a-9d3e-2b7c1a0e4d5f";
 
         let mut gateway = mockito::Server::new_async().await;
-        let mut purposes_body = 1u16.to_be_bytes().to_vec();
+        let mut purposes_body = (1 + OTHER_PURPOSE.len() as u16).to_be_bytes().to_vec();
         purposes_body.push(OTHER_PURPOSE.len() as u8);
         purposes_body.extend_from_slice(OTHER_PURPOSE);
         let _purposes = gateway
@@ -1008,7 +1008,7 @@ mod tests {
             .mock("GET", "/.well-known/ohttp-gateway")
             .match_query(mockito::Matcher::Regex("^allowed_purposes$".into()))
             .with_header("content-type", "application/x-ohttp-allowed-purposes")
-            .with_body(b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e")
+            .with_body(b"\x00\x2b\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e")
             .create_async()
             .await;
 
@@ -1075,7 +1075,7 @@ mod tests {
         const OTHER_PURPOSE: &[u8] = b"Example v0 5f0a2b6e-6c1d-4f8a-9d3e-2b7c1a0e4d5f";
 
         let mut gateway = mockito::Server::new_async().await;
-        let mut purposes_body = 1u16.to_be_bytes().to_vec();
+        let mut purposes_body = (1 + OTHER_PURPOSE.len() as u16).to_be_bytes().to_vec();
         purposes_body.push(OTHER_PURPOSE.len() as u8);
         purposes_body.extend_from_slice(OTHER_PURPOSE);
         let _purposes = gateway

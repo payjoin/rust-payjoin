@@ -141,7 +141,7 @@ mod integration {
     async fn handle_opt_in(
         _: Request<Incoming>,
     ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
-        let mut res = Response::new(full([b"\x00\x01\x2a", MAGIC_BIP77_PURPOSE].concat()));
+        let mut res = Response::new(full([b"\x00\x2b\x2a", MAGIC_BIP77_PURPOSE].concat()));
         *res.status_mut() = hyper::StatusCode::OK;
         res.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(ALLOWED_PURPOSES_CONTENT_TYPE));

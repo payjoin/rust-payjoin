@@ -594,6 +594,13 @@ mod tests {
     /// directory would through it. Returns the relay's URL and the number of
     /// plain requests it has answered.
     async fn relay_with_http_directory() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        relay_with_http_directory_serving(payjoin_test_utils::ohttp_key_config_bytes()).await
+    }
+
+    /// As [`relay_with_http_directory`], answering plain requests with `ohttp_keys`.
+    async fn relay_with_http_directory_serving(
+        ohttp_keys: Vec<u8>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use tokio::io::AsyncWriteExt;
@@ -606,6 +613,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut client, _)) = relay.accept().await {
                 let counter = counter.clone();
+                let ohttp_keys = ohttp_keys.clone();
                 tokio::spawn(async move {
                     let head = read_request_head(&mut client).await;
                     if let Some(rest) = head.strip_prefix("CONNECT ") {
@@ -619,7 +627,6 @@ mod tests {
                         return;
                     }
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let ohttp_keys = payjoin_test_utils::ohttp_key_config_bytes();
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/ohttp-keys\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -647,6 +654,22 @@ mod tests {
         let expected = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes()).unwrap();
         assert!(keys == expected);
         assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A directory may serve its keys as an RFC 9458 `application/ohttp-keys`
+    /// list instead of a single bare configuration.
+    #[tokio::test]
+    async fn fetch_ohttp_keys_from_a_key_config_list() {
+        let config = payjoin_test_utils::ohttp_key_config_bytes();
+        let mut list = (config.len() as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&config);
+        let (relay, _) = relay_with_http_directory_serving(list).await;
+
+        let keys = fetch_ohttp_keys(relay.as_str(), "http://directory.invalid")
+            .await
+            .expect("keys from a key configuration list should be fetched");
+
+        assert!(keys == OhttpKeys::decode(&config).unwrap());
     }
 
     /// As [`fetch_ohttp_keys_from_an_http_directory`], with an extra root.

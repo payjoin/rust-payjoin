@@ -1392,6 +1392,14 @@ pub struct MaybeInputsOwned {
 /// [`Receiver<MaybeInputsOwned>::inputs_owned_checklist`] and
 /// [`Receiver<MaybeInputsOwned>::apply_inputs_owned_checklist`].
 impl Receiver<MaybeInputsOwned> {
+    /// Returns whether the sender's Message A used BIP 77's post-quantum layer, so the
+    /// session's replies are post-quantum.
+    ///
+    /// A session that offers the layer still answers a classic Message A. A receiver that
+    /// requires the layer can, when this returns `false`, [`cancel`](Self::cancel) the session
+    /// and broadcast [`Receiver<PendingFallback>::fallback_tx`] instead of contributing inputs.
+    pub fn is_post_quantum(&self) -> bool { self.session_context.pq_reply_key.is_some() }
+
     /// Extract the transaction from the Original PSBT.
     ///
     /// Broadcasting it from here bypasses the session: the event log never learns that
@@ -4091,6 +4099,112 @@ pub mod test {
         }
         let (replayed, _) = replay_event_log(&restored)?;
         assert_eq!(replayed, ReceiveSession::UncheckedOriginalPayload(unchecked));
+        Ok(())
+    }
+
+    /// Deliver `message_a` to an `Initialized` receiver on `session_context`, check the Original
+    /// PSBT's broadcast suitability, and return the receiver it reaches, with the persister
+    /// holding its events.
+    fn receive_message_a(
+        gateway: &ohttp::Server,
+        session_context: SessionContext,
+        message_a: &[u8],
+    ) -> Result<(Receiver<MaybeInputsOwned>, InMemoryPersister<SessionEvent>), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let persister = InMemoryPersister::default();
+        persister.save_event(SessionEvent::Created(session_context.clone()))?;
+        let receiver = Receiver { state: Initialized {}, session_context };
+        let (request, ohttp_ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(gateway, &request.body, 200, message_a);
+        let unchecked = match receiver.process_response(&response, ohttp_ctx).save(&persister)? {
+            OptionalTransitionOutcome::Progress(unchecked) => unchecked,
+            OptionalTransitionOutcome::Stasis(_) => panic!("the mailbox holds a Message A"),
+        };
+        let maybe_inputs_owned =
+            unchecked.check_broadcast_suitability(None, |_| Ok(true)).save(&persister)?;
+        Ok((maybe_inputs_owned, persister))
+    }
+
+    /// The Message A that a `send::v2` sender posts when it pays the URI of a receiver on
+    /// `session_context`. With the receiver's `key_message`, the sender fetches the post-quantum
+    /// keys from it and uses the layer, otherwise it pays as classic BIP 77.
+    fn sender_message_a(
+        gateway: &ohttp::Server,
+        session_context: &SessionContext,
+        key_message: Option<&[u8]>,
+    ) -> Result<Vec<u8>, BoxError> {
+        use crate::ohttp::test::answer_classic;
+        use crate::send::v2::{PqKeyFetch, PqKeyFetchStep, SenderBuilder};
+
+        let pj_uri = pj_uri(session_context, OutputSubstitution::Disabled);
+        let crate::uri::PjParam::V2(pj_param) = pj_uri.extras().pj_param() else {
+            panic!("the URI is a BIP 77 URI")
+        };
+        let address = Address::from_str("2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7")?.assume_checked();
+        let mut builder =
+            SenderBuilder::from_parts(PARSED_ORIGINAL_PSBT.clone(), pj_param, &address, None);
+        if let Some(key_message) = key_message {
+            let fetch = PqKeyFetch::new(pj_param).expect("the URI offers the layer");
+            let (request, ohttp_ctx) = fetch.create_request(EXAMPLE_URL)?;
+            let (_, response) = answer_classic(gateway, &request.body, 200, key_message);
+            let keys = match fetch.process_response(&response, ohttp_ctx)? {
+                PqKeyFetchStep::Ready(keys) => keys,
+                other => panic!("the key message matches the URI, got {other:?}"),
+            };
+            builder = builder.with_pq_keys(keys)?;
+        }
+        let sender = builder
+            .build_with_additional_fee(Amount::from_sat(182), Some(0), FeeRate::ZERO, false)?
+            .save(&InMemoryPersister::default())?;
+        let (request, _) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let (post, _) = answer_classic(gateway, &request.body, 200, &[]);
+        Ok(post.content().to_vec())
+    }
+
+    /// A session offering the post-quantum layer, paid by a sender that doesn't fetch the keys,
+    /// is not post-quantum, so a receiver that requires the layer can refuse it.
+    #[test]
+    fn classic_sender_to_pq_session_is_not_post_quantum() -> Result<(), BoxError> {
+        let (gateway, builder) = pq_builder();
+        let session_context = builder.session_context;
+        let message_a = sender_message_a(&gateway, &session_context, None)?;
+        let (maybe_inputs_owned, _) = receive_message_a(&gateway, session_context, &message_a)?;
+        assert!(!maybe_inputs_owned.is_post_quantum());
+        Ok(())
+    }
+
+    /// A sender that fetches the post-quantum keys makes the session post-quantum, live and when
+    /// the session is replayed through serde from its event log.
+    #[test]
+    fn pq_sender_to_pq_session_is_post_quantum() -> Result<(), BoxError> {
+        let (gateway, builder) = pq_builder();
+        let session_context = builder.session_context;
+        let message_a = sender_message_a(&gateway, &session_context, Some(&builder.key_message))?;
+        let (maybe_inputs_owned, persister) =
+            receive_message_a(&gateway, session_context, &message_a)?;
+        assert!(maybe_inputs_owned.is_post_quantum());
+
+        // InMemoryPersister keeps Rust values, so replay from events that went through JSON.
+        let restored = InMemoryPersister::<SessionEvent>::default();
+        for event in persister.load()? {
+            restored.save_event(serde_json::from_str(&serde_json::to_string(&event)?)?)?;
+        }
+        match replay_event_log(&restored)?.0 {
+            ReceiveSession::MaybeInputsOwned(replayed) => assert!(replayed.is_post_quantum()),
+            other => panic!("replay reached {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// A classic session is never post-quantum.
+    #[test]
+    fn classic_session_is_not_post_quantum() -> Result<(), BoxError> {
+        let (gateway, ohttp_keys) = crate::ohttp::test::gateway();
+        let session_context = SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() };
+        let message_a = sender_message_a(&gateway, &session_context, None)?;
+        let (maybe_inputs_owned, _) = receive_message_a(&gateway, session_context, &message_a)?;
+        assert!(!maybe_inputs_owned.is_post_quantum());
         Ok(())
     }
 

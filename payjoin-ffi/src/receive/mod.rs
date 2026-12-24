@@ -1177,6 +1177,15 @@ pub trait IsInputOwned: Send + Sync {
 
 #[uniffi::export]
 impl MaybeInputsOwned {
+    /// Returns whether the sender's Message A used BIP 77's post-quantum
+    /// layer, so the session's replies are post-quantum.
+    ///
+    /// A session that offers the layer still answers a classic Message A.
+    /// A receiver that requires the layer can, when this returns `false`,
+    /// cancel the session and broadcast the `fallback_tx` of the resulting
+    /// [`ReceiverPendingFallback`] instead of contributing inputs.
+    pub fn is_post_quantum(&self) -> bool { self.0.is_post_quantum() }
+
     /// Check that none of the Original PSBT's inputs belong to the receiver,
     /// preventing an attacker from spending the receiver's own inputs.
     ///

@@ -343,7 +343,7 @@ impl InitialSendTransition {
 ///
 /// A receiver shares its URI only once the directory has stored its key message, so the key
 /// mailbox of a valid URI is never empty. An empty one means the directory withheld or lost the
-/// key message, and [`PqKeyFetch::process_response`] returns an error that ends the session.
+/// key message, and [`PqKeyFetch::process_response`] returns an error that ends the attempt.
 ///
 /// Nothing of the fetch is persisted, so an interrupted fetch starts again. The fetch needs no
 /// PSBT. Finish it before funding the Original PSBT, so that a fetch that fails leaves no coins
@@ -389,7 +389,7 @@ impl PqKeyFetch {
     ///
     /// An error is fatal: the key mailbox is empty, the directory refused the request or sent a
     /// response that can't be read, or the key message is malformed or doesn't match the URI. End
-    /// the session and don't pay the URI as classic BIP 77: the directory can cause any of these,
+    /// the attempt and don't pay the URI as classic BIP 77: the directory can cause any of these,
     /// and paying classic would let it strip the post-quantum layer. Only
     /// [`PqKeyFetchStep::UnsupportedSuite`], which the directory can't cause, allows that.
     pub fn process_response(

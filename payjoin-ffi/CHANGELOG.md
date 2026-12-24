@@ -1,3 +1,49 @@
+## [0.27.0]
+
+- Wraps payjoin 1.4.0
+- `Uri.parse` follows BIP 321: keys match case-insensitively, `req-pj` and
+  `req-pjos` are accepted, and a URI with any other unknown `req-` parameter
+  is rejected. Some URIs that parsed before, such as one with a repeated
+  `amount`, are now rejected; see the payjoin changelog for the full list.
+- `PjUri.as_string` returns the URI it was parsed from unchanged, keeping
+  parameters payjoin does not read, such as `lightning` or `sp`.
+  `PjUri.set_amount_sats` still rebuilds the URI and drops them.
+- Remove `MaybeInputsOwned.extract_tx_to_schedule_broadcast`, deprecated in
+  0.26.0. When the payjoin fails, cancel the session and broadcast the
+  `fallback_tx` of the resulting `ReceiverPendingFallback` instead.
+
+### Bug Fixes
+
+- A directory response that fails OHTTP decapsulation is now classified as
+  a transient error instead of a fatal one. The OHTTP relay can return such
+  a response in place of the directory's, so a relay could close a sender
+  session or move a receiver session to its fallback.
+
+### Features
+
+- Add `is_ohttp_decapsulation_failure` to the sender's `DecapsulationError`
+  and `ValidationError` and the receiver's `ProtocolError`. It returns
+  `true` when the directory's response failed OHTTP decapsulation or was
+  not the size of an encapsulated response. The OHTTP relay may have
+  produced such a response, so an application can try another OHTTP relay
+  right away.
+- Receivers and senders can use BIP 77's post-quantum layer when they ask
+  for it. `ReceiverBuilder.with_post_quantum` draws a fresh receiver key
+  for the session and returns a `PqReceiverBuilder`, which stores the
+  receiver's key message at the directory, then gives back the session's
+  `InitialReceiveTransition` in a `PqKeyPostStep`. The amount, expiration
+  and maximum fee rate are set on the `ReceiverBuilder` before
+  `with_post_quantum`.
+- `PjUri.pq_key_fetch` returns a `PqKeyFetch` when the URI offers the
+  post-quantum layer. It fetches the receiver's keys and reports the
+  outcome in a `PqKeyFetchStep`. It raises an error, which ends the
+  attempt, when the directory's answer won't change on another request.
+  An empty key mailbox is such an error. After an error, don't pay the
+  URI as classic BIP 77, since the directory can cause any of these
+  errors. Only `PqKeyFetchStep.UnsupportedSuite` allows that.
+  `SenderBuilder.with_pq_keys` takes the resulting `PqKeys`. A sender
+  that never fetches the keys pays the URI as classic BIP 77.
+
 ## [0.26.0]
 
 - Wraps payjoin 1.3.0

@@ -883,12 +883,23 @@ impl<
 }
 
 impl<
-        ApiError: std::error::Error,
+        ApiErr: std::error::Error,
         StorageError: std::error::Error,
         ErrorState: fmt::Debug,
         CurrentState: fmt::Debug,
-    > std::error::Error for PersistedError<ApiError, StorageError, ErrorState, CurrentState>
+    > std::error::Error for PersistedError<ApiErr, StorageError, ErrorState, CurrentState>
 {
+    // Display already includes the wrapped error's message, so skip to its source.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.0 {
+            InternalPersistedError::Api(
+                ApiError::Transient(err, _)
+                | ApiError::Fatal(err)
+                | ApiError::FatalWithState(err, _),
+            ) => err.source(),
+            InternalPersistedError::Storage(err) => err.source(),
+        }
+    }
 }
 
 impl<
@@ -1846,5 +1857,34 @@ mod tests {
         assert!(transient_error.is_transient());
         assert!(!transient_error.is_fatal());
         assert_eq!(transient_error.transient_state(), Some("Current state".to_string()));
+    }
+
+    #[test]
+    fn persisted_error_reports_the_wrapped_error_source() {
+        use payjoin_test_utils::format_chain;
+
+        #[derive(Debug)]
+        struct RequestFailed(std::io::Error);
+
+        impl fmt::Display for RequestFailed {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "request failed") }
+        }
+
+        impl std::error::Error for RequestFailed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+        }
+
+        let error: PersistedError<RequestFailed, InMemoryTestError> = InternalPersistedError::Api(
+            ApiError::Fatal(RequestFailed(std::io::Error::other("disk full"))),
+        )
+        .into();
+        assert_eq!(error.to_string(), "Fatal error: request failed");
+        assert_eq!(format_chain(&error), "Fatal error: request failed: disk full");
+
+        let error: PersistedError<InMemoryTestError, RequestFailed> =
+            InternalPersistedError::Storage(RequestFailed(std::io::Error::other("disk full")))
+                .into();
+        assert_eq!(error.to_string(), "Storage error: request failed");
+        assert_eq!(format_chain(&error), "Storage error: request failed: disk full");
     }
 }

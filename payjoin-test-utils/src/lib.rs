@@ -18,6 +18,19 @@ pub use v2::*;
 pub type BoxError = Box<dyn std::error::Error + 'static>;
 pub type BoxSendSyncError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Format an error the way a chain-aware printer such as anyhow's `{:#}`
+/// does, so a repeated message in the source chain is visible.
+pub fn format_chain(error: &dyn std::error::Error) -> String {
+    let mut formatted = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        formatted.push_str(": ");
+        formatted.push_str(&error.to_string());
+        source = error.source();
+    }
+    formatted
+}
+
 static INIT_TRACING: OnceCell<()> = OnceCell::new();
 
 pub fn init_tracing() {

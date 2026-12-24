@@ -50,8 +50,8 @@ impl fmt::Display for BuildSenderError {
         use InternalBuildSenderError::*;
 
         match &self.0 {
-            InvalidOriginalInput(e) => write!(f, "an input in the original transaction is invalid: {e:#?}"),
-            InconsistentOriginalPsbt(e) => write!(f, "the original transaction is inconsistent: {e:#?}"),
+            InvalidOriginalInput(e) => write!(f, "an input in the original transaction is invalid: {e}"),
+            InconsistentOriginalPsbt(e) => write!(f, "the original transaction is inconsistent: {e}"),
             OriginalTxinNonAllSighashType => write!(f, "an input in the original transaction requests a sighash type other than SIGHASH_ALL"),
             NoInputs => write!(f, "the original transaction has no inputs"),
             PayeeValueNotEqual => write!(f, "the value in original transaction doesn't equal value requested in the payment link"),
@@ -67,7 +67,7 @@ impl fmt::Display for BuildSenderError {
             #[cfg(feature = "v2")]
             PqKeysMismatch => write!(f, "the post-quantum keys were checked against the receiver key of another URI"),
             #[cfg(feature = "v2")]
-            PqMessageA(e) => write!(f, "can not build the post-quantum Message A: {e}"),
+            PqMessageA(_) => write!(f, "can not build the post-quantum Message A"),
         }
     }
 }
@@ -77,8 +77,9 @@ impl std::error::Error for BuildSenderError {
         use InternalBuildSenderError::*;
 
         match &self.0 {
-            InvalidOriginalInput(error) => Some(error),
-            InconsistentOriginalPsbt(error) => Some(error),
+            // Display includes these errors' messages, so skip to their sources.
+            InvalidOriginalInput(error) => error.source(),
+            InconsistentOriginalPsbt(error) => error.source(),
             OriginalTxinNonAllSighashType => None,
             NoInputs => None,
             PayeeValueNotEqual => None,
@@ -89,8 +90,8 @@ impl std::error::Error for BuildSenderError {
             AmbiguousChangeOutput => None,
             ChangeIndexOutOfBounds => None,
             ChangeIndexPointsAtPayee => None,
-            AddressType(error) => Some(error),
-            InputWeight(error) => Some(error),
+            AddressType(error) => error.source(),
+            InputWeight(error) => error.source(),
             #[cfg(feature = "v2")]
             PqKeysMismatch => None,
             #[cfg(feature = "v2")]
@@ -154,7 +155,7 @@ impl fmt::Display for ValidationError {
             }
             Proposal(e) => write!(f, "proposal PSBT error: {e}"),
             #[cfg(feature = "v2")]
-            V2Decapsulation(e) => write!(f, "v2 encapsulation error: {e}"),
+            V2Decapsulation(_) => write!(f, "v2 encapsulation error"),
         }
     }
 }
@@ -167,7 +168,8 @@ impl std::error::Error for ValidationError {
             Parse => None,
             #[cfg(feature = "v1")]
             ContentTooLarge => None,
-            Proposal(e) => Some(e),
+            // Display includes the proposal error's message, so skip to its source.
+            Proposal(e) => e.source(),
             #[cfg(feature = "v2")]
             V2Decapsulation(e) => Some(e),
         }
@@ -255,10 +257,11 @@ impl std::error::Error for InternalProposalError {
         use InternalProposalError::*;
 
         match self {
-            InvalidAddressType(error) => Some(error),
+            // Display includes these errors' messages, so skip to their sources.
+            InvalidAddressType(error) => error.source(),
             NoInputs => None,
-            PrevTxOut(error) => Some(error),
-            InputWeight(error) => Some(error),
+            PrevTxOut(error) => error.source(),
+            InputWeight(error) => error.source(),
             VersionsDontMatch { proposed: _, original: _ } => None,
             LockTimesDontMatch { proposed: _, original: _ } => None,
             SenderTxinSequenceChanged { proposed: _, original: _ } => None,
@@ -282,7 +285,7 @@ impl std::error::Error for InternalProposalError {
             FeeContributionPaysOutputSizeIncrease => None,
             FeeRateBelowMinimum => None,
             FeeCalculationOverflow => None,
-            Psbt(error) => Some(error),
+            Psbt(error) => error.source(),
         }
     }
 }
@@ -314,7 +317,7 @@ impl std::error::Error for ResponseError {
         use ResponseError::*;
 
         match self {
-            WellKnown(error) => Some(error),
+            WellKnown(error) => error.source(),
             Validation(error) => Some(error),
             Unrecognized { .. } => None,
         }
@@ -335,7 +338,7 @@ impl fmt::Display for ResponseError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::WellKnown(e) => e.fmt(f),
-            Self::Validation(e) => write!(f, "The receiver sent an invalid response: {e}"),
+            Self::Validation(_) => write!(f, "The receiver sent an invalid response"),
 
             // Do NOT display unrecognized errors to end users, only debug logs
             Self::Unrecognized { .. } => write!(f, "The receiver sent an unrecognized error."),
@@ -491,5 +494,66 @@ mod tests {
             ResponseError::from_json(invalid_json_error),
             ResponseError::Validation(_)
         ));
+    }
+
+    #[test]
+    fn proposal_errors_report_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use super::*;
+        use crate::psbt::{AddressTypeError, InputWeightError};
+
+        let error = ResponseError::from(InternalProposalError::InputWeight(
+            InputWeightError::AddressType(AddressTypeError::UnknownAddressType),
+        ));
+        assert_eq!(error.to_string(), "The receiver sent an invalid response");
+        assert_eq!(
+            format_chain(&error),
+            "The receiver sent an invalid response: proposal PSBT error: \
+             can not determine expected input weight: invalid address type: unknown address type"
+        );
+    }
+
+    #[test]
+    fn build_sender_errors_report_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use super::*;
+        use crate::psbt::{
+            AddressTypeError, InconsistentPsbt, InputWeightError, InternalPsbtInputError,
+            PsbtInputsError,
+        };
+
+        let error = BuildSenderError::from(InternalBuildSenderError::InvalidOriginalInput(
+            PsbtInputsError { index: 0, error: InternalPsbtInputError::ProvidedUnnecessaryWeight },
+        ));
+        assert_eq!(
+            format_chain(&error),
+            "an input in the original transaction is invalid: invalid PSBT input #0: \
+             weight was provided but can be calculated from available information"
+        );
+
+        let error = BuildSenderError::from(InternalBuildSenderError::InconsistentOriginalPsbt(
+            InconsistentPsbt::UnequalInputCounts { tx_ins: 1, psbt_ins: 2 },
+        ));
+        assert_eq!(
+            format_chain(&error),
+            "the original transaction is inconsistent: The number of PSBT inputs (2) \
+             doesn't equal to the number of unsigned transaction inputs (1)"
+        );
+
+        let error = BuildSenderError::from(AddressTypeError::UnknownAddressType);
+        assert_eq!(
+            format_chain(&error),
+            "can not determine input address type: unknown address type"
+        );
+
+        let error = BuildSenderError::from(InternalBuildSenderError::InputWeight(
+            InputWeightError::AddressType(AddressTypeError::UnknownAddressType),
+        ));
+        assert_eq!(
+            format_chain(&error),
+            "can not determine expected input weight: invalid address type: unknown address type"
+        );
     }
 }

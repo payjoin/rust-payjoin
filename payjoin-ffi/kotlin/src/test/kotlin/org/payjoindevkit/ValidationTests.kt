@@ -90,7 +90,7 @@ class ValidationTests {
         v2PjUri().use { uri ->
             SenderBuilder(originalPsbt(), uri).use { builder ->
                 val ex = assertFailsWith<SenderInputException.FfiValidation> {
-                    builder.buildWithAdditionalFee(TOO_LARGE_AMOUNT_SATS, null, 1000u, false)
+                    builder.buildWithAdditionalFee(TOO_LARGE_AMOUNT_SATS, null, feeRateFromSatPerKwu(1000u), false)
                 }
                 assertIs<FfiValidationException.AmountOutOfRange>(ex.v1)
             }
@@ -102,7 +102,7 @@ class ValidationTests {
         v2PjUri().use { uri ->
             SenderBuilder(originalPsbt(), uri).use { builder ->
                 val ex = assertFailsWith<SenderInputException.FfiValidation> {
-                    builder.buildWithAdditionalFee(1u, null, ULong.MAX_VALUE, false)
+                    builder.buildWithAdditionalFee(1u, null, FeeRate(ULong.MAX_VALUE), false)
                 }
                 assertIs<FfiValidationException.FeeRateOutOfRange>(ex.v1)
             }
@@ -114,7 +114,7 @@ class ValidationTests {
         v2PjUri().use { uri ->
             SenderBuilder(originalPsbt(), uri).use { builder ->
                 val ex = assertFailsWith<SenderInputException.FfiValidation> {
-                    builder.buildRecommended(ULong.MAX_VALUE)
+                    builder.buildRecommended(FeeRate(ULong.MAX_VALUE))
                 }
                 assertIs<FfiValidationException.FeeRateOutOfRange>(ex.v1)
             }
@@ -126,7 +126,7 @@ class ValidationTests {
         v2PjUri().use { uri ->
             SenderBuilder(originalPsbt(), uri).use { builder ->
                 val ex = assertFailsWith<SenderInputException.FfiValidation> {
-                    builder.buildNonIncentivizing(ULong.MAX_VALUE)
+                    builder.buildNonIncentivizing(FeeRate(ULong.MAX_VALUE))
                 }
                 assertIs<FfiValidationException.FeeRateOutOfRange>(ex.v1)
             }

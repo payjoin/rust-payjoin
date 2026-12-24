@@ -253,7 +253,10 @@ Future<payjoin.PayjoinProposalReceiveSession> process_wants_fee_range(
   TransitionMode mode,
 ) async {
   final wants_fee_range = proposal
-      .applyFeeRange(minFeeRateSatPerVb: 1, maxEffectiveFeeRateSatPerVb: 10)
+      .applyFeeRange(
+        minFeeRate: payjoin.feeRateFromSatPerVb(satPerVb: 1),
+        maxEffectiveFeeRate: payjoin.feeRateFromSatPerVb(satPerVb: 10),
+      )
       .save(persister: recv_persister);
   return await process_provisional_proposal(
     wants_fee_range,
@@ -380,7 +383,7 @@ Future<payjoin.PayjoinProposalReceiveSession> process_unchecked_proposal(
   if (mode == TransitionMode.callback) {
     unchecked_proposal = proposal
         .checkBroadcastSuitability(
-          minFeeRateSatPerKwu: null,
+          minFeeRate: null,
           canBroadcast: MempoolAcceptanceCallback(receiver),
         )
         .save(persister: recv_persister);
@@ -389,7 +392,7 @@ Future<payjoin.PayjoinProposalReceiveSession> process_unchecked_proposal(
         .callback(proposal.extractTxToCheckBroadcastSuitability());
     unchecked_proposal = proposal
         .applyBroadcastSuitability(
-          minFeeRateSatPerKwu: null,
+          minFeeRate: null,
           isBroadcastSuitable: is_broadcast_suitable,
         )
         .save(persister: recv_persister);
@@ -534,7 +537,9 @@ Future<void> run_integration_v2_to_v2(
   var pj_uri = session.pjUri();
   var psbt = build_sweep_psbt(sender, pj_uri);
   payjoin.WithReplyKey req_ctx = payjoin.SenderBuilder(psbt: psbt, uri: pj_uri)
-      .buildRecommended(minFeeRateSatPerKwu: 1000)
+      .buildRecommended(
+        minFeeRate: payjoin.feeRateFromSatPerKwu(satPerKwu: 1000),
+      )
       .save(persister: sender_persister);
   payjoin.RequestOhttpContext request = req_ctx.createV2PostRequest(
     ohttpRelay: ohttp_relay,
@@ -781,10 +786,9 @@ void main() {
       // Large enough to overflow fee * weight but still parsable as Dart int.
       const overflowFeeRate = 5000000000000; // sat/kwu
       expect(
-        () => payjoin.SenderBuilder(
-          psbt: psbt,
-          uri: pjUri,
-        ).buildRecommended(minFeeRateSatPerKwu: overflowFeeRate),
+        () => payjoin.SenderBuilder(psbt: psbt, uri: pjUri).buildRecommended(
+          minFeeRate: payjoin.FeeRate(satPerKwu: overflowFeeRate),
+        ),
         throwsA(isA<payjoin.SenderInputException>()),
       );
 

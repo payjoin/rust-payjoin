@@ -26,6 +26,8 @@ TransitionMode = Literal["callback", "nonblocking"]
 
 
 class TestPayjoin(unittest.IsolatedAsyncioTestCase):
+    min_fee_rate = fee_rate_from_sat_per_vb(0.1)
+
     @classmethod
     def setUpClass(cls):
         cls.env = init_bitcoind_sender_receiver()
@@ -83,7 +85,9 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         ).pj_uri()
 
         with self.assertRaises(SenderInputError.FfiValidation) as ctx:
-            SenderBuilder(original_psbt(), pj_uri).build_recommended(2**64 - 1)
+            SenderBuilder(original_psbt(), pj_uri).build_recommended(
+                FeeRate(sat_per_kwu=2**64 - 1)
+            )
         self.assertIsInstance(ctx.exception[0], FfiValidationError.FeeRateOutOfRange)
 
         # PjUri rejects amount out of range.
@@ -170,6 +174,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
     ) -> Initialized:
         receiver = (
             ReceiverBuilder(address=address, directory=directory, ohttp_keys=ohttp_keys)
+            .with_max_fee_rate(fee_rate_from_sat_per_vb(0))
             .build()
             .save(recv_persister)
         )
@@ -208,7 +213,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
     ):
         if mode == "callback":
             receiver = proposal.check_broadcast_suitability(
-                None, MempoolAcceptanceCallback(self.receiver)
+                self.min_fee_rate, MempoolAcceptanceCallback(self.receiver)
             ).save(recv_persister)
         else:
             can_broadcast = MempoolAcceptanceCallback(self.receiver).callback(
@@ -313,7 +318,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         recv_persister: InMemoryReceiverPersister,
         mode: TransitionMode,
     ):
-        provisional_proposal = proposal.apply_fee_range(1, 10).save(recv_persister)
+        provisional_proposal = proposal.apply_fee_range(
+            self.min_fee_rate,
+            fee_rate_from_sat_per_vb(10) if mode == "callback" else None,
+        ).save(recv_persister)
         return await self.process_provisional_proposal(
             provisional_proposal, recv_persister, mode
         )
@@ -354,7 +362,9 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         builder = ReceiverBuilder(
             address=address, directory=directory, ohttp_keys=ohttp_keys
         )
-        pq_builder = builder.with_post_quantum()
+        pq_builder = builder.with_max_fee_rate(
+            fee_rate_from_sat_per_vb(10)
+        ).with_post_quantum()
         request: RequestResponse = pq_builder.create_key_request(ohttp_relay)
         response = await self.post(request.request)
         step = pq_builder.process_key_response(
@@ -432,9 +442,9 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             builder = SenderBuilder(psbt, pj_uri)
             if pq_keys is not None:
                 builder = builder.with_pq_keys(pq_keys)
-            req_ctx: WithReplyKey = builder.build_recommended(1000).save(
-                sender_persister
-            )
+            req_ctx: WithReplyKey = builder.build_recommended(
+                fee_rate_from_sat_per_kwu(1000)
+            ).save(sender_persister)
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(
                 ohttp_relay
             )

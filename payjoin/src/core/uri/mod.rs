@@ -50,6 +50,28 @@ impl PjParam {
         compile_error!("Either v1 or v2 feature must be enabled");
     }
 
+    /// Reads the payjoin endpoint off a parsed BIP 321 URI.
+    ///
+    /// Returns `Ok(None)` when the URI does not request payjoin. A malformed
+    /// `pj` or `pjos` is an error from this call only: the URI itself has
+    /// already parsed, so a wallet can still pay it without payjoin unless
+    /// `req-pj` or `req-pjos` makes payjoin mandatory. The same rules as
+    /// [`Uri`] apply: `pj` and `pjos` may not repeat, `pjos` needs a `pj` and
+    /// must be `0` or `1`, and `req-pj` and `req-pjos` count as `pj` and
+    /// `pjos`.
+    ///
+    /// This takes the `bitcoin_uri` type directly, so it is behind the
+    /// `bitcoin-uri` feature and outside this crate's semver.
+    #[cfg(feature = "bitcoin-uri")]
+    pub fn from_uri(
+        uri: &bitcoin_uri::Uri<impl NetworkValidation>,
+    ) -> Result<Option<Self>, PjParseError> {
+        match parse_payjoin_extras(uri)? {
+            MaybePayjoinExtras::Supported(extras) => Ok(Some(extras.pj_param)),
+            MaybePayjoinExtras::Unsupported => Ok(None),
+        }
+    }
+
     pub fn endpoint(&self) -> String { self.endpoint_url().to_string() }
 
     pub(crate) fn endpoint_url(&self) -> crate::core::Url {
@@ -229,7 +251,16 @@ impl FromStr for Uri<NetworkUnchecked> {
         if let Some(entry) = inner.unsatisfied_requirements(UNDERSTOOD_PARAMS).next() {
             return Err(UriParseError::unsatisfied_requirement(entry.key.clone()));
         }
-        let extras = parse_payjoin_extras(&inner).map_err(UriParseError::from_payjoin_params)?;
+        // A malformed `pj` or `pjos` leaves a URI that can still be paid
+        // without payjoin, so it reads as not requesting payjoin rather than
+        // failing the parse. `PjParam::from_uri` reports why. A `req-` prefix
+        // makes payjoin mandatory, so then the URI cannot be paid at all.
+        let extras = match parse_payjoin_extras(&inner) {
+            Ok(extras) => extras,
+            Err(e) if requires_payjoin(&inner) =>
+                return Err(UriParseError::from_payjoin_params(e)),
+            Err(_) => MaybePayjoinExtras::Unsupported,
+        };
         Ok(Uri { inner, extras })
     }
 }
@@ -405,6 +436,25 @@ fn parse_payjoin_extras<V: NetworkValidation>(
     }
 }
 
+/// Why a URI's payjoin parameters were rejected, for tests that check the
+/// reason now that [`Uri`] parses such a URI without payjoin.
+#[cfg(test)]
+pub(crate) fn payjoin_params_error(uri: &str) -> PjParseError {
+    let inner: bitcoin_uri::Uri<NetworkUnchecked> = uri.parse().expect("valid BIP 321 URI");
+    parse_payjoin_extras(&inner).expect_err("payjoin params should be rejected")
+}
+
+/// Whether `uri` parses as a [`Uri`] that does not request payjoin.
+#[cfg(test)]
+pub(crate) fn parses_without_payjoin(uri: &str) -> bool {
+    Uri::try_from(uri).is_ok_and(|uri| uri.assume_checked().check_pj_supported().is_err())
+}
+
+/// Whether `pj` or `pjos` carries a `req-` prefix.
+fn requires_payjoin<V: NetworkValidation>(uri: &bitcoin_uri::Uri<V>) -> bool {
+    ["pj", "pjos"].iter().any(|key| uri.get_all(key).any(|entry| entry.is_required()))
+}
+
 /// The single parameter with base key `key`, or an error if it repeats.
 fn at_most_one<'a, V: NetworkValidation>(
     uri: &'a bitcoin_uri::Uri<V>,
@@ -492,16 +542,16 @@ mod tests {
     #[test]
     fn test_valid_url() {
         let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=1&pj=this_is_NOT_a_validURL";
-        assert!(Uri::try_from(uri).is_err(), "pj is not a valid url");
+        assert!(parses_without_payjoin(uri), "pj is not a valid url");
     }
 
     #[test]
     fn test_unencrypted() {
         let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=1&pj=http://example.com";
-        assert!(Uri::try_from(uri).is_err(), "unencrypted connection");
+        assert!(parses_without_payjoin(uri), "unencrypted connection");
 
         let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=1&pj=ftp://foo.onion";
-        assert!(Uri::try_from(uri).is_err(), "unencrypted connection");
+        assert!(parses_without_payjoin(uri), "unencrypted connection");
     }
 
     #[test]
@@ -524,6 +574,57 @@ mod tests {
         // pjos=1 is the default (output substitution enabled), so it is not
         // re-serialized.
         assert!(params.iter().all(|(key, _)| *key != "pjos"));
+    }
+
+    #[cfg(feature = "bitcoin-uri")]
+    mod from_uri {
+        use super::*;
+
+        /// A v2 endpoint, which also parses as a plain https v1 endpoint,
+        /// so these tests run under either feature.
+        const PJ: &str = "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                          %23EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC\
+                          -RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+
+        /// What `pj` reads as once its value is percent-decoded.
+        fn expected() -> PjParam { PjParam::parse(PJ.replace("%23", "#").as_str()).unwrap() }
+
+        fn bip321(s: &str) -> bitcoin_uri::Uri<NetworkUnchecked> {
+            s.parse().unwrap_or_else(|e| panic!("{s} should parse as BIP 321: {e:?}"))
+        }
+
+        #[test]
+        fn reads_pj_and_req_pj() {
+            for query in [format!("pj={PJ}"), format!("req-pj={PJ}"), format!("pjos=0&pj={PJ}")] {
+                let uri = bip321(&format!("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?{query}"));
+                assert_eq!(PjParam::from_uri(&uri).unwrap(), Some(expected()), "{query}");
+            }
+        }
+
+        #[test]
+        fn no_pj_is_none() {
+            let uri = bip321("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=1");
+            assert_eq!(PjParam::from_uri(&uri).unwrap(), None);
+        }
+
+        #[test]
+        fn reads_pj_off_a_body_less_uri() {
+            let uri = bip321(&format!("bitcoin:?sp=sp1qq&pj={PJ}"));
+            assert_eq!(PjParam::from_uri(&uri).unwrap(), Some(expected()));
+        }
+
+        #[test]
+        fn bad_payjoin_params_fail_only_this_call() {
+            for query in [
+                "pj=not%20a%20url".to_string(),
+                "pjos=0".to_string(),
+                format!("pjos=2&pj={PJ}"),
+                format!("pj={PJ}&PJ={PJ}"),
+            ] {
+                let uri = bip321(&format!("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?{query}"));
+                assert!(PjParam::from_uri(&uri).is_err(), "{query} should be rejected");
+            }
+        }
     }
 
     /// Tests pinning how this crate consumes `bitcoin_uri`'s BIP 321
@@ -586,8 +687,16 @@ mod tests {
             assert_eq!(pjuri.amount(), Some(Amount::from_sat(1_000_000)));
 
             // `pj` and `req-pj` share a base key, so together they repeat it.
-            let err = Uri::try_from(uri(&format!("pj={PJ}&req-pj={PJ}"))).expect_err("pj repeated");
+            let err = payjoin_params_error(&uri(&format!("pj={PJ}&req-pj={PJ}")));
             assert!(err.to_string().contains("Multiple instances of parameter 'pj'"), "{err}");
+        }
+
+        #[test]
+        fn required_payjoin_with_bad_params_is_rejected() {
+            for query in ["req-pj=not_a_url".to_string(), format!("req-pjos=9&pj={PJ}")] {
+                let err = Uri::try_from(uri(&query)).expect_err("required payjoin can't fall back");
+                assert!(err.to_string().contains("requires payjoin"), "{query}: {err}");
+            }
         }
 
         #[test]
@@ -596,7 +705,7 @@ mod tests {
             let upper = parse_pj(&format!("BITCOIN:{ADDRESS}?AMOUNT=0.01&PJOS=0&PJ={PJ}"));
             assert_same_payment(&lower, &upper);
 
-            let err = Uri::try_from(uri(&format!("pj={PJ}&PJ={PJ}"))).expect_err("pj repeated");
+            let err = payjoin_params_error(&uri(&format!("pj={PJ}&PJ={PJ}")));
             assert!(err.to_string().contains("Multiple instances of parameter 'pj'"), "{err}");
         }
 

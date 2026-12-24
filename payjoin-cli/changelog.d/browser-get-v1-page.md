@@ -1,1 +1,0 @@
-- Answer a browser `GET` on the v1 receiver, other than `/bip21`, with `405 Method Not Allowed`, `Allow: POST` and a page saying the `pj` URL is meant for a wallet supporting payjoin, instead of `404 Not found` (#55)

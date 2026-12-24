@@ -908,15 +908,16 @@ impl ReceiverBuilder {
         // The key message reveals the internal key to anyone holding the URI, so reusing this
         // builder's key would link the session to any other URI built from it or its clones.
         let internal_key = HpkeKeyPair::gen_keypair();
-        // The tweak fails only if it reaches the curve order or cancels the internal key, which
-        // for a fresh ML-KEM key has a probability of about 2^-128, small enough to accept a panic.
-        let mlkem_key = MlKemSecretKey::generate();
-        let receiver_key =
-            crate::pq::tweak_receiver_key(&internal_key, &mlkem_key.encapsulation_key())
-                .expect("a tweak that reaches the curve order or cancels the key is negligible");
-        let (_, key_message) =
-            crate::pq::seal_key_message(internal_key.public_key(), &mlkem_key.encapsulation_key())
-                .expect("keys that tweaked the receiver key seal its key message");
+        // BIP 77: if the tweak is not below the curve order or cancels the internal key, the
+        // receiver generates a new ML-KEM-768 key pair and tries again with the same internal key.
+        let (mlkem_key, receiver_key, key_message) = loop {
+            let mlkem_key = MlKemSecretKey::generate();
+            match crate::pq::seal_key_message(&internal_key, &mlkem_key.encapsulation_key()) {
+                Ok((receiver_key, key_message)) => break (mlkem_key, receiver_key, key_message),
+                Err(crate::pq::KeyMessageError::TweakMismatch) => continue,
+                Err(e) => unreachable!("sealing a key message fails only on the tweak: {e}"),
+            }
+        };
         let pq = ReceiverPq { mlkem_key };
         PqReceiverBuilder {
             session_context: SessionContext { pq: Some(pq), receiver_key, ..self.0 },

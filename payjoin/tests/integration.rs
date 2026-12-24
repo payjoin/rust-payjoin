@@ -1979,21 +1979,7 @@ mod integration {
                 "feeRate": Amount::from_sat(DEFAULT_MIN_RELAY_TX_FEE.into()).to_btc(),
                 "subtractFeeFromOutputs": [0],
             });
-            let psbt = sender
-                // call RPC manually to pass custom options
-                .call::<bitcoind::vtype::WalletCreateFundedPsbt>(
-                    "walletcreatefundedpsbt",
-                    &[
-                        json!(&[] as &[serde_json::Value]), // inputs
-                        json!(&outputs),
-                        json!(None as Option<u64>), // locktime
-                        json!(options),
-                        json!(Some(true)), // check that the sender properly clears keypaths
-                    ],
-                )?
-                .psbt;
-            let psbt = sender.wallet_process_psbt(&Psbt::from_str(&psbt)?)?.psbt;
-            Ok(Psbt::from_str(&psbt)?)
+            super::wallet_create_funded_psbt_v0(sender, json!(&outputs), options)
         }
     }
 
@@ -2196,18 +2182,39 @@ mod integration {
             // that cannot be covered by the sender's additional fee contributions.
             "feeRate": Amount::from_sat(DEFAULT_MIN_RELAY_TX_FEE.into()).to_btc(),
         });
+        wallet_create_funded_psbt_v0(sender, json!(&outputs), options)
+    }
+
+    /// Bitcoin Core 32 returns a version 2 PSBT from `walletcreatefundedpsbt`
+    /// unless asked otherwise, and rust-bitcoin only parses version 0.
+    const PSBT_V2_DEFAULT_CORE_VERSION: u64 = 320000;
+
+    /// Fund and sign a version 0 PSBT paying `outputs` from `sender`'s wallet.
+    ///
+    /// Core before 32 rejects the `version` and `psbt_version` arguments, and
+    /// the bitcoind crate downloads Core 29 when `BITCOIND_EXE` is unset, so
+    /// they are only sent to nodes that default to version 2 PSBTs.
+    fn wallet_create_funded_psbt_v0(
+        sender: &bitcoind::Client,
+        outputs: serde_json::Value,
+        options: serde_json::Value,
+    ) -> Result<Psbt, BoxError> {
+        let mut params = vec![
+            json!(&[] as &[serde_json::Value]), // inputs
+            outputs,
+            json!(None as Option<u64>), // locktime
+            options,
+            json!(Some(true)), // check that the sender properly clears keypaths
+        ];
+        let network_info: serde_json::Value = sender.call("getnetworkinfo", &[])?;
+        let core_version = network_info["version"].as_u64().ok_or("missing node version")?;
+        if core_version >= PSBT_V2_DEFAULT_CORE_VERSION {
+            params.push(json!(None as Option<u32>)); // tx version (default)
+            params.push(json!(0)); // psbt version
+        }
         let psbt = sender
             // call RPC manually to pass custom options
-            .call::<bitcoind::vtype::WalletCreateFundedPsbt>(
-                "walletcreatefundedpsbt",
-                &[
-                    json!(&[] as &[serde_json::Value]), // inputs
-                    json!(&outputs),
-                    json!(None as Option<u64>), // locktime
-                    json!(options),
-                    json!(Some(true)), // check that the sender properly clears keypaths
-                ],
-            )?
+            .call::<bitcoind::vtype::WalletCreateFundedPsbt>("walletcreatefundedpsbt", &params)?
             .psbt;
         let psbt = sender.wallet_process_psbt(&Psbt::from_str(&psbt)?)?.psbt;
         Ok(Psbt::from_str(&psbt)?)

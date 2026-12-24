@@ -45,13 +45,17 @@ pub struct RpcClient {
 #[uniffi::export]
 impl RpcClient {
     pub fn call(&self, method: String, params: Vec<Option<String>>) -> Result<String, FfiError> {
-        let parsed_params: Vec<Value> = params
+        let mut parsed_params: Vec<Value> = params
             .into_iter()
             .map(|param| match param {
                 Some(p) => serde_json::from_str(&p).unwrap_or(Value::String(p)),
                 None => Value::Null,
             })
             .collect();
+
+        if method == "walletcreatefundedpsbt" {
+            self.request_psbt_v0(&mut parsed_params)?;
+        }
 
         let result = self
             .inner
@@ -60,6 +64,40 @@ impl RpcClient {
 
         serde_json::to_string(&result)
             .map_err(|e| FfiError::new(format!("Serialization error: {e}")))
+    }
+}
+
+/// Bitcoin Core 32 returns a version 2 PSBT from `walletcreatefundedpsbt`
+/// unless asked otherwise, and rust-bitcoin only parses version 0.
+const PSBT_V2_DEFAULT_CORE_VERSION: u64 = 320000;
+
+/// Index of the `psbt_version` argument of `walletcreatefundedpsbt`, after
+/// inputs, outputs, locktime, options, bip32derivs and version.
+const PSBT_VERSION_ARG: usize = 6;
+
+impl RpcClient {
+    /// Ask a Core 32 or later node for a version 0 PSBT, unless the caller
+    /// already chose a PSBT version.
+    ///
+    /// Older nodes reject the extra arguments, and the bitcoind crate downloads
+    /// Core 29 when `BITCOIND_EXE` is unset, so their params are left alone.
+    fn request_psbt_v0(&self, params: &mut Vec<Value>) -> Result<(), FfiError> {
+        if params.len() > PSBT_VERSION_ARG {
+            return Ok(());
+        }
+        let network_info = self
+            .inner
+            .call::<Value>("getnetworkinfo", &[])
+            .map_err(|e| FfiError::new(format!("RPC call failed: {e}")))?;
+        let core_version = network_info["version"]
+            .as_u64()
+            .ok_or_else(|| FfiError::new("getnetworkinfo returned no version".to_string()))?;
+        if core_version >= PSBT_V2_DEFAULT_CORE_VERSION {
+            // Unset optional arguments before psbt_version keep their defaults.
+            params.resize(PSBT_VERSION_ARG, Value::Null);
+            params.push(Value::from(0));
+        }
+        Ok(())
     }
 }
 

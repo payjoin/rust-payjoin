@@ -315,19 +315,26 @@ impl Url {
             }
         }
 
+        let (path, query, fragment) = parse_path_query_fragment(segment);
         let mut new_url = self.clone();
 
-        if segment.starts_with('/') {
-            // Absolute path reference: replace entire path, clear query/fragment
-            new_url.path = segment.to_string();
-            new_url.query = None;
-            new_url.fragment = None;
+        if path.is_empty() {
+            // Empty path: keep base path, replace query only when provided, always update fragment
+            if query.is_some() {
+                new_url.query = query;
+            }
+            new_url.fragment = fragment;
+        } else if path.starts_with('/') {
+            // Absolute path reference: replace entire path, set query/fragment
+            new_url.path = path;
+            new_url.query = query;
+            new_url.fragment = fragment;
         } else {
             // Relative reference: merge per RFC 3986
-            // Remove everything after the last '/' in the base path, then append segment
+            // Remove everything after the last '/' in the base path, then append path
             let base_path =
                 if let Some(pos) = new_url.path.rfind('/') { &new_url.path[..=pos] } else { "/" };
-            let merged = format!("{}{}", base_path, segment);
+            let merged = format!("{base_path}{path}");
 
             // Resolve dot segments
             let mut output_segments: Vec<&str> = Vec::new();
@@ -344,8 +351,8 @@ impl Url {
             if !new_url.path.starts_with('/') {
                 new_url.path.insert(0, '/');
             }
-            new_url.query = None;
-            new_url.fragment = None;
+            new_url.query = query;
+            new_url.fragment = fragment;
         }
 
         new_url.rebuild_raw();
@@ -919,5 +926,35 @@ mod tests {
         let url = Url::parse("http://[::1]:/x").unwrap();
         assert_eq!(url.port(), None);
         assert_eq!(url.path(), "/x");
+    }
+
+    #[test]
+    fn test_join_query_and_fragment() {
+        let base = Url::parse("https://example.com/a/b?old=1#oldfrag").unwrap();
+
+        let mut abs = base.join("/c?v=2#frag").unwrap();
+        assert_eq!(abs.path(), "/c");
+        assert_eq!(abs.query(), Some("v=2"));
+        assert_eq!(abs.fragment(), Some("frag"));
+        abs.query_pairs_mut().append_pair("p", "1");
+        assert_eq!(abs.as_str(), "https://example.com/c?v=2&p=1#frag");
+
+        let rel = base.join("c?v=2#frag").unwrap();
+        assert_eq!((rel.path(), rel.query(), rel.fragment()), ("/a/c", Some("v=2"), Some("frag")));
+
+        let dot = base.join("../d?x=1#y").unwrap();
+        assert_eq!((dot.path(), dot.query(), dot.fragment()), ("/d", Some("x=1"), Some("y")));
+
+        let q_only = base.join("?v=2").unwrap();
+        assert_eq!((q_only.path(), q_only.query(), q_only.fragment()), ("/a/b", Some("v=2"), None));
+
+        let frag_only = base.join("#newfrag").unwrap();
+        assert_eq!(
+            (frag_only.path(), frag_only.query(), frag_only.fragment()),
+            ("/a/b", Some("old=1"), Some("newfrag"))
+        );
+
+        let empty = base.join("").unwrap();
+        assert_eq!((empty.path(), empty.query(), empty.fragment()), ("/a/b", Some("old=1"), None));
     }
 }

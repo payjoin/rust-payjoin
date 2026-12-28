@@ -91,6 +91,9 @@ jobs:
   native:
     needs: verify-tag
     uses: $/.github/workflows/native.yml
+  native-static:
+    needs: verify-tag
+    uses: $/.github/workflows/native-static.yml
 
   publish-python:
     name: Publish to PyPI
@@ -257,7 +260,17 @@ jobs:
 
   github-release:
     name: Create GitHub release
-    needs: [verify-tag, python, javascript, csharp, dart, kotlin, native]
+    needs:
+      [
+        verify-tag,
+        python,
+        javascript,
+        csharp,
+        dart,
+        kotlin,
+        native,
+        native-static,
+      ]
     runs-on: ubuntu-26.04
     permissions:
       contents: write # create the Release for this tag and upload assets
@@ -277,14 +290,15 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Name the native libraries for the release
-        # payjoin-native lands as one directory per target.
+        # payjoin-native and payjoin-native-static land as one directory per
+        # target; an iOS target's holds its dynamic and static library.
         run: |
           set -euo pipefail
           for lib in dist/*/*; do
             target=$(basename "$(dirname "$lib")")
             mv "$lib" "dist/payjoin_ffi-$VERSION-$target.${lib##*.}"
-            rmdir "$(dirname "$lib")"
           done
+          rmdir dist/*/
       - name: Check the asset set is complete
         run: |
           set -euo pipefail
@@ -293,8 +307,8 @@ jobs:
           npm=(dist/*.tgz)
           nuget=(dist/*.nupkg)
           native=(dist/payjoin_ffi-*)
-          if [[ ${#wheels[@]} != 2 || ${#npm[@]} != 1 || ${#nuget[@]} != 1 || ! -f dist/payjoin-dart.tar.gz || ${#native[@]} != 12 ]]; then
-            echo "::error::expected two wheels, one npm tarball, one NuGet package, the Dart archive and 12 native libraries in dist/"
+          if [[ ${#wheels[@]} != 2 || ${#npm[@]} != 1 || ${#nuget[@]} != 1 || ! -f dist/payjoin-dart.tar.gz || ${#native[@]} != 14 ]]; then
+            echo "::error::expected two wheels, one npm tarball, one NuGet package, the Dart archive and 14 native libraries in dist/"
             ls dist
             exit 1
           fi

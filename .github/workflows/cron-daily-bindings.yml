@@ -28,3 +28,5 @@ jobs:
     uses: $/.github/workflows/kotlin.yml
   native:
     uses: $/.github/workflows/native.yml
+  native-static:
+    uses: $/.github/workflows/native-static.yml

@@ -55,7 +55,8 @@ sha256sum /tmp/out/<target>/*
 ```
 
 Compare the hash with the line for `payjoin_ffi-<version>-<target>.<ext>`
-in `SHA256SUMS`. The Android targets need the NDK, which only the
+in `SHA256SUMS`. For the static library of an iOS target, add `--static`
+after `/tmp/out`. The Android targets need the NDK, which only the
 `.#native-android` devshell provides, so use it in place of `.#native`
 for them.
 
@@ -65,6 +66,7 @@ for them.
 | `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | `libpayjoin_ffi.so`    |
 | `aarch64-apple-darwin`, `x86_64-apple-darwin`                              | `libpayjoin_ffi.dylib` |
 | `aarch64-apple-ios`, `aarch64-apple-ios-sim`                               | `libpayjoin_ffi.dylib` |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim`, with `--static`              | `libpayjoin_ffi.a`     |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`                        | `payjoin_ffi.dll`      |
 
 `universal2-apple-darwin` is not built on its own. Build both macOS

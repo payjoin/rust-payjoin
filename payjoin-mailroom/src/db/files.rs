@@ -374,7 +374,9 @@ impl Mailboxes {
             return Ok(None);
         }
 
-        if !self.has_capacity().await? {
+        // A post to an occupied mailbox stores nothing, so it is answered even
+        // when the store is full.
+        if !self.has_capacity().await? && !self.persistent_storage.contains_key(id).await? {
             return Err(Error::OverCapacity);
         }
 
@@ -1165,6 +1167,32 @@ mod tests {
         }
 
         assert_all_paths_over_capacity(&db).await;
+
+        Ok(())
+    }
+
+    /// A full store still answers a post to a mailbox it holds, since the post
+    /// stores nothing new.
+    #[tokio::test]
+    async fn test_repost_at_capacity() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let db = FilesDb::init(
+            Duration::from_millis(2),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await?;
+
+        db.mailboxes.lock().await.capacity = 1;
+
+        let id = ShortId([1; 8]);
+        db.post_v2_payload(&id, b"data".to_vec()).await.unwrap();
+
+        assert!(matches!(db.post_v2_payload(&id, b"data".to_vec()).await, Ok(Some(()))));
+        assert!(matches!(db.post_v2_payload(&id, b"other".to_vec()).await, Ok(None)));
+        assert_all_paths_over_capacity(&db).await;
+        assert_eq!(db.mailboxes.lock().await.len(), 1);
 
         Ok(())
     }

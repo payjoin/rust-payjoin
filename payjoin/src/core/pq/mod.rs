@@ -814,10 +814,10 @@ mod tests {
         }
     }
 
-    /// A post-quantum message leaves 424 bytes of the OHTTP request for the bhttp framing and
-    /// the target URL. The framing of an `https` POST takes 19 of them, or 20 when the authority
-    /// and the path with its query are both longer than 63 bytes and so take a two-byte length.
-    /// The rest is for the authority, path and query.
+    /// A message, classic or post-quantum, leaves 424 bytes of the OHTTP request for the bhttp
+    /// framing and the target URL. The framing of an `https` POST takes 19 of them, or 20 when
+    /// the authority and the path with its query are both longer than 63 bytes and so take a
+    /// two-byte length. The rest is for the authority, path and query.
     #[test]
     fn target_url_room() {
         use crate::ohttp::{ohttp_encapsulate, OhttpEncapsulationError, PADDED_BHTTP_REQ_BYTES};

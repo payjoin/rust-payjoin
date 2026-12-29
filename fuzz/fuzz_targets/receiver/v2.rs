@@ -68,8 +68,9 @@ type KemPublicKey = <HpkeKem as hpke::Kem>::PublicKey;
 type KemSecretKey = <HpkeKem as hpke::Kem>::PrivateKey;
 type KemEncappedKey = <HpkeKem as hpke::Kem>::EncappedKey;
 
-/// Wire-format constants of the payjoin v2 message framing, mirroring
-/// `payjoin/src/core/hpke.rs`. Kept honest by the seed test below.
+/// Wire-format constants of the payjoin v2 message framing, copied from
+/// `payjoin/src/core/hpke.rs`. If `PADDED_MESSAGE_BYTES` stops matching
+/// payjoin's, an assert in `do_fuzz` fails the seed test below.
 const POLY1305_TAG_SIZE: usize = 16;
 const PADDED_MESSAGE_BYTES: usize = 7680;
 const PADDED_PLAINTEXT_A_LENGTH: usize =
@@ -507,6 +508,10 @@ fn do_fuzz(data: &[u8]) -> Stage {
         ControlData::Response(status) if status.code() == 200 => response.content(),
         _ => return stage,
     };
+    // Check that our copy of PADDED_MESSAGE_BYTES still matches payjoin's.
+    // Only Message B can show it, because payjoin's receiver accepts a
+    // Message A of any length.
+    assert_eq!(content.len(), PADDED_MESSAGE_BYTES, "harness message size drifted from payjoin");
     let Ok(plaintext_b) = decrypt_message_b(content, &receiver_kem_pk, &reply_sk) else {
         return stage;
     };

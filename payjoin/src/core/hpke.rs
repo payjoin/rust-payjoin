@@ -687,7 +687,9 @@ mod test {
         assert_eq!(message_b.len(), 7680);
     }
 
-    /// Messages A and B that payjoin 1.3.0 sent open, and hold the PSBTs of their session.
+    /// This version opens the Messages A and B that payjoin 1.3.0 sent, and finds the PSBTs of
+    /// their session in them. It also checks that a receiver with post-quantum support can read
+    /// the 1.3.0 Message A.
     ///
     /// The vectors are the stored messages and the session keys of a session between two payjoin
     /// 1.3.0 parties over a local directory.
@@ -713,6 +715,13 @@ mod test {
         let psbt = std::str::from_utf8(&body).unwrap().lines().next().unwrap();
         let psbt: Psbt = psbt.parse().unwrap();
         assert_eq!(psbt.unsigned_tx, PARSED_ORIGINAL_PSBT.unsigned_tx);
+
+        // A receiver with post-quantum support must also be able to read this classic message A.
+        let mlkem_sk = crate::pq::MlKemSecretKey::generate();
+        let (pq_body, pq_reply_pk, reply_secret) =
+            crate::pq::decrypt_message_a(&message_a, receiver.secret_key(), &mlkem_sk).unwrap();
+        assert_eq!((pq_body, &pq_reply_pk), (body, reply.public_key()));
+        assert!(reply_secret.is_none());
 
         let body = decrypt_message_b(&message_b, receiver.public_key().clone(), reply.secret_key())
             .unwrap();

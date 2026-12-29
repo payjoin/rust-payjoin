@@ -294,10 +294,14 @@ impl<D: Db> Service<D> {
     /// Answers `200 OK` if the message is stored, or if the mailbox already
     /// holds these exact bytes, so a client can repeat a request whose
     /// response it lost. Answers `409 Conflict` if the mailbox holds
-    /// different bytes, which are kept.
+    /// different bytes, which are kept. Answers `400 Bad Request` to an empty
+    /// body, which is not stored.
     async fn post_mailbox(&self, id: &str, body: Body) -> Result<Response<Body>, HandlerError> {
         let id = ShortId::from_str(id)?;
         let req = collect_body(body).await?;
+        if req.is_empty() {
+            return Err(HandlerError::BadRequest(anyhow::anyhow!("empty mailbox payload")));
+        }
         if req.len() > MAX_MAILBOX_PAYLOAD_BYTES {
             return Err(HandlerError::PayloadTooLarge);
         }
@@ -371,6 +375,10 @@ impl<D: Db> Service<D> {
             Ok(collected) => collected.to_bytes(),
             Err(_) => return Ok(bad_request_body_res),
         };
+        // An empty body is no PSBT, and BIP 77 has the directory refuse an empty POST.
+        if body_bytes.is_empty() {
+            return Ok(bad_request_body_res);
+        }
         let body_str = match String::from_utf8(body_bytes.to_vec()) {
             Ok(body_str) => body_str,
             Err(_) => return Ok(bad_request_body_res),
@@ -795,6 +803,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_v1_with_empty_body_returns_reject() {
+        let mut svc = test_service(Some(V1::new(None))).await;
+        let id = valid_short_id_path();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://localhost/{id}?v=1"))
+            .body(Body::empty())
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        let (status, body) = collect_body(res).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, V1_REJECT_RES_JSON);
+    }
+
+    #[tokio::test]
     async fn post_v1_with_invalid_body_returns_reject() {
         let mut svc = test_service(Some(V1::new(None))).await;
         let id = valid_short_id_path();
@@ -1100,6 +1125,18 @@ mod tests {
         let (status, content) = through_gateway(&mut svc, "GET", &path, b"ignored").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content, b"payload");
+    }
+
+    /// An empty POST is refused and leaves the mailbox empty.
+    #[tokio::test]
+    async fn empty_mailbox_post_is_a_bad_request() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+        assert_eq!(status, StatusCode::OK, "nothing was stored");
     }
 
     /// A Short ID that decodes to a mailbox's bytes but is not their one

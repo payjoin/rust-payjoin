@@ -22,7 +22,8 @@ enum InternalUriParseError {
     /// The URI has a `req-` parameter this crate does not understand, so
     /// BIP 321 requires rejecting it. Holds the full key, prefix included.
     UnsatisfiedRequirement(String),
-    /// The payjoin parameters are invalid.
+    /// The payjoin parameters are invalid while `req-` makes payjoin
+    /// mandatory, so the URI cannot be paid without it.
     PayjoinParams(PjParseError),
 }
 
@@ -48,16 +49,6 @@ impl UriParseError {
     pub(super) fn unsatisfied_requirement(key: String) -> Self {
         UriParseError(InternalUriParseError::UnsatisfiedRequirement(key))
     }
-
-    /// The payjoin parameter parse error, if parsing failed because the payjoin
-    /// parameters were invalid.
-    #[cfg(test)]
-    pub(crate) fn payjoin_params(&self) -> Option<&PjParseError> {
-        match &self.0 {
-            InternalUriParseError::PayjoinParams(e) => Some(e),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for UriParseError {
@@ -69,7 +60,8 @@ impl std::fmt::Display for UriParseError {
             InternalUriParseError::UnsatisfiedRequirement(key) => {
                 write!(f, "BIP21 URI requires unsupported parameter '{key}'")
             }
-            InternalUriParseError::PayjoinParams(e) => write!(f, "Invalid payjoin parameters: {e}"),
+            InternalUriParseError::PayjoinParams(e) =>
+                write!(f, "BIP21 URI requires payjoin but its parameters are invalid: {e}"),
         }
     }
 }

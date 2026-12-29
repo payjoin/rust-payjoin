@@ -46,6 +46,8 @@ impl std::fmt::Display for ShortId {
 pub enum ShortIdError {
     DecodeBech32(bitcoin::bech32::primitives::decode::CheckedHrpstringError),
     IncorrectLength(std::array::TryFromSliceError),
+    /// Not the one encoding of its bytes: 13 uppercase bech32 characters whose last bit is zero.
+    NonCanonical,
 }
 
 impl std::fmt::Display for ShortIdError {
@@ -53,6 +55,8 @@ impl std::fmt::Display for ShortIdError {
         match self {
             ShortIdError::DecodeBech32(e) => write!(f, "Failed to decode short ID: {e}"),
             ShortIdError::IncorrectLength(e) => write!(f, "Short ID has an incorrect length: {e}"),
+            ShortIdError::NonCanonical =>
+                write!(f, "Short ID must be 13 uppercase bech32 characters ending in a zero bit"),
         }
     }
 }
@@ -62,6 +66,7 @@ impl std::error::Error for ShortIdError {
         match self {
             ShortIdError::DecodeBech32(e) => Some(e),
             ShortIdError::IncorrectLength(e) => Some(e),
+            ShortIdError::NonCanonical => None,
         }
     }
 }
@@ -94,24 +99,51 @@ impl std::convert::TryFrom<&[u8]> for ShortId {
     }
 }
 
+/// Parses the encoding [`ShortId`] displays as, and rejects any other string that decodes to the
+/// same bytes, so that each mailbox has one path.
 impl std::str::FromStr for ShortId {
     type Err = ShortIdError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (_, bytes) = crate::bech32::nochecksum::decode(&("ID1".to_string() + s))
-            .map_err(ShortIdError::DecodeBech32)?;
-        (&bytes[..]).try_into()
+        let encoded = "ID1".to_string() + s;
+        let (hrp, bytes) =
+            crate::bech32::nochecksum::decode(&encoded).map_err(ShortIdError::DecodeBech32)?;
+        let id = (&bytes[..]).try_into()?;
+        // The decoder splits at the last `1`, so one in `s` would move it.
+        if hrp.as_str() != "ID" || !crate::bech32::nochecksum::is_canonical(&encoded, hrp, &bytes) {
+            return Err(ShortIdError::NonCanonical);
+        }
+        Ok(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ShortId;
+    use std::str::FromStr;
+
+    use super::{ShortId, ShortIdError};
 
     #[test]
     fn short_id_conversion() {
         let short_id = ShortId([0; 8]);
         assert_eq!(short_id.as_bytes(), short_id.0);
         assert_eq!(short_id.as_slice(), short_id.0);
+    }
+
+    #[test]
+    fn short_id_parses_only_its_display_form() {
+        let id = ShortId([0xff; 8]);
+        assert_eq!(id.to_string(), "LLLLLLLLLLLL7");
+        assert_eq!(ShortId::from_str("LLLLLLLLLLLL7").unwrap(), id);
+
+        // Each decodes to the same 8 bytes: lowercase, an extra character, and a last character
+        // whose leftover bit is set.
+        assert!(matches!(ShortId::from_str("llllllllllll7"), Err(ShortIdError::DecodeBech32(_))));
+        for s in ["LLLLLLLLLLLL7Q", "LLLLLLLLLLLLL"] {
+            assert!(matches!(ShortId::from_str(s), Err(ShortIdError::NonCanonical)), "{s}");
+        }
+        // A `1` would make the text before it part of the HRP
+        assert!(matches!(ShortId::from_str("Q1LLLLLLLLLLLL7"), Err(ShortIdError::NonCanonical)));
+        assert!(matches!(ShortId::from_str("LLLLLLLLLLLL"), Err(ShortIdError::IncorrectLength(_))));
     }
 
     /// The mailbox id must be the truncated SHA256 of the key's compressed

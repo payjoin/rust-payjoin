@@ -754,6 +754,19 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_non_canonical_short_id_is_not_v2() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let parse = |id: &str| {
+            PjParam::parse(Url::parse(&format!("HTTPS://EXAMPLE.COM/{id}#{fragment}")).unwrap())
+        };
+        assert!(parse("TXJCGKTKXLUUZ").is_ok());
+        // The same bytes with the last bit set, or with a character more
+        for id in ["TXJCGKTKXLUUR", "TXJCGKTKXLUUZQ"] {
+            assert!(matches!(parse(id), Err(PjParseError::NotV2)), "{id}");
+        }
+    }
+
     /// Test that all three parameters (RK1, OH1, EX1) are required in the fragment
     #[test]
     fn test_fragment_parameter_validation() {

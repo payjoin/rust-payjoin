@@ -669,7 +669,9 @@ impl From<axum::http::Error> for HandlerError {
 
 impl From<ShortIdError> for HandlerError {
     fn from(_: ShortIdError) -> Self {
-        HandlerError::BadRequest(anyhow::anyhow!("mailbox ID must be 13 bech32 characters"))
+        HandlerError::BadRequest(anyhow::anyhow!(
+            "mailbox ID must be 13 uppercase bech32 characters ending in a zero bit"
+        ))
     }
 }
 
@@ -1084,6 +1086,29 @@ mod tests {
 
         let (status, _) = through_gateway(&mut svc, "POST", "/not-a-mailbox", b"payload").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A Short ID that decodes to a mailbox's bytes but is not their one
+    /// encoding is refused, so that each mailbox has one path.
+    #[tokio::test]
+    async fn non_canonical_mailbox_id_is_a_bad_request() {
+        let mut svc = test_service(None).await;
+        let canonical = valid_short_id_path();
+        assert_eq!(canonical, "QQQQQQQQQQQQQ");
+
+        // The last bit set, an extra character, and lowercase
+        for id in ["QQQQQQQQQQQQP", "QQQQQQQQQQQQQQ", "qqqqqqqqqqqqq"] {
+            let path = format!("/{id}");
+            let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "POST {id}");
+            let (status, _) = through_gateway(&mut svc, "GET", &path, &[]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "GET {id}");
+        }
+
+        // Nothing was stored in the mailbox those IDs decode to
+        let path = format!("/{canonical}");
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"other").await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

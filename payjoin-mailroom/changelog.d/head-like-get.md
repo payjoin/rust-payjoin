@@ -1,0 +1,1 @@
+- Answer a `HEAD` request on any path the mailroom serves over `GET` with the same status and headers as the `GET`, so a link previewer that checks a mailbox URL with `HEAD` first gets `405 Method Not Allowed` and `Allow: POST` instead of an empty `404`, and an uptime monitor that checks `/health` with `HEAD` gets `200` (#55)

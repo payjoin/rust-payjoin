@@ -1,0 +1,1 @@
+- Point the second button on the page shown for a mailbox URL to payjoin.org, labeled "About Payjoin", instead of the mailroom README (#55)

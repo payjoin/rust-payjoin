@@ -47,7 +47,7 @@
         "./web-vite": "./dist/web/vite.index.js"
     },
     "dependencies": {
-        "@ubjs/core": "^0.31.0-3",
-        "uniffi-bindgen-react-native": "github:spacebear21/uniffi-bindgen-react-native#d10f04d83299"
+        "@ubjs/core": "0.31.0-8",
+        "uniffi-bindgen-react-native": "0.31.0-8"
     }
 }

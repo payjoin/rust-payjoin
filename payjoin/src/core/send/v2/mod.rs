@@ -686,35 +686,12 @@ impl Sender<PollingForProposal> {
             .expect("Could not parse url")
             .join(&mailbox.to_string())
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-        let reply_pk = HpkeKeyPair::from_secret_key(&self.session_context.reply_key).1;
-        let receiver_pk = self.session_context.pj_param.receiver_pubkey();
-        let body = match &self.session_context.pq {
-            // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
-            // poll looks like any other request, and its randomness comes from a fresh seed, not
-            // the session seed.
-            Some(pq) => {
-                use hpke::rand_core::RngCore;
-
-                let mut seed = [0; 32];
-                hpke::rand_core::OsRng.fill_bytes(&mut seed);
-                crate::pq::encrypt_message_a(
-                    Vec::new(),
-                    &reply_pk,
-                    receiver_pk,
-                    &pq.ek,
-                    seed,
-                    &mut hpke::rand_core::OsRng,
-                )
-                .map(|(message_a, _)| message_a)
-            }
-            None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
-        }
-        .map_err(InternalCreateRequestError::Hpke)?;
+        // A GET has no body, like the receiver's poll, so the directory cannot tell the two apart.
         let (body, ohttp_ctx) = ohttp_encapsulate(
             self.session_context.pj_param.ohttp_keys(),
             "GET",
             url.as_str(),
-            Some(&body),
+            None,
         )
         .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
@@ -1184,7 +1161,9 @@ mod test {
             &mut hpke::rand_core::OsRng,
         )?;
         let (request, ctx) = sender.create_poll_request(EXAMPLE_URL)?;
-        let (_, response) = answer_classic(&gateway, &request.body, 200, &message_b);
+        let (poll, response) = answer_classic(&gateway, &request.body, 200, &message_b);
+        assert_eq!(poll.control().method(), Some(&b"GET"[..]));
+        assert!(poll.content().is_empty(), "a poll has no body");
         match sender.process_response(&response, ctx).save(&persister)? {
             OptionalTransitionOutcome::Progress(proposal) =>
                 assert_eq!(proposal.unsigned_tx, PARSED_PAYJOIN_PROPOSAL.unsigned_tx),

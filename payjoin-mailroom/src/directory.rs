@@ -1088,6 +1088,20 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// A GET is answered the same whether or not it carries a body, which
+    /// BIP 77 says a directory ignores.
+    #[tokio::test]
+    async fn mailbox_get_ignores_a_body() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, content) = through_gateway(&mut svc, "GET", &path, b"ignored").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content, b"payload");
+    }
+
     /// A Short ID that decodes to a mailbox's bytes but is not their one
     /// encoding is refused, so that each mailbox has one path.
     #[tokio::test]

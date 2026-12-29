@@ -172,7 +172,6 @@ const PQ_FLAG: &str = "PQ1";
 #[derive(Debug)]
 pub(crate) enum ParseFragmentError {
     InvalidChar(char),
-    AmbiguousDelimiter,
 }
 
 impl std::error::Error for ParseFragmentError {
@@ -185,54 +184,34 @@ impl std::fmt::Display for ParseFragmentError {
 
         match &self {
             InvalidChar(c) => write!(f, "invalid character: {c} (must be uppercase)"),
-            AmbiguousDelimiter => write!(f, "ambiguous fragment delimiter (both + and - found)"),
         }
     }
 }
 
-fn check_fragment_delimiter(fragment: &str) -> Result<char, ParseFragmentError> {
-    // For backwards compatibility, also accept `+` as a
-    // fragment parameter delimiter. This was previously
-    // specified, but may be interpreted as ` ` by some
-    // URI parsing libraries. Therefore if `-` is missing,
-    // assume the URI was generated following the older
-    // version of the spec.
-
-    let has_dash = fragment.contains('-');
-    let has_plus = fragment.contains('+');
-
+fn check_fragment(fragment: &str) -> Result<(), ParseFragmentError> {
     // Even though fragment is a &str, it should be ascii so bytes() correspond
     // to chars(), except that it's easier to check that they are in range
     for c in fragment.bytes() {
         // These character ranges are more permissive than uppercase bech32, but
         // also more restrictive than bech32 in general since lowercase is not
         // allowed
-        if !(b'0'..b'9' + 1).contains(&c)
-            && !(b'A'..b'Z' + 1).contains(&c)
-            && c != b'-'
-            && c != b'+'
-        {
+        if !(b'0'..b'9' + 1).contains(&c) && !(b'A'..b'Z' + 1).contains(&c) && c != b'-' {
             return Err(ParseFragmentError::InvalidChar(c.into()));
         }
     }
-
-    match (has_dash, has_plus) {
-        (true, true) => Err(ParseFragmentError::AmbiguousDelimiter),
-        (false, true) => Ok('+'),
-        _ => Ok('-'),
-    }
+    Ok(())
 }
 
 fn get_param<'a>(url: &'a Url, prefix: &str) -> Result<Option<&'a str>, ParseFragmentError> {
     if let Some(fragment) = url.fragment() {
-        let delim = check_fragment_delimiter(fragment)?;
+        check_fragment(fragment)?;
 
         // The spec says these MUST be ordered lexicographically.
         // However, this was a late spec change, and only matters
         // for privacy reasons (fingerprinting implementations).
         // To maintain compatibility, we don't care about the order
         // of the parameters.
-        for param in fragment.split(delim) {
+        for param in fragment.split('-') {
             if param.starts_with(prefix) {
                 return Ok(Some(param));
             }
@@ -247,13 +226,11 @@ fn get_param<'a>(url: &'a Url, prefix: &str) -> Result<Option<&'a str>, ParseFra
 /// Parameters are sorted lexicographically by prefix.
 fn set_param(url: &mut Url, new_param: &str) {
     let fragment = url.fragment().unwrap_or("");
-    let delim = check_fragment_delimiter(fragment)
-        .expect("set_param must be called on a URL with a valid fragment");
 
     // In case of an invalid fragment parameter the following will still attempt
     // to retain the existing data
     let mut params = fragment
-        .split(delim)
+        .split('-')
         .filter(|param| !param.is_empty())
         .map(|param| {
             let key = param.split('1').next().unwrap_or(param);
@@ -612,28 +589,20 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_delimiter_backwards_compatibility() {
-        // ensure + is still accepted as a delimiter
-        let url = "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
-                   #EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
-
-        let mut endpoint = Url::parse(url).unwrap();
-        assert!(ohttp(&endpoint).is_ok());
-        assert!(expiration(&endpoint).is_ok());
-
-        // Before setting the delimiter should be preserved
-        assert_eq!(
-            endpoint.fragment(),
-            Some("EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
-        );
-
-        let exp = expiration(&endpoint).unwrap();
-        // Upon setting any value, the delimiter should be normalized to `-`
-        set_expiration(&mut endpoint, &exp);
-        assert_eq!(
-            endpoint.fragment(),
-            Some("EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
-        );
+    fn test_plus_delimiter_is_rejected() {
+        let url = Url::parse(
+            "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+             #EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV",
+        )
+        .unwrap();
+        assert!(matches!(
+            PjParam::parse(url),
+            Err(PjParseError::InvalidReceiverPubkey(
+                ParseReceiverPubkeyParamError::InvalidFragment(ParseFragmentError::InvalidChar(
+                    '+'
+                ))
+            ))
+        ));
     }
 
     #[test]
@@ -663,17 +632,6 @@ mod tests {
             endpoint.fragment(),
             Some("EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC")
         );
-    }
-
-    #[test]
-    fn test_fragment_mixed_delimiter() {
-        // mixing current and deprecated delimiters should fail
-        let fragment = "23RK1QG2RH36X9ZWRK\
-7UWCCQE0WD8T89XKK2W55KTK9UHSZLEG8Q2TGEGG-OH1QYP87E2AVMDKXDTU6R25WCPQ5ZUF02XHNPA65JMD8ZA2W4YRQN6UUWG+EX1XPK8Y6Q";
-        assert!(matches!(
-            check_fragment_delimiter(fragment),
-            Err(ParseFragmentError::AmbiguousDelimiter)
-        ));
     }
 
     /// Test that all three parameters (RK1, OH1, EX1) are required in the fragment

@@ -302,11 +302,12 @@ impl std::error::Error for PayloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         use InternalPayloadError::*;
         match &self.0 {
-            Utf8(e) => Some(e),
-            ParsePsbt(e) => Some(e),
-            SenderParams(e) => Some(e),
-            InconsistentPsbt(e) => Some(e),
-            InvalidInputUtxo(e) => Some(e),
+            // Display includes these errors' messages, so skip to their sources.
+            Utf8(e) => e.source(),
+            ParsePsbt(e) => e.source(),
+            SenderParams(e) => e.source(),
+            InconsistentPsbt(e) => e.source(),
+            InvalidInputUtxo(e) => e.source(),
             PsbtBelowFeeRate(_, _) => None,
             FeeTooHigh(_, _) => None,
             FeeCalculationOverflow => None,
@@ -544,5 +545,34 @@ mod tests {
         let json = reply.to_json();
         assert_eq!(json["errorCode"], "original-psbt-rejected");
         assert_eq!(json["message"], "Missing payment.");
+    }
+
+    #[test]
+    fn payload_errors_report_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use crate::psbt::{InputWeightError, InternalPsbtInputError, PsbtInputsError};
+
+        let utf8_error = String::from_utf8(vec![0xff]).unwrap_err().utf8_error();
+        let error = Error::Protocol(ProtocolError::OriginalPayload(
+            InternalPayloadError::Utf8(utf8_error).into(),
+        ));
+        assert_eq!(format_chain(&error), format!("Protocol error: {utf8_error}"));
+
+        let error = Error::Protocol(ProtocolError::OriginalPayload(
+            InternalPayloadError::InvalidInputUtxo(PsbtInputsError {
+                index: 0,
+                error: InternalPsbtInputError::WeightError(InputWeightError::NotSupported),
+            })
+            .into(),
+        ));
+        assert_eq!(
+            format_chain(&error),
+            "Protocol error: Invalid original PSBT input UTXO: invalid PSBT input #0: \
+             weight prediction not supported"
+        );
+
+        let error = Error::Implementation(ImplementationError::from("wallet unavailable"));
+        assert_eq!(format_chain(&error), "Implementation error: wallet unavailable");
     }
 }

@@ -283,7 +283,10 @@ pub(super) mod test {
         let expected = DecapsulationError::from(InternalDecapsulationError::PqKeyMessage(
             KeyMessageError::Decryption,
         ));
-        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(
+            payjoin_test_utils::format_chain(&error),
+            payjoin_test_utils::format_chain(&expected)
+        );
         assert!(!error.is_ohttp_decapsulation_failure());
         Ok(())
     }

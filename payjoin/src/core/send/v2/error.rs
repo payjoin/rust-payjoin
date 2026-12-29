@@ -24,9 +24,9 @@ impl fmt::Display for CreateRequestError {
         use InternalCreateRequestError::*;
 
         match &self.0 {
-            Url(e) => write!(f, "cannot parse url: {e:#?}"),
-            Hpke(e) => write!(f, "v2 error: {e}"),
-            OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
+            Url(_) => write!(f, "cannot parse url"),
+            Hpke(_) => write!(f, "HPKE encryption failed"),
+            OhttpEncapsulation(_) => write!(f, "OHTTP encapsulation failed"),
             Expired(_expiration) => write!(f, "session expired"),
         }
     }
@@ -82,9 +82,9 @@ impl fmt::Display for DecapsulationError {
         use InternalDecapsulationError::*;
 
         match &self.0 {
-            Hpke(error) => write!(f, "HPKE error: {error}"),
-            DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
-            PqKeyMessage(e) => write!(f, "Invalid post-quantum key message: {e}"),
+            Hpke(_) => write!(f, "HPKE decryption failed"),
+            DirectoryResponse(_) => write!(f, "Directory response error"),
+            PqKeyMessage(_) => write!(f, "Invalid post-quantum key message"),
             PqKeyMailboxEmpty =>
                 write!(f, "The directory has no post-quantum key message for this URI"),
         }
@@ -141,5 +141,78 @@ mod tests {
         let other =
             CreateRequestError(InternalCreateRequestError::Url(crate::into_url::Error::BadScheme));
         assert!(!other.is_expired());
+    }
+
+    #[test]
+    fn errors_report_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use crate::hpke::HpkeError;
+        use crate::ohttp::OhttpEncapsulationError;
+
+        let error = CreateRequestError::from(InternalCreateRequestError::Hpke(HpkeError::from(
+            ::hpke::HpkeError::OpenError,
+        )));
+        assert_eq!(error.to_string(), "HPKE encryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "HPKE encryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let error = CreateRequestError::from(InternalCreateRequestError::OhttpEncapsulation(
+            OhttpEncapsulationError::from(::ohttp::Error::Truncated),
+        ));
+        assert_eq!(error.to_string(), "OHTTP encapsulation failed");
+        assert_eq!(
+            format_chain(&error),
+            "OHTTP encapsulation failed: OHTTP error: a field was truncated"
+        );
+
+        let error = DecapsulationError::from(InternalDecapsulationError::Hpke(HpkeError::from(
+            ::hpke::HpkeError::OpenError,
+        )));
+        assert_eq!(error.to_string(), "HPKE decryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "HPKE decryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let error = DecapsulationError::from(InternalDecapsulationError::DirectoryResponse(
+            DirectoryResponseError::OhttpDecapsulation(::ohttp::Error::Truncated),
+        ));
+        assert_eq!(error.to_string(), "Directory response error");
+        assert_eq!(
+            format_chain(&error),
+            "Directory response error: OHTTP decapsulation failed: a field was truncated"
+        );
+
+        let error = DecapsulationError::from(InternalDecapsulationError::PqKeyMessage(
+            crate::pq::KeyMessageError::Padding,
+        ));
+        assert_eq!(error.to_string(), "Invalid post-quantum key message");
+        assert_eq!(
+            format_chain(&error),
+            "Invalid post-quantum key message: key message padding is not zero"
+        );
+
+        let error =
+            crate::send::BuildSenderError::from(crate::send::InternalBuildSenderError::PqMessageA(
+                HpkeError::from(::hpke::HpkeError::OpenError),
+            ));
+        assert_eq!(error.to_string(), "can not build the post-quantum Message A");
+        assert_eq!(
+            format_chain(&error),
+            "can not build the post-quantum Message A: HPKE error: Failed to open ciphertext"
+        );
+
+        let error = super::super::ResponseError::from(InternalDecapsulationError::Hpke(
+            HpkeError::from(::hpke::HpkeError::OpenError),
+        ));
+        assert_eq!(error.to_string(), "The receiver sent an invalid response");
+        assert_eq!(
+            format_chain(&error),
+            "The receiver sent an invalid response: v2 encapsulation error: \
+             HPKE decryption failed: HPKE error: Failed to open ciphertext"
+        );
     }
 }

@@ -45,8 +45,12 @@ impl From<receive::Error> for ReceiverError {
 /// a free function over the top-level `ReceiverError`.
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct ReceiverCreateRequestError(#[from] receive::v2::CreateRequestError);
+#[error("{}", crate::error::report(&.0))]
+pub struct ReceiverCreateRequestError(receive::v2::CreateRequestError);
+
+impl From<receive::v2::CreateRequestError> for ReceiverCreateRequestError {
+    fn from(value: receive::v2::CreateRequestError) -> Self { Self(value) }
+}
 
 #[uniffi::export]
 impl ReceiverCreateRequestError {
@@ -168,8 +172,12 @@ impl From<payjoin::bitcoin::address::ParseError> for AddressParseError {
 ///    after conversion into [`JsonReply`]
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct ProtocolError(#[from] receive::ProtocolError);
+#[error("{}", crate::error::report(&.0))]
+pub struct ProtocolError(receive::ProtocolError);
+
+impl From<receive::ProtocolError> for ProtocolError {
+    fn from(value: receive::ProtocolError) -> Self { Self(value) }
+}
 
 #[uniffi::export]
 impl ProtocolError {
@@ -207,8 +215,12 @@ impl From<ProtocolError> for JsonReply {
 /// Error that may occur during a v2 session typestate change
 #[derive(Debug, thiserror::Error, uniffi::Object)]
 #[uniffi::export(Debug, Display)]
-#[error(transparent)]
-pub struct SessionError(#[from] receive::v2::SessionError);
+#[error("{}", crate::error::report(&.0))]
+pub struct SessionError(receive::v2::SessionError);
+
+impl From<receive::v2::SessionError> for SessionError {
+    fn from(value: receive::v2::SessionError) -> Self { Self(value) }
+}
 
 /// Protocol error raised during output substitution.
 #[derive(Debug, thiserror::Error, uniffi::Object)]

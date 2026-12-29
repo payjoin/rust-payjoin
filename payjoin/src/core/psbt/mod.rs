@@ -342,7 +342,8 @@ impl std::error::Error for InternalPsbtInputError {
             Self::SegWitTxOutMismatch => None,
             Self::AddressType(error) => Some(error),
             Self::InvalidScriptPubKey(_) => None,
-            Self::WeightError(error) => Some(error),
+            // Display is the weight error's, so skip to its source.
+            Self::WeightError(error) => error.source(),
             Self::ProvidedUnnecessaryWeight => None,
             Self::ValueExceedsMaxMoney { .. } => None,
         }
@@ -373,7 +374,8 @@ impl fmt::Display for PsbtInputError {
 }
 
 impl std::error::Error for PsbtInputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+    // Display is the inner error's, so skip to its source.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.0.source() }
 }
 
 #[derive(Debug, PartialEq)]
@@ -606,5 +608,20 @@ mod test {
         let pair: InternalInputPair = InternalInputPair { txin, psbtin: &psbtin };
         let weight = pair.expected_input_weight();
         assert_eq!(weight.unwrap_err(), InputWeightError::NoRedeemScript)
+    }
+
+    #[test]
+    fn psbt_input_error_reports_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use crate::psbt::{PrevTxOutError, PsbtInputError};
+
+        let error = PsbtInputError::from(InternalPsbtInputError::PrevTxOut(
+            PrevTxOutError::MissingUtxoInformation,
+        ));
+        assert_eq!(
+            format_chain(&error),
+            "invalid previous transaction output: missing UTXO information"
+        );
     }
 }

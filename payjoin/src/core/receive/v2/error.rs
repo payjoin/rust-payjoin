@@ -46,9 +46,9 @@ impl fmt::Display for SessionError {
         use InternalSessionError::*;
 
         match &self.0 {
-            ParseUrl(e) => write!(f, "URL parsing failed: {e}"),
-            Hpke(e) => write!(f, "Hpke decryption failed: {e}"),
-            DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
+            ParseUrl(_) => write!(f, "URL parsing failed"),
+            Hpke(_) => write!(f, "Hpke decryption failed"),
+            DirectoryResponse(_) => write!(f, "Directory response error"),
             Bip78Refused =>
                 write!(f, "BIP 78 request refused by a session offering post-quantum encryption"),
         }
@@ -94,9 +94,9 @@ impl fmt::Display for CreateRequestError {
         use InternalCreateRequestError::*;
 
         match &self.0 {
-            Url(e) => write!(f, "cannot parse url: {e:#?}"),
-            Hpke(e) => write!(f, "v2 error: {e}"),
-            OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
+            Url(_) => write!(f, "cannot parse url"),
+            Hpke(_) => write!(f, "HPKE encryption failed"),
+            OhttpEncapsulation(_) => write!(f, "OHTTP encapsulation failed"),
             Expired(_expiration) => write!(f, "session expired"),
         }
     }
@@ -153,5 +153,49 @@ mod tests {
         let other =
             CreateRequestError(InternalCreateRequestError::Url(crate::into_url::Error::BadScheme));
         assert!(!other.is_expired());
+    }
+
+    #[test]
+    fn errors_report_each_cause_once() {
+        use payjoin_test_utils::format_chain;
+
+        use crate::ohttp::InvalidBhttpResponse;
+        use crate::receive::{Error, ProtocolError};
+
+        let error = SessionError::from(InternalSessionError::Hpke(HpkeError::from(
+            ::hpke::HpkeError::OpenError,
+        )));
+        assert_eq!(error.to_string(), "Hpke decryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "Hpke decryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let error = Error::Protocol(ProtocolError::V2(error));
+        assert_eq!(error.to_string(), "Protocol error: Hpke decryption failed");
+        assert_eq!(
+            format_chain(&error),
+            "Protocol error: Hpke decryption failed: HPKE error: Failed to open ciphertext"
+        );
+
+        let error = SessionError::from(InternalSessionError::DirectoryResponse(
+            DirectoryResponseError::InvalidBhttp(InvalidBhttpResponse::Bhttp(
+                bhttp::Error::InvalidStatus,
+            )),
+        ));
+        assert_eq!(error.to_string(), "Directory response error");
+        assert_eq!(
+            format_chain(&error),
+            "Directory response error: Invalid bhttp response: \
+             the status code of a response needs to be in 100..=599"
+        );
+
+        let error =
+            CreateRequestError::from(OhttpEncapsulationError::from(::ohttp::Error::Truncated));
+        assert_eq!(error.to_string(), "OHTTP encapsulation failed");
+        assert_eq!(
+            format_chain(&error),
+            "OHTTP encapsulation failed: OHTTP error: a field was truncated"
+        );
     }
 }

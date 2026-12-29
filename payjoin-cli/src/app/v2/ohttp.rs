@@ -1008,7 +1008,10 @@ mod tests {
         assert_eq!(counts(&db, &forged), Some((0, 1)));
         assert_eq!(counts(&db, &gateway), Some((1, 0)));
         let last_error = stats_for(&db, &forged).and_then(|s| s.last_error).unwrap_or_default();
-        assert!(last_error.contains("Decapsulation"), "unexpected error: {last_error}");
+        assert!(
+            last_error.contains("OHTTP decapsulation failed"),
+            "unexpected error: {last_error}"
+        );
     }
 
     /// An error status inside a response that passed OHTTP decapsulation came

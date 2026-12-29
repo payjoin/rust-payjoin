@@ -119,6 +119,19 @@ impl StatusText for ReceiveSession {
     }
 }
 
+/// Format an error followed by each error in its source chain, the way
+/// anyhow's `{:#}` does, for errors that are not `anyhow::Error`.
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut formatted = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        formatted.push_str(": ");
+        formatted.push_str(&error.to_string());
+        source = error.source();
+    }
+    formatted
+}
+
 fn print_header() {
     println!("{:<W_ID$} {:<W_ROLE$} {:<W_STATUS$}", "Session ID", "Sender/Receiver", "Status");
 }
@@ -486,7 +499,7 @@ impl AppTrait for App {
                             "  bitcoin-cli -rpcwallet=<wallet> sendrawtransaction {:#}",
                             payjoin::bitcoin::consensus::encode::serialize_hex(&fallback_tx)
                         );
-                        return Err(anyhow!("Failed to process response {e}"));
+                        return Err(anyhow::Error::from(e).context("Failed to process response"));
                     }
                 };
 
@@ -1100,7 +1113,7 @@ impl App {
             RelayOutcome::Done(keys) => keys,
             RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
             RelayOutcome::Expired => return Err(expired()),
-            RelayOutcome::Failed(e) => return Err(failed(e.to_string())),
+            RelayOutcome::Failed(e) => return Err(failed(error_chain(&e))),
         };
         println!("{}", match &keys {
             ReceiverKeys::PostQuantum(_) => "Fetched the receiver's post-quantum keys.",
@@ -1133,9 +1146,10 @@ impl App {
                 Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
             }
             RelayOutcome::Failed(re) => {
-                persister.print(&re);
+                let message = error_chain(&re);
+                persister.print(&message);
                 tracing::debug!("{re:?}");
-                Err(anyhow!("Response error").context(re))
+                Err(anyhow::Error::from(re).context("Response error"))
             }
         }
     }
@@ -1472,7 +1486,10 @@ impl App {
             }
             RelayOutcome::Failed(e) => {
                 if let Some(api_err) = e.api_error_ref() {
-                    tracing::warn!("Failed to confirm error response delivery: {api_err}");
+                    tracing::warn!(
+                        "Failed to confirm error response delivery: {}",
+                        error_chain(api_err)
+                    );
                 }
                 match e.fatal_state() {
                     Some(pending) => {

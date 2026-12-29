@@ -111,7 +111,7 @@ impl AppTrait for App {
                     "  bitcoin-cli -rpcwallet=<wallet> sendrawtransaction {:#}",
                     serialize_hex(&fallback_tx)
                 );
-                return Err(anyhow!("Failed to process response {e}"));
+                return Err(anyhow::Error::from(e).context("Failed to process response"));
             }
         };
 

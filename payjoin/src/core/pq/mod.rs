@@ -92,20 +92,6 @@ fn tweak(preimage: &[u8]) -> [u8; 32] {
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-/// Tweak the receiver's internal key pair to commit to an ML-KEM-768 key, giving the key pair
-/// whose public key is `RK`.
-///
-/// Fails with [`KeyMessageError::TweakMismatch`] in the negligible case that the tweak is not
-/// below the curve order or cancels the internal key. A fresh ML-KEM key then gives another
-/// tweak.
-pub(crate) fn tweak_receiver_key(
-    internal_key: &HpkeKeyPair,
-    ek: &[u8; EK_BYTES],
-) -> Result<HpkeKeyPair, KeyMessageError> {
-    let preimage = key_message_preimage(internal_key.public_key(), KEM_ML_KEM_768, ek);
-    internal_key.add_tweak(&tweak(&preimage)).ok_or(KeyMessageError::TweakMismatch)
-}
-
 /// `HKDF-Extract("", RK)` over the 33-byte compressed receiver key, from which the key mailbox
 /// and the key message key are expanded. Only holders of the URI know `RK`.
 fn key_message_prk(receiver_key: &HpkePublicKey) -> [u8; 32] {
@@ -125,20 +111,24 @@ fn key_message_key(receiver_key: &HpkePublicKey) -> [u8; 32] {
     key
 }
 
-/// Seal the key message for an ML-KEM-768 key, zero-padded, under a key derived from the
-/// tweaked receiver key, so the directory holding it can't read it. Returns that receiver key
-/// and the message.
+/// Tweak the receiver's internal key pair to commit to an ML-KEM-768 key, giving the key pair
+/// whose public key is `RK`, and seal the key message for that ML-KEM key, zero-padded, under a
+/// key derived from `RK`, so the directory holding it can't read it.
+///
+/// Fails only with [`KeyMessageError::TweakMismatch`], in the negligible case that the tweak is not
+/// below the curve order or cancels the internal key. BIP 77 then has the receiver try again
+/// with a fresh ML-KEM key.
 pub(crate) fn seal_key_message(
-    internal_key: &HpkePublicKey,
+    internal_key: &HpkeKeyPair,
     ek: &[u8; EK_BYTES],
-) -> Result<(HpkePublicKey, Vec<u8>), KeyMessageError> {
-    let mut message = key_message_preimage(internal_key, KEM_ML_KEM_768, ek);
+) -> Result<(HpkeKeyPair, Vec<u8>), KeyMessageError> {
+    let mut message = key_message_preimage(internal_key.public_key(), KEM_ML_KEM_768, ek);
     let receiver_key =
         internal_key.add_tweak(&tweak(&message)).ok_or(KeyMessageError::TweakMismatch)?;
     message.resize(KEY_MESSAGE_PLAINTEXT_BYTES, 0);
     // Each key is derived from one receiver key, which the tweak binds to exactly this
     // plaintext, so the fixed nonce never encrypts two different messages under one key.
-    let tag = aead_seal(&key_message_key(&receiver_key), &[0u8; 12], &mut message);
+    let tag = aead_seal(&key_message_key(receiver_key.public_key()), &[0u8; 12], &mut message);
     message.extend_from_slice(&tag);
     Ok((receiver_key, message))
 }
@@ -676,7 +666,7 @@ mod tests {
             assert!(opened.starts_with(&body));
         }
         let ek = session.mlkem_key.encapsulation_key();
-        let (_, key_message) = seal_key_message(session.receiver.public_key(), &ek).unwrap();
+        let (_, key_message) = seal_key_message(&session.receiver, &ek).unwrap();
         assert_eq!(key_message.len(), 7680);
 
         for (result, max) in [
@@ -799,7 +789,7 @@ mod tests {
         let (message_a, secret) = session.message_a(vec![]).unwrap();
         let message_b = session.message_b(vec![], &secret).unwrap();
         let ek = session.mlkem_key.encapsulation_key();
-        let (_, key_message) = seal_key_message(session.receiver.public_key(), &ek).unwrap();
+        let (_, key_message) = seal_key_message(&session.receiver, &ek).unwrap();
         let (server, keys) = gateway();
         for message in [key_message, message_a, message_b] {
             let (request, ctx) =

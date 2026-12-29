@@ -158,12 +158,15 @@ pub(super) mod test {
         let (gateway, _) = gateway();
         let ek = crate::pq::MlKemSecretKey::generate().encapsulation_key();
         let (receiver_key, key_message) =
-            crate::pq::seal_key_message(HpkeKeyPair::gen_keypair().public_key(), &ek)?;
+            crate::pq::seal_key_message(&HpkeKeyPair::gen_keypair(), &ek)?;
         Ok(Offer {
             gateway,
             key_message,
             ek: ek.to_vec(),
-            pj_param: offering_pj_param(receiver_key, Time::from_now(Duration::from_secs(60))?),
+            pj_param: offering_pj_param(
+                receiver_key.public_key().clone(),
+                Time::from_now(Duration::from_secs(60))?,
+            ),
         })
     }
 

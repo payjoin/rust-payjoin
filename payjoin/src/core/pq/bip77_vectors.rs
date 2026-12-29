@@ -148,10 +148,9 @@ fn generate() -> Value {
     let ek = mlkem_key.encapsulation_key();
     let classic_config = classic_config_for_vectors();
 
-    let receiver = tweak_receiver_key(&internal, &ek).unwrap();
     let t = tweak(&preimage(internal.public_key(), &ek));
-    let (receiver_key, key_message) = seal_key_message(internal.public_key(), &ek).unwrap();
-    assert_eq!(&receiver_key, receiver.public_key());
+    let (receiver, key_message) = seal_key_message(&internal, &ek).unwrap();
+    let receiver_key = receiver.public_key().clone();
     assert_eq!(open_key_message(&key_message, &receiver_key).unwrap(), Some(ek));
     let key_mailbox = key_mailbox_id(&receiver_key);
 

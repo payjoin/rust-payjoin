@@ -25,6 +25,16 @@
 //!   response bytes: decapsulate, route on method and mailbox path,
 //!   store-and-forward, encapsulate. No network, no threads.
 //!
+//! Every input runs twice: once against a classic session and once against a
+//! session that offers BIP 77's post-quantum layer. For the second, the harness
+//! sender plays the post-quantum sender from the BIP too: it reads the
+//! receiver's key message from its key mailbox, opens it under the key derived
+//! from the receiver key, checks that the receiver key commits to the internal
+//! key and ML-KEM key it carries, and sends a post-quantum Message A, which
+//! holds the Original PSBT in binary form. The reply must then be a
+//! post-quantum Message B that opens under the secret exported from the inner
+//! layer of that Message A.
+//!
 //! Reproducibility: the random values (reply keypair, HPKE and OHTTP
 //! ephemerals) only key the transport layer. Downstream execution is a
 //! function of the plaintext alone, so a crash replays under fresh keys:
@@ -43,25 +53,27 @@ use bhttp::{
 };
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::SecpK256HkdfSha256 as HpkeKem;
+use hpke::kem::{MlKem768, SecpK256HkdfSha256 as HpkeKem};
 use hpke::rand_core::OsRng;
-use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
+use hpke::{Deserializable, OpModeR, OpModeS, PskBundle, Serializable};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target, fuzzer_mutate};
 use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{
     ClientRequest as OhttpClientRequest, ClientResponse as OhttpClientResponse,
     KeyConfig as OhttpKeyConfig, Server as OhttpServer, SymmetricSuite,
 };
+use payjoin::bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
 use payjoin::bitcoin::key::constants::{ELLSWIFT_ENCODING_SIZE, PUBLIC_KEY_SIZE};
 use payjoin::bitcoin::psbt::Psbt;
 use payjoin::bitcoin::secp256k1::ellswift::ElligatorSwift;
-use payjoin::bitcoin::secp256k1::PublicKey as SecpPublicKey;
+use payjoin::bitcoin::secp256k1::{PublicKey as SecpPublicKey, Scalar, Secp256k1};
 use payjoin::bitcoin::{Address, Amount, FeeRate, Network};
 use payjoin::directory::{ShortId, ENCAPSULATED_MESSAGE_BYTES};
 use payjoin::persist::{InMemoryPersister, OptionalTransitionOutcome};
 use payjoin::receive::v1::build_v1_pj_uri;
-use payjoin::receive::v2::{ReceiverBuilder, SessionEvent};
+use payjoin::receive::v2::{PqKeyPostStep, ReceiverBuilder, SessionEvent};
 use payjoin::send::v1::SenderBuilder as V1SenderBuilder;
+use payjoin::send::v2::PqKeyFetch;
 use payjoin::{HpkePublicKey, OhttpKeys, OutputSubstitution};
 
 type KemPublicKey = <HpkeKem as hpke::Kem>::PublicKey;
@@ -148,6 +160,163 @@ fn decrypt_message_b(
     Ok(receiver_ctx.open(ciphertext, &[])?)
 }
 
+/// Post-quantum framing from BIP 77, mirroring `payjoin/src/core/pq/mod.rs`.
+/// Kept honest by the seed test below.
+const MLKEM_CT_BYTES: usize = 1088;
+const PQ_PLAINTEXT_A_LENGTH: usize = PADDED_PLAINTEXT_A_LENGTH - MLKEM_CT_BYTES - POLY1305_TAG_SIZE;
+const INFO_A_PQ: &[u8] = b"PjV2PqMsgA";
+const INFO_B_PQ: &[u8] = b"PjV2PqMsgB";
+const INFO_INNER_A: &[u8] = b"PjV2PqInnerA";
+const EXPORT_INNER_B: &[u8] = b"PjV2PqInnerB";
+const INFO_KEY_MAILBOX: &[u8] = b"PjV2PqKeyMailbox";
+const INFO_KEY_MESSAGE: &[u8] = b"PjV2PqKeyMessage";
+const TWEAK_TAG: &[u8] = b"PjV2PqTweak";
+const KEM_ML_KEM_768: u16 = 0x0041;
+const EK_BYTES: usize = 1184;
+
+type MlKemPublicKey = <MlKem768 as hpke::Kem>::PublicKey;
+
+fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let mut engine = HmacEngine::<sha256::Hash>::new(salt);
+    engine.input(ikm);
+    Hmac::from_engine(engine).to_byte_array()
+}
+
+fn hkdf_expand(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
+    let mut engine = HmacEngine::<sha256::Hash>::new(prk);
+    engine.input(info);
+    engine.input(&[1]);
+    Hmac::from_engine(engine).to_byte_array()
+}
+
+/// The path of the receiver's key mailbox: the first 8 bytes of HKDF-SHA256 over the
+/// compressed receiver key, no salt, under `PjV2PqKeyMailbox`.
+fn key_mailbox_path(receiver_key: &[u8]) -> String {
+    let id = hkdf_expand(&hkdf_extract(&[], receiver_key), INFO_KEY_MAILBOX);
+    format!("/{}", ShortId::try_from(&id[..8]).expect("8 bytes are a short id"))
+}
+
+/// Open the receiver's key message as a post-quantum sender does and return the ML-KEM key
+/// it carries, after checking what BIP 77 asks of an honest receiver: the plaintext is
+/// `internal_key || kem_id || u16be(len(ek)) || ek`, zero-padded, and the receiver key is
+/// the internal key tweaked by the BIP 340 tagged hash of the unpadded plaintext. A receiver
+/// that breaks either would make honest senders refuse its URI or, worse, accept keys it
+/// didn't commit to.
+fn receiver_ek_from_key_message(receiver_key: &[u8], message: &[u8]) -> Vec<u8> {
+    let key = hkdf_expand(&hkdf_extract(&[], receiver_key), INFO_KEY_MESSAGE);
+    let cipher = chacha20_poly1305::ChaCha20Poly1305::new(
+        chacha20_poly1305::Key::new(key),
+        chacha20_poly1305::Nonce::new([0; 12]),
+    );
+    assert_eq!(
+        message.len(),
+        PADDED_MESSAGE_BYTES,
+        "the receiver's key message has the wrong size"
+    );
+    let (ciphertext, tag) = message.split_at(PADDED_MESSAGE_BYTES - POLY1305_TAG_SIZE);
+    let mut plaintext = ciphertext.to_vec();
+    cipher
+        .decrypt(&mut plaintext, tag.try_into().expect("16 bytes"), None)
+        .expect("the receiver's key message opens under its receiver key");
+
+    let (internal_key, rest) = plaintext.split_at(PUBLIC_KEY_SIZE);
+    let (kem_id, rest) = rest.split_at(2);
+    let (ek_len, rest) = rest.split_at(2);
+    assert_eq!(kem_id, KEM_ML_KEM_768.to_be_bytes(), "the receiver committed to another KEM");
+    assert_eq!(u16::from_be_bytes([ek_len[0], ek_len[1]]) as usize, EK_BYTES);
+    let (ek, padding) = rest.split_at(EK_BYTES);
+    assert!(padding.iter().all(|&b| b == 0), "the receiver's key message padding isn't zero");
+
+    let preimage = &plaintext[..PUBLIC_KEY_SIZE + 2 + 2 + EK_BYTES];
+    let tag = sha256::Hash::hash(TWEAK_TAG);
+    let mut engine = sha256::Hash::engine();
+    engine.input(tag.as_byte_array());
+    engine.input(tag.as_byte_array());
+    engine.input(preimage);
+    let tweak = Scalar::from_be_bytes(sha256::Hash::from_engine(engine).to_byte_array())
+        .expect("a tweak below the curve order");
+    let tweaked = SecpPublicKey::from_slice(internal_key)
+        .expect("the internal key is a key")
+        .add_exp_tweak(&Secp256k1::verification_only(), &tweak)
+        .expect("the tweaked key is a key");
+    assert_eq!(
+        tweaked.serialize().as_slice(),
+        receiver_key,
+        "the receiver key doesn't commit to the keys in its key message"
+    );
+    ek.to_vec()
+}
+
+/// Post-quantum Message A, mirroring `payjoin::pq::encrypt_message_a`: the inner layer seals
+/// `reply_pk || padded body` to the receiver's ML-KEM key, and the outer layer seals the ML-KEM
+/// ciphertext and that inner ciphertext to the receiver key, with the encapsulated key
+/// ellswift-encoded in front. Returns the message and the secret exported from the inner
+/// layer, the PSK of the reply.
+fn encrypt_message_a_pq(
+    mut body: Vec<u8>,
+    reply_pk: &KemPublicKey,
+    receiver_pk: &KemPublicKey,
+    ek: &[u8],
+) -> Result<(Vec<u8>, [u8; 32]), Box<dyn std::error::Error>> {
+    if body.len() > PQ_PLAINTEXT_A_LENGTH {
+        return Err("plaintext too large for a post-quantum message A".into());
+    }
+    body.resize(PQ_PLAINTEXT_A_LENGTH, 0);
+    let mut plaintext = compressed_bytes_from_pubkey(reply_pk).to_vec();
+    plaintext.extend_from_slice(&body);
+    let ek = <MlKemPublicKey as Deserializable>::from_bytes(ek)?;
+    let (mlkem_ct, mut inner_ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, MlKem768, _>(
+        &OpModeS::Base,
+        &ek,
+        INFO_INNER_A,
+        &mut OsRng,
+    )?;
+    let mut inner = mlkem_ct.to_bytes().to_vec();
+    inner.extend(inner_ctx.seal(&plaintext, &[])?);
+    let mut secret = [0u8; 32];
+    inner_ctx.export(EXPORT_INNER_B, &mut secret)?;
+
+    let (enc, mut outer_ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, HpkeKem, _>(
+        &OpModeS::Base,
+        receiver_pk,
+        INFO_A_PQ,
+        &mut OsRng,
+    )?;
+    let mut message_a = ElligatorSwift::from_pubkey(SecpPublicKey::from_slice(&enc.to_bytes())?)
+        .to_array()
+        .to_vec();
+    message_a.extend(outer_ctx.seal(&inner, &[])?);
+    Ok((message_a, secret))
+}
+
+/// Post-quantum Message B, mirroring `payjoin::pq::decrypt_message_b`: AuthPSK from the
+/// receiver key, with the secret exported from Message A's inner layer as the PSK.
+fn decrypt_message_b_pq(
+    message_b: &[u8],
+    receiver_pk: &KemPublicKey,
+    sender_sk: &KemSecretKey,
+    secret: &[u8; 32],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut enc_bytes = [0u8; ELLSWIFT_ENCODING_SIZE];
+    enc_bytes.copy_from_slice(
+        message_b
+            .get(..ELLSWIFT_ENCODING_SIZE)
+            .ok_or("message B shorter than an encapsulated key")?,
+    );
+    let secp_pk = SecpPublicKey::from_ellswift(ElligatorSwift::from_array(enc_bytes));
+    let enc = <KemEncappedKey as Deserializable>::from_bytes(&secp_pk.serialize_uncompressed())?;
+    let psk = PskBundle { psk: secret, psk_id: EXPORT_INNER_B };
+    let mut receiver_ctx = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, HpkeKem>(
+        &OpModeR::AuthPsk(receiver_pk.clone(), psk),
+        sender_sk,
+        &enc,
+        INFO_B_PQ,
+    )?;
+    let ciphertext =
+        message_b.get(ELLSWIFT_ENCODING_SIZE..).ok_or("message B has no ciphertext")?;
+    Ok(receiver_ctx.open(ciphertext, &[])?)
+}
+
 /// The BIP-78 test vector original PSBT, the same one `roundtrip/v1.rs`
 /// seeds from. See that target for why seeding beats raw mutation.
 const SEED_PSBT_B64: &str = "cHNidP8BAHMCAAAAAY8nutGgJdyYGXWiBEb45Hoe9lWGbkxh/6bNiOJdCDuDAAAAAAD+////AtyVuAUAAAAAF6kUHehJ8GnSdBUOOv6ujXLrWmsJRDCHgIQeAAAAAAAXqRR3QJbbz0hnQ8IvQ0fptGn+votneofTAAAAAAEBIKgb1wUAAAAAF6kU3k4ekGHKWRNbA1rV5tR5kEVDVNCHAQcXFgAUx4pFclNVgo1WWAdN1SYNX8tphTABCGsCRzBEAiB8Q+A6dep+Rz92vhy26lT0AjZn4PRLi8Bf9qoB/CMk0wIgP/Rj2PWZ3gEjUkTlhDRNAQ0gXwTO7t9n+V14pZ6oljUBIQMVmsAaoNWHVMS02LfTSe0e388LNitPa1UQZyOihY+FFgABABYAFEb2Giu6c4KO5YW0pfw3lGp9jMUUAAA=";
@@ -225,6 +394,14 @@ enum Stage {
     ProposalPosted,
     /// The sender-side proposal validation accepted the payjoin PSBT.
     Validated,
+}
+
+/// Which kind of session the receiver runs.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Classic,
+    /// The session offers BIP 77's post-quantum layer, and the harness sender uses it.
+    PostQuantum,
 }
 
 /// In-process stand-in for the directory's OHTTP gateway: decapsulates
@@ -399,27 +576,48 @@ fn amounts_within_max_money(psbt: &Psbt) -> bool {
     input_total <= max && output_total <= max
 }
 
-fn do_fuzz(data: &[u8]) -> Stage {
+/// Run the input against a classic session and a post-quantum one.
+fn do_fuzz(data: &[u8]) -> (Stage, Stage) {
+    let rejected = (Stage::Rejected, Stage::Rejected);
     let (psbt_bytes, query_bytes) = split_input(data);
-    let Ok(psbt) = Psbt::deserialize(psbt_bytes) else { return Stage::Rejected };
-    let Ok(query) = std::str::from_utf8(query_bytes) else { return Stage::Rejected };
+    let Ok(psbt) = Psbt::deserialize(psbt_bytes) else { return rejected };
+    let Ok(query) = std::str::from_utf8(query_bytes) else { return rejected };
 
     // The payee is output 1 of the BIP-78 vector; deriving the address
     // from the PSBT keeps the two in agreement, as in `roundtrip/v1.rs`.
-    let Some(txout) = psbt.unsigned_tx.output.get(1) else { return Stage::Rejected };
+    let Some(txout) = psbt.unsigned_tx.output.get(1) else { return rejected };
     let Ok(address) = Address::from_script(&txout.script_pubkey, Network::Bitcoin) else {
-        return Stage::Rejected;
+        return rejected;
     };
 
+    (
+        run(Mode::Classic, &psbt, psbt_bytes, query, &address),
+        run(Mode::PostQuantum, &psbt, psbt_bytes, query, &address),
+    )
+}
+
+fn run(mode: Mode, psbt: &Psbt, psbt_bytes: &[u8], query: &str, address: &Address) -> Stage {
     let ohttp_keys = OhttpKeys::decode(&KEY_CONFIG_BYTES).expect("derived config decodes");
     let recv_persister = InMemoryPersister::<SessionEvent>::default();
     let mut directory = MockDirectory::default();
 
-    let session = ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys)
-        .expect("valid directory url")
-        .build()
-        .save(&recv_persister)
-        .expect("session creation persists");
+    let builder =
+        ReceiverBuilder::new(address.clone(), DIRECTORY, ohttp_keys).expect("valid directory url");
+    let session = match mode {
+        Mode::Classic => builder.build(),
+        Mode::PostQuantum => {
+            // The receiver stores its key message before the session exists.
+            let builder = builder.with_post_quantum();
+            let (req, ctx) = builder.create_key_request(RELAY).expect("key request");
+            let res = directory.handle(&req.body);
+            match builder.process_key_response(&res, ctx) {
+                Ok(PqKeyPostStep::Stored(transition)) => transition,
+                other => panic!("an honest directory stores the key message: {other:?}"),
+            }
+        }
+    }
+    .save(&recv_persister)
+    .expect("session creation persists");
 
     // First poll hits the empty-mailbox stasis path (202, no results).
     let (req, ctx) = session.create_poll_request(RELAY).expect("poll request");
@@ -434,7 +632,14 @@ fn do_fuzz(data: &[u8]) -> Stage {
     // receiver's secret key never leaves the receiver.
     let pj_uri = session.pj_uri();
     let receiver_pk = match pj_uri.extras().pj_param() {
-        payjoin::PjParam::V2(v2) => v2.receiver_pubkey().clone(),
+        payjoin::PjParam::V2(v2) => {
+            assert_eq!(
+                PqKeyFetch::new(v2).is_some(),
+                mode == Mode::PostQuantum,
+                "the URI offers the post-quantum layer iff the session does"
+            );
+            v2.receiver_pubkey().clone()
+        }
         // The session was just built by ReceiverBuilder; it is always v2.
         _ => unreachable!("a v2 receiver session carries a v2 pj param"),
     };
@@ -445,9 +650,33 @@ fn do_fuzz(data: &[u8]) -> Stage {
         payjoin_pubkey_from_kem(&reply_pk).expect("a freshly generated pubkey must convert");
     let reply_path = format!("/{}", ShortId::from(&reply_payjoin_pk));
 
-    let plaintext = format!("{psbt}\n{query}").into_bytes();
-    let Ok(message_a) = encrypt_message_a(plaintext, &reply_pk, &receiver_kem_pk) else {
-        return Stage::Rejected; // oversized payload: a legitimate sender refusal
+    let (message_a, reply_secret) = match mode {
+        Mode::Classic => {
+            let plaintext = format!("{psbt}\n{query}").into_bytes();
+            let Ok(message_a) = encrypt_message_a(plaintext, &reply_pk, &receiver_kem_pk) else {
+                return Stage::Rejected; // oversized payload: a legitimate sender refusal
+            };
+            (message_a, None)
+        }
+        Mode::PostQuantum => {
+            let receiver_key = receiver_pk.to_compressed_bytes();
+            let key_message = directory
+                .mailboxes
+                .get(&key_mailbox_path(&receiver_key))
+                .expect("the receiver stored its key message in its key mailbox");
+            let ek = receiver_ek_from_key_message(&receiver_key, key_message);
+            // `u16be(len(psbt)) || psbt || query`, the Original PSBT in binary form.
+            let Ok(psbt_len) = u16::try_from(psbt_bytes.len()) else { return Stage::Rejected };
+            let mut body = psbt_len.to_be_bytes().to_vec();
+            body.extend_from_slice(psbt_bytes);
+            body.extend_from_slice(query.as_bytes());
+            let Ok((message_a, secret)) =
+                encrypt_message_a_pq(body, &reply_pk, &receiver_kem_pk, &ek)
+            else {
+                return Stage::Rejected; // oversized payload: a legitimate sender refusal
+            };
+            (message_a, Some(secret))
+        }
     };
     let receiver_path = format!("/{}", ShortId::from(&receiver_pk));
     let (post_body, _) = ohttp_request("POST", &receiver_path, Some(&message_a));
@@ -505,11 +734,16 @@ fn do_fuzz(data: &[u8]) -> Stage {
         BhttpMessage::read_bhttp(&mut Cursor::new(&bhttp_res)).expect("harness response parses");
     let content = match response.control() {
         ControlData::Response(status) if status.code() == 200 => response.content(),
-        _ => return stage,
+        _ => panic!("the receiver posted a proposal, so the reply mailbox holds it"),
     };
-    let Ok(plaintext_b) = decrypt_message_b(content, &receiver_kem_pk, &reply_sk) else {
-        return stage;
+    // The reply must open the way the sender's Message A asked for: a receiver that answers a
+    // post-quantum Message A with a classic Message B drops the layer the sender paid for.
+    let opened = match &reply_secret {
+        None => decrypt_message_b(content, &receiver_kem_pk, &reply_sk),
+        Some(secret) => decrypt_message_b_pq(content, &receiver_kem_pk, &reply_sk, secret),
     };
+    let plaintext_b = opened
+        .unwrap_or_else(|e| panic!("the sender can't open the receiver's {mode:?} reply: {e}"));
     let Ok(payjoin_psbt) = Psbt::deserialize(&plaintext_b) else { return stage };
 
     // Sender-side validation via the v1 sender context, whose
@@ -518,8 +752,8 @@ fn do_fuzz(data: &[u8]) -> Stage {
     // cannot gate the v2 receiver coverage above. The closer plays the
     // sender's wallet, so consensus-invalid amounts (a wallet bug) skip
     // it: the payload above already ran the receiver with those values.
-    if amounts_within_max_money(&psbt)
-        && let Ok(v1_uri) = build_v1_pj_uri(&address, V1_ENDPOINT, OutputSubstitution::Enabled)
+    if amounts_within_max_money(psbt)
+        && let Ok(v1_uri) = build_v1_pj_uri(address, V1_ENDPOINT, OutputSubstitution::Enabled)
         && let Ok(sender) =
             V1SenderBuilder::new(psbt.clone(), v1_uri).build_non_incentivizing(FeeRate::ZERO)
     {
@@ -542,18 +776,19 @@ mod tests {
 
     #[test]
     fn empty_input_does_not_crash() {
-        assert_eq!(super::do_fuzz(&[]), Stage::Rejected);
+        assert_eq!(super::do_fuzz(&[]), (Stage::Rejected, Stage::Rejected));
     }
 
     #[test]
     fn length_prefix_beyond_buffer_does_not_panic() {
-        assert_eq!(super::do_fuzz(&[0xff, 0xff, 0x00]), Stage::Rejected);
+        assert_eq!(super::do_fuzz(&[0xff, 0xff, 0x00]), (Stage::Rejected, Stage::Rejected));
     }
 
     /// The seed PSBT with a well-formed query must walk the whole chain,
-    /// through both crypto layers and both state machines. If this stops
-    /// holding, the harness-side framing has drifted from payjoin's and
-    /// the fuzzer is silently only exercising rejection paths again.
+    /// through both crypto layers and both state machines, in a classic
+    /// session and in a post-quantum one. If this stops holding, the
+    /// harness-side framing has drifted from payjoin's and the fuzzer is
+    /// silently only exercising rejection paths again.
     #[test]
     fn seed_psbt_walks_the_receiver_chain() {
         let psbt = &*super::SEED_PSBT;
@@ -561,6 +796,6 @@ mod tests {
         let mut input = len.to_be_bytes().to_vec();
         input.extend_from_slice(psbt);
         input.extend_from_slice(super::DEFAULT_QUERY.as_bytes());
-        assert_eq!(super::do_fuzz(&input), Stage::Validated);
+        assert_eq!(super::do_fuzz(&input), (Stage::Validated, Stage::Validated));
     }
 }

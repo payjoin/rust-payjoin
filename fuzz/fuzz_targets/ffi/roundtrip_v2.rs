@@ -16,6 +16,15 @@
 //! wallet choices, the receiver's answers, the directory's statuses, polling
 //! order and whether either party resumes from its event log.
 //!
+//! The session may also offer BIP 77's post-quantum layer. The receiver then
+//! stores its key message through `PqReceiverBuilder` and the sender fetches
+//! it through `PjUri::pq_key_fetch` and builds with `with_pq_keys`, through
+//! exchanges the directory may also fail. A receiver that offers the layer
+//! still opens a classic Message A, so a binding that dropped the keys would
+//! complete the payjoin all the same. Each party's JSON event log records
+//! whether its side used the layer, and the target checks both against the
+//! scenario.
+//!
 //! The input is `[len:2][psbt][scenario]`. An empty scenario decodes to the
 //! happy path, which `seed_completes_the_roundtrip` pins down.
 
@@ -36,10 +45,10 @@ use payjoin::bitcoin::{Address, Amount, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_sender_event_log, CanBroadcast, InitializedTransitionOutcome, IsInputOwned,
+    replay_sender_event_log, CanBroadcast, Initialized, InitializedTransitionOutcome, IsInputOwned,
     IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister, JsonSenderSessionPersister,
-    OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt, ReceiveSession,
-    ReceiverBuilder, SendSession, SenderBuilder,
+    OhttpKeys, PjUri, PollingForProposalTransitionOutcome, PqKeyFetchStep, PqKeyPostStep, PqKeys,
+    ProcessPsbt, ReceiveSession, ReceiverBuilder, SendSession, SenderBuilder,
 };
 
 const INFALLIBLE: &str = "the in-memory persister cannot fail";
@@ -87,6 +96,11 @@ const RECEIVER_POLL: usize = 1;
 const RECEIVER_POST: usize = 2;
 const SENDER_POLL: usize = 3;
 
+/// The two exchanges a post-quantum session adds before the others, as
+/// indexes into `Scenario::key_faults`.
+const RECEIVER_KEY_POST: usize = 0;
+const SENDER_KEY_FETCH: usize = 1;
+
 /// Upper bound for fuzzed fee rates, kept well inside the FFI validators.
 const MAX_FEE_RATE: u64 = 250_000;
 
@@ -121,6 +135,9 @@ struct Scenario {
     receiver_min_fee_rate: Option<u64>,
     receiver_max_fee_rate: Option<u64>,
     faults: [Option<u16>; 4],
+    /// The session offers BIP 77's post-quantum layer.
+    pq: bool,
+    key_faults: [Option<u16>; 2],
 }
 
 fn flag(u: &mut Unstructured<'_>) -> bool { u.arbitrary().unwrap_or(false) }
@@ -168,6 +185,10 @@ impl Scenario {
             receiver_min_fee_rate: optional_fee_rate(&mut u),
             receiver_max_fee_rate: optional_fee_rate(&mut u),
             faults: [fault(&mut u), fault(&mut u), fault(&mut u), fault(&mut u)],
+            // Decoded last, so inputs written before these fields existed
+            // still decode to the same classic scenario.
+            pq: flag(&mut u),
+            key_faults: [fault(&mut u), fault(&mut u)],
         }
     }
 }
@@ -485,6 +506,89 @@ fn receive(
     }
 }
 
+/// Whether a directory fault is one the key exchanges retry: a server error
+/// may be cured by asking again, a client error never is.
+fn retryable(fault: Option<u16>) -> bool { fault.is_some_and(|status| status >= 500) }
+
+/// Store the post-quantum receiver's key message and start its session. A
+/// server error is retried once without a fault, with the same
+/// `PqReceiverBuilder`. Returns `None` when the fault ends the
+/// session.
+fn store_key_message(
+    builder: &ReceiverBuilder,
+    s: &Scenario,
+    directory: &mut MockDirectory,
+    recv_persister: &Arc<Persister>,
+) -> Option<Initialized> {
+    let builder = builder.with_post_quantum();
+    let fault = s.key_faults[RECEIVER_KEY_POST];
+    let rr = builder.create_key_request(RELAY.to_string()).expect("key request");
+    let res = directory.handle(&rr.request.body, fault);
+    let transition = match builder.process_key_response(&res, &rr.client_response) {
+        Ok(PqKeyPostStep::Stored { inner }) => inner,
+        Ok(PqKeyPostStep::Retry { .. }) => {
+            assert!(retryable(fault), "the receiver retries a key message it can't recover");
+            let rr = builder.create_key_request(RELAY.to_string()).expect("key request");
+            let res = directory.handle(&rr.request.body, None);
+            match builder.process_key_response(&res, &rr.client_response) {
+                Ok(PqKeyPostStep::Stored { inner }) => inner,
+                _ => panic!("an honest directory stores the key message"),
+            }
+        }
+        Err(_) => {
+            assert!(
+                fault.is_some() && !retryable(fault),
+                "the receiver gave up on a key message it could recover"
+            );
+            return None;
+        }
+    };
+    Some(transition.save(recv_persister.clone()).expect(INFALLIBLE))
+}
+
+/// Fetch the receiver's post-quantum keys for the sender. A server error is
+/// retried once without a fault. Returns `None` when the
+/// fault ends the session.
+fn fetch_pq_keys(
+    pj_uri: &PjUri,
+    s: &Scenario,
+    directory: &mut MockDirectory,
+) -> Option<Arc<PqKeys>> {
+    let key_fetch = pj_uri.pq_key_fetch().expect("the URI offers the post-quantum layer");
+    let fault = s.key_faults[SENDER_KEY_FETCH];
+    let rc = key_fetch.create_request(RELAY.to_string()).expect("key request");
+    let res = directory.handle(&rc.request.body, fault);
+    match key_fetch.process_response(&res, &rc.ohttp_ctx) {
+        Ok(PqKeyFetchStep::Ready { inner }) => Some(inner),
+        Ok(PqKeyFetchStep::Retry { .. }) => {
+            assert!(retryable(fault), "the sender retries keys it can't recover");
+            let rc = key_fetch.create_request(RELAY.to_string()).expect("key request");
+            let res = directory.handle(&rc.request.body, None);
+            match key_fetch.process_response(&res, &rc.ohttp_ctx) {
+                Ok(PqKeyFetchStep::Ready { inner }) => Some(inner),
+                _ => panic!("an honest directory delivers the keys"),
+            }
+        }
+        Ok(PqKeyFetchStep::UnsupportedSuite) => {
+            panic!("the receiver committed to ML-KEM-768, which the sender implements")
+        }
+        Err(_) => {
+            assert!(
+                fault.is_some() && !retryable(fault),
+                "the sender gave up on keys it could recover"
+            );
+            None
+        }
+    }
+}
+
+/// Whether any event in a JSON log carries a field named `name`. The
+/// post-quantum fields are only written when present.
+fn log_has_field(events: &[String], name: &str) -> bool {
+    let key = format!("\"{name}\":");
+    events.iter().any(|event| event.contains(&key))
+}
+
 fn run_session(
     psbt_b64: &str,
     address: &str,
@@ -502,7 +606,14 @@ fn run_session(
     else {
         return Stage::Rejected;
     };
-    let session = builder.build().save(recv_persister.clone()).expect(INFALLIBLE);
+    let session = if s.pq {
+        let Some(session) = store_key_message(&builder, s, &mut directory, recv_persister) else {
+            return Stage::Rejected;
+        };
+        session
+    } else {
+        builder.build().save(recv_persister.clone()).expect(INFALLIBLE)
+    };
 
     // A receiver polling an empty mailbox stays where it is.
     let session = if s.receiver_polls_early {
@@ -518,8 +629,27 @@ fn run_session(
 
     // The sender reads the receiver's v2 parameters from the session URI.
     let pj_uri: PjUri = session.pj_uri();
+    assert_eq!(
+        pj_uri.pq_key_fetch().is_some(),
+        s.pq,
+        "the URI offers the post-quantum layer iff the session does"
+    );
+    // The fetch comes before the PSBT is handed over, as the bindings advise,
+    // so a failed fetch leaves nothing reserved.
+    let pq_keys = if s.pq {
+        let Some(keys) = fetch_pq_keys(&pj_uri, s, &mut directory) else {
+            return Stage::Rejected;
+        };
+        Some(keys)
+    } else {
+        None
+    };
     let Ok(builder) = SenderBuilder::new(psbt_b64.to_string(), Arc::new(pj_uri)) else {
         return Stage::Rejected;
+    };
+    let builder = match &pq_keys {
+        Some(keys) => builder.with_pq_keys(keys).expect("keys fetched for this URI match it"),
+        None => builder,
     };
     let builder = if s.disable_output_substitution {
         builder.always_disable_output_substitution()
@@ -620,6 +750,30 @@ fn run(psbt_bytes: &[u8], s: &Scenario) -> Stage {
     let send_persister = Persister::arc();
     let stage = run_session(&psbt_b64, &address.to_string(), s, &recv_persister, &send_persister);
 
+    // Each side of the session used the post-quantum layer iff the session
+    // offers it: the sender built with the receiver's keys, and the receiver
+    // took a post-quantum Message A. A receiver that offers the layer also
+    // opens a classic Message A, so without this a binding that dropped the
+    // keys would complete as if nothing happened.
+    if stage >= Stage::SenderCreated {
+        // `pq` alone would also match the URI's offer inside the sender's
+        // `pj_param`, so look for a field only the sender's own keys carry.
+        let events = JsonSenderSessionPersister::load(&*send_persister).expect(INFALLIBLE);
+        assert_eq!(
+            log_has_field(&events, "encapsulation_seed"),
+            s.pq,
+            "the sender's session doesn't match the URI"
+        );
+    }
+    if stage >= Stage::OriginalReceived {
+        let events = JsonReceiverSessionPersister::load(&*recv_persister).expect(INFALLIBLE);
+        assert_eq!(
+            log_has_field(&events, "pq_reply_key"),
+            s.pq,
+            "the receiver didn't take the Message A the session called for"
+        );
+    }
+
     // Wherever the session stopped, a wallet must be able to replay without
     // panicking.
     let _ = payjoin_ffi::replay_receiver_event_log(recv_persister);
@@ -646,7 +800,10 @@ fuzz_target!(|data| {
 
 #[cfg(test)]
 mod tests {
-    use super::{do_fuzz, run, Scenario, Stage, SEED_PSBT, SENDER_POST};
+    use super::{
+        do_fuzz, run, Scenario, Stage, FAULT_STATUSES, RECEIVER_KEY_POST, SEED_PSBT,
+        SENDER_KEY_FETCH, SENDER_POST,
+    };
 
     fn happy_path() -> Scenario { Scenario::from_bytes(&[]) }
 
@@ -694,6 +851,48 @@ mod tests {
     #[test]
     fn receiver_rejection_reaches_the_sender() {
         let mut s = happy_path();
+        s.inputs_owned = true;
+        assert_eq!(run(&SEED_PSBT, &s), Stage::Replied);
+    }
+
+    fn pq_happy_path() -> Scenario {
+        let mut s = happy_path();
+        s.pq = true;
+        s
+    }
+
+    #[test]
+    fn pq_seed_completes_the_roundtrip() {
+        assert_eq!(run(&SEED_PSBT, &pq_happy_path()), Stage::Completed);
+    }
+
+    #[test]
+    fn restarted_parties_complete_the_pq_roundtrip() {
+        let mut s = pq_happy_path();
+        s.sender_restarts = true;
+        s.receiver_restarts = true;
+        s.receiver_polls_early = true;
+        s.sender_polls_early = true;
+        assert_eq!(run(&SEED_PSBT, &s), Stage::Completed);
+    }
+
+    /// A server error on either key exchange is retried and the session goes
+    /// on; a client error ends it before the sender exists.
+    #[test]
+    fn key_exchange_faults() {
+        for exchange in [RECEIVER_KEY_POST, SENDER_KEY_FETCH] {
+            for status in FAULT_STATUSES {
+                let mut s = pq_happy_path();
+                s.key_faults[exchange] = Some(status);
+                let stage = if status >= 500 { Stage::Completed } else { Stage::Rejected };
+                assert_eq!(run(&SEED_PSBT, &s), stage, "exchange {exchange}, status {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn pq_receiver_rejection_reaches_the_sender() {
+        let mut s = pq_happy_path();
         s.inputs_owned = true;
         assert_eq!(run(&SEED_PSBT, &s), Stage::Replied);
     }

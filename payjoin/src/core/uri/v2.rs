@@ -11,19 +11,22 @@ use crate::ohttp::OhttpKeys;
 use crate::time::{ParseTimeError, Time};
 use crate::uri::ShortId;
 
+/// Decode a parameter's value, which must be the one encoding of its bytes: the fewest
+/// characters that hold them, with the leftover bits of the last character set to zero.
+fn decode_param(param: &str, hrp: &str) -> Option<Vec<u8>> {
+    let hrp = Hrp::parse(hrp).expect("parsing a valid HRP constant should never fail");
+    let (decoded_hrp, bytes) = crate::bech32::nochecksum::decode(param).ok()?;
+    (decoded_hrp == hrp && crate::bech32::nochecksum::is_canonical(param, hrp, &bytes))
+        .then_some(bytes)
+}
+
 /// Retrieve the receiver's public key from the URL fragment
 fn receiver_pubkey(url: &Url) -> Result<HpkePublicKey, ParseReceiverPubkeyParamError> {
     let value = get_param(url, "RK")
         .map_err(ParseReceiverPubkeyParamError::InvalidFragment)?
         .ok_or(ParseReceiverPubkeyParamError::MissingPubkey)?;
 
-    let (hrp, bytes) = crate::bech32::nochecksum::decode(value)
-        .map_err(|_| ParseReceiverPubkeyParamError::InvalidFormat)?;
-
-    let rk_hrp: Hrp = Hrp::parse("RK").expect("parsing a valid HRP constant should never fail");
-    if hrp != rk_hrp {
-        return Err(ParseReceiverPubkeyParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "RK").ok_or(ParseReceiverPubkeyParamError::InvalidFormat)?;
 
     HpkePublicKey::from_compressed_bytes(&bytes[..])
         .map_err(ParseReceiverPubkeyParamError::InvalidPubkey)
@@ -45,13 +48,7 @@ fn ohttp(url: &Url) -> Result<OhttpKeys, ParseOhttpKeysParamError> {
         .map_err(ParseOhttpKeysParamError::InvalidFragment)?
         .ok_or(ParseOhttpKeysParamError::MissingOhttpKeys)?;
 
-    let (hrp, bytes) = crate::bech32::nochecksum::decode(value)
-        .map_err(|_| ParseOhttpKeysParamError::InvalidFormat)?;
-
-    let oh_hrp: Hrp = Hrp::parse("OH").expect("parsing a valid HRP constant should never fail");
-    if hrp != oh_hrp {
-        return Err(ParseOhttpKeysParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "OH").ok_or(ParseOhttpKeysParamError::InvalidFormat)?;
 
     OhttpKeys::try_from(&bytes[..]).map_err(ParseOhttpKeysParamError::InvalidOhttpKeys)
 }
@@ -65,13 +62,7 @@ fn expiration(url: &Url) -> Result<Time, ParseExpParamError> {
         .map_err(ParseExpParamError::InvalidFragment)?
         .ok_or(ParseExpParamError::MissingExp)?;
 
-    let (hrp, bytes) =
-        crate::bech32::nochecksum::decode(value).map_err(|_| ParseExpParamError::InvalidFormat)?;
-
-    let ex_hrp: Hrp = Hrp::parse("EX").expect("parsing a valid HRP constant should never fail");
-    if hrp != ex_hrp {
-        return Err(ParseExpParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "EX").ok_or(ParseExpParamError::InvalidFormat)?;
 
     Time::from_bytes(&bytes).map_err(ParseExpParamError::InvalidExp)
 }
@@ -454,6 +445,15 @@ mod tests {
             Err(ParseOhttpKeysParamError::InvalidFragment(_))
         ));
 
+        // A last character with nonzero leftover bits
+        let non_canonical_ohttp_url =
+            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQE")
+                .unwrap();
+        assert!(matches!(
+            ohttp(&non_canonical_ohttp_url),
+            Err(ParseOhttpKeysParamError::InvalidFormat)
+        ));
+
         let too_long_ohttp_url =
             Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQCC")
                 .unwrap();
@@ -465,7 +465,7 @@ mod tests {
         ));
 
         let too_short_ohttp_url =
-            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQ")
+            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMG")
                 .unwrap();
         assert!(matches!(
             ohttp(&too_short_ohttp_url),
@@ -522,9 +522,17 @@ mod tests {
             Err(ParseExpParamError::InvalidFragment(ParseFragmentError::InvalidChar('1')))
         ));
 
+        // A last character with nonzero leftover bits
+        let non_canonical_exp_url =
+            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1C4UC6E3").unwrap();
+        assert!(matches!(
+            expiration(&non_canonical_exp_url),
+            Err(ParseExpParamError::InvalidFormat)
+        ));
+
         // Not enough data to decode into a u32
         let invalid_timestamp_exp_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#EX10").unwrap();
+            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1QQQQQ").unwrap();
         assert!(matches!(
             expiration(&invalid_timestamp_exp_url),
             Err(ParseExpParamError::InvalidExp(_))
@@ -567,9 +575,19 @@ mod tests {
             )))
         ));
 
-        // Not enough data to decode into a u32
+        // A character more than the key needs
+        let non_canonical_receiver_pubkey_url = Url::parse(
+            "http://example.com?pj=https://test-payjoin-url#RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EVQ",
+        )
+        .unwrap();
+        assert!(matches!(
+            receiver_pubkey(&non_canonical_receiver_pubkey_url),
+            Err(ParseReceiverPubkeyParamError::InvalidFormat)
+        ));
+
+        // Not enough data to decode into a public key
         let invalid_receiver_pubkey_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#RK10").unwrap();
+            Url::parse("http://example.com?pj=https://test-payjoin-url#RK1QQQQQ").unwrap();
         assert!(matches!(
             receiver_pubkey(&invalid_receiver_pubkey_url),
             Err(ParseReceiverPubkeyParamError::InvalidPubkey(_))

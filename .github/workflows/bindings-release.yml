@@ -307,8 +307,8 @@ jobs:
           npm=(dist/*.tgz)
           nuget=(dist/*.nupkg)
           native=(dist/payjoin_ffi-*)
-          if [[ ${#wheels[@]} != 2 || ${#npm[@]} != 1 || ${#nuget[@]} != 1 || ! -f dist/payjoin-dart.tar.gz || ${#native[@]} != 14 ]]; then
-            echo "::error::expected two wheels, one npm tarball, one NuGet package, the Dart archive and 14 native libraries in dist/"
+          if [[ ${#wheels[@]} != 2 || ${#npm[@]} != 1 || ${#nuget[@]} != 1 || ! -f dist/payjoin-dart.tar.gz || ${#native[@]} != 15 ]]; then
+            echo "::error::expected two wheels, one npm tarball, one NuGet package, the Dart archive and 15 native libraries in dist/"
             ls dist
             exit 1
           fi

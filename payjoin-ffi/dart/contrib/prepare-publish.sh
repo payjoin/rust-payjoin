@@ -46,10 +46,10 @@ grep -Fq "rev = \"$revision\"" "$stage/native/Cargo.toml" || {
     exit 1
 }
 # Every target the hook maps, which is all of them but the universal macOS
-# library.
+# library and x86 Android.
 for lib in "$native"/*/*; do
     target="$(basename "$(dirname "$lib")")"
-    [[ $target == universal2-apple-darwin ]] && continue
+    [[ $target == universal2-apple-darwin || $target == i686-linux-android ]] && continue
     mkdir -p "$stage/prebuilt/$target"
     cp "$lib" "$stage/prebuilt/$target/"
 done

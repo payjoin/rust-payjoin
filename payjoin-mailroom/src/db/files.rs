@@ -267,14 +267,7 @@ impl DbTrait for FilesDb {
         id: &ShortId,
         payload: Vec<u8>,
     ) -> Result<Arc<Vec<u8>>, DbError<Self::OperationalError>> {
-        let receiver = {
-            self.mailboxes
-                .lock()
-                .await
-                .post_v1_req_and_wait(id, payload)
-                .await?
-                .ok_or(DbError::OverCapacity)?
-        };
+        let receiver = { self.mailboxes.lock().await.post_v1_req_and_wait(id, payload).await? };
 
         trace!("v1 sender waiting for v2 receiver's response");
 
@@ -368,6 +361,12 @@ impl Mailboxes {
     }
 
     async fn post_v2(&mut self, id: &ShortId, payload: Vec<u8>) -> Result<Option<()>, Error> {
+        // A BIP 78 request waiting in the mailbox is read in place of
+        // anything posted after it, so the mailbox is occupied.
+        if self.pending_v1.contains_key(id) {
+            return Ok(None);
+        }
+
         if !self.has_capacity().await? {
             return Err(Error::OverCapacity);
         }
@@ -395,23 +394,24 @@ impl Mailboxes {
         &mut self,
         id: &ShortId,
         payload: Vec<u8>,
-    ) -> Result<Option<oneshot::Receiver<Vec<u8>>>, Error> {
+    ) -> Result<oneshot::Receiver<Vec<u8>>, Error> {
         // Edge case: pruning a v2 entry here can make room for this v1 insert,
         // so v1 writers may see effective capacity of n-1 instead of n.
-        if !self.has_capacity().await? {
+        let has_capacity = self.has_capacity().await?;
+
+        // Don't overwrite in flight requests, and refuse a mailbox that holds a
+        // stored message, which the receiver would otherwise read in its place.
+        if self.pending_v1.contains_key(id) || self.persistent_storage.contains_key(id).await? {
+            return Err(Error::Occupied);
+        }
+
+        if !has_capacity {
             return Err(Error::OverCapacity);
         }
 
-        let mut ret = None;
         let payload = Arc::new(payload);
-
-        // Don't overwrite in flight requests
-        self.pending_v1.entry(*id).or_insert_with(|| {
-            let payload = payload.clone();
-            let (sender, receiver) = oneshot::channel::<Vec<u8>>();
-            ret = Some(receiver);
-            V1WaitMapEntry { payload: Some(payload), sender }
-        });
+        let (sender, receiver) = oneshot::channel::<Vec<u8>>();
+        self.pending_v1.insert(*id, V1WaitMapEntry { payload: Some(payload.clone()), sender });
 
         // If there are pending readers, satisfy them with the payload
         // and clear the in-memory copy for data minimization
@@ -423,7 +423,7 @@ impl Mailboxes {
             }
         }
 
-        Ok(ret)
+        Ok(receiver)
     }
 
     async fn remove(&mut self, id: &ShortId) -> io::Result<Option<()>> {
@@ -494,9 +494,13 @@ impl Mailboxes {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Operation rejected due to lack of capacity
     OverCapacity,
+
+    /// The mailbox already holds a message or an in flight V1 request
+    Occupied,
 
     /// Indicates receiver already consumed the plaintext V1 request payload
     AlreadyRead,
@@ -517,6 +521,7 @@ impl From<Error> for DbError<std::io::Error> {
         match val {
             Error::V1SenderUnavailable => DbError::V1SenderUnavailable,
             Error::OverCapacity => DbError::OverCapacity,
+            Error::Occupied => DbError::Occupied,
             Error::AlreadyRead => DbError::AlreadyRead,
             Error::IO(e) => DbError::Operational(e),
         }
@@ -537,6 +542,7 @@ impl std::fmt::Display for Error {
         use Error::*;
         match self {
             OverCapacity => "Database over capacity".fmt(f),
+            Occupied => "Mailbox occupied".fmt(f),
             AlreadyRead => "Mailbox payload already read".fmt(f),
             V1SenderUnavailable => "Sender no longer connected".fmt(f),
             IO(e) => write!(f, "Internal Error: {e}"),
@@ -810,7 +816,7 @@ mod tests {
         assert!(
             matches!(
                 db.post_v1_request_and_wait_for_response(&id, b"different request".to_vec()).await,
-                Err(DbError::OverCapacity),
+                Err(DbError::Occupied),
             ),
             "second v1 sender with the same shortid should be rejected while request is in flight",
         );
@@ -832,6 +838,114 @@ mod tests {
             ),
             "posting without a v1 sender waiting should fail"
         );
+
+        Ok(())
+    }
+
+    /// A V1 POST to a mailbox that holds a stored message is refused, so the
+    /// receiver reads the stored message and the V1 payload is never kept.
+    #[tokio::test]
+    async fn test_v1_request_to_stored_mailbox_is_refused() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = FilesDb::init(
+            Duration::from_millis(50),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await
+        .expect("initializing mailbox database should succeed");
+        let id = ShortId([0u8; 8]);
+
+        db.post_v2_payload(&id, b"stored".to_vec())
+            .await
+            .expect("posting payload should succeed")
+            .expect("the mailbox should have been empty");
+        assert!(
+            matches!(
+                db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await,
+                Err(DbError::Occupied)
+            ),
+            "a V1 POST to a stored mailbox should be refused"
+        );
+        assert!(db.mailboxes.lock().await.pending_v1.is_empty(), "no V1 request should be kept");
+
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"stored", "the stored message should be read");
+
+        Ok(())
+    }
+
+    /// A V2 POST to a mailbox where a V1 request waits is refused, since the
+    /// reader would get the V1 request in its place.
+    #[tokio::test]
+    async fn test_v2_post_to_pending_v1_mailbox_is_refused() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = FilesDb::init(
+            Duration::from_secs(5),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await
+        .expect("initializing mailbox database should succeed");
+        let id = ShortId([0u8; 8]);
+
+        let v1 = tokio::spawn({
+            let db = db.clone();
+            async move { db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await }
+        });
+        while !db.mailboxes.lock().await.pending_v1.contains_key(&id) {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            db.post_v2_payload(&id, b"message".to_vec()).await.expect("posting should succeed"),
+            None,
+            "a V2 POST to a mailbox with a waiting V1 request should conflict"
+        );
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"request");
+        assert!(db.mailboxes.lock().await.persistent_storage.get(&id).await?.is_none());
+
+        db.post_v1_response(&id, b"response".to_vec()).await.expect("responding should succeed");
+        assert_eq!(
+            &v1.await.unwrap().expect("the V1 sender should get the response")[..],
+            b"response"
+        );
+        Ok(())
+    }
+
+    /// With nothing stored, a V1 POST is still delivered to the reader.
+    #[tokio::test]
+    async fn test_v1_request_is_read_from_empty_mailbox() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            FilesDb::init(
+                Duration::from_millis(500),
+                dir.path().to_owned(),
+                Duration::from_secs(60 * 60 * 24 * 7),
+            )
+            .await
+            .expect("initializing mailbox database should succeed"),
+        );
+        let id = ShortId([0u8; 8]);
+
+        let v1_sender_task = tokio::spawn({
+            let db = db.clone();
+            async move { db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"request", "the V1 request should be read");
+
+        db.post_v1_response(&id, b"response".to_vec())
+            .await
+            .expect("posting response should succeed");
+        let res = v1_sender_task
+            .await
+            .expect("joining task should succeed")
+            .expect("v1 sender should get response");
+        assert_eq!(&res[..], b"response");
 
         Ok(())
     }

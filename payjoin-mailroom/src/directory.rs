@@ -380,10 +380,14 @@ impl<D: Db> Service<D> {
             )));
         }
         let id = ShortId::from_str(id)?;
-        handle_peek(
-            self.db.post_v1_request_and_wait_for_response(&id, v2_compat_body.into()).await,
-            none_response,
-        )
+        match self.db.post_v1_request_and_wait_for_response(&id, v2_compat_body.into()).await {
+            // The mailbox holds a message or another sender's request, which
+            // this request must not displace.
+            Err(DbError::Occupied) => Ok(Response::builder()
+                .status(StatusCode::CONFLICT)
+                .body(full(V1_UNAVAILABLE_RES_JSON))?),
+            result => handle_peek(result, none_response),
+        }
     }
 
     async fn handle_ohttp_gateway_get(&self, query: &str) -> Result<Response<Body>, HandlerError> {
@@ -448,7 +452,8 @@ fn handle_peek<E: SendableError>(
 ///
 /// Operational failures are the server's fault and must not be reported as
 /// a bad request. Reads turn `Timeout` and `AlreadyRead` into a timeout
-/// response before calling this, so here they are unexpected.
+/// response before calling this, and V1 posts answer `Occupied` themselves,
+/// so here they are unexpected.
 fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
     match e {
         DbError::Operational(err) =>
@@ -457,7 +462,7 @@ fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
             HandlerError::ServiceUnavailable(anyhow::Error::msg("mailbox storage at capacity")),
         DbError::V1SenderUnavailable =>
             HandlerError::SenderGone(anyhow::Error::msg("Sender is unavailable try a new request")),
-        DbError::Timeout(_) | DbError::AlreadyRead =>
+        DbError::Timeout(_) | DbError::AlreadyRead | DbError::Occupied =>
             HandlerError::InternalServerError(anyhow::anyhow!("Unexpected storage error: {e}")),
     }
 }
@@ -1115,6 +1120,28 @@ mod tests {
         let (status, body) = collect_body(res).await;
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, V1_UNAVAILABLE_RES_JSON);
+    }
+
+    #[tokio::test]
+    async fn post_v1_to_occupied_mailbox_returns_conflict() {
+        let mut svc = test_service(Some(V1::new(None))).await;
+        let id = valid_short_id_path();
+        svc.db
+            .post_v2_payload(&ShortId::from_str(&id).unwrap(), b"stored".to_vec())
+            .await
+            .expect("posting payload should succeed")
+            .expect("the mailbox should have been empty");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://localhost/{id}"))
+            .body(Body::from("base64-psbt"))
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        let (status, body) = collect_body(res).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body, V1_UNAVAILABLE_RES_JSON);
     }
 

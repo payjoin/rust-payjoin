@@ -58,6 +58,16 @@ void main() {
       expect(result, isA<payjoin.Uri>(), reason: "pj is not a valid url");
     });
 
+    test('Test plus in pj survives a round trip', () {
+      // Older v2 URIs separate the fragment parameters with `+`, which a
+      // form decoder would turn into a space.
+      var uri =
+          "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=1&pj=HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ%23EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+      final parsed = payjoin.Uri.parse(uri: uri);
+      expect(parsed.asString(), uri);
+      expect(parsed.checkPjSupported().asString(), uri);
+    });
+
     test('Test missing amount', () {
       var uri =
           "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pj=https://testnet.demo.btcpayserver.org/BTC/pj";

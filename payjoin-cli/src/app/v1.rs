@@ -3,9 +3,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use futures::{Stream, StreamExt};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -90,7 +89,7 @@ impl AppTrait for App {
                 return Err(anyhow!("HTTP request failed: {e}"));
             }
         };
-        let body = match read_limited_response(response).await {
+        let body = match read_limited_body(Response::from(response).into_body()).await {
             Ok(body) => body,
             Err(e) => {
                 tracing::error!("Error reading response: {e}");
@@ -348,7 +347,7 @@ impl App {
         let (parts, body) = req.into_parts();
         let headers = Headers(&parts.headers);
         let query_string = parts.uri.query().unwrap_or("");
-        let body = read_limited_request(body).await.map_err(|e| {
+        let body = read_limited_body(body).await.map_err(|e| {
             Error::Implementation(ImplementationError::from(e.into_boxed_dyn_error()))
         })?;
         let proposal = UncheckedOriginalPayload::from_request(&body, query_string, headers)?;
@@ -497,65 +496,40 @@ fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
     Full::new(chunk.into()).map_err(|never| match never {}).boxed()
 }
 
-/// Read a request body, refusing more than the sender declared or
-/// `MAX_CONTENT_LENGTH`, whichever is smaller.
-async fn read_limited_request(body: Incoming) -> Result<Vec<u8>> {
-    let expected_len = expected_length(body.size_hint().exact())?;
-    read_limited_body(body.into_data_stream(), expected_len).await
-}
-
-/// Read a response body, refusing more than the receiver declared or
-/// `MAX_CONTENT_LENGTH`, whichever is smaller.
-async fn read_limited_response(response: reqwest::Response) -> Result<Vec<u8>> {
-    let expected_len = expected_length(response.content_length())?;
-    read_limited_body(response.bytes_stream(), expected_len).await
-}
-
-/// The number of bytes to accept for a body, given its declared length.
-/// Bodies without one, such as chunked ones, may use up to the maximum.
-fn expected_length(declared: Option<u64>) -> Result<usize> {
-    match declared {
-        Some(len) if len > MAX_CONTENT_LENGTH as u64 =>
-            Err(anyhow!("Body of {len} bytes exceeds the maximum of {MAX_CONTENT_LENGTH} bytes")),
-        Some(len) => Ok(len as usize),
-        None => Ok(MAX_CONTENT_LENGTH),
-    }
-}
-
-async fn read_limited_body<S, E>(mut stream: S, expected_len: usize) -> Result<Vec<u8>>
+/// Read an HTTP body, refusing one longer than `MAX_CONTENT_LENGTH`.
+pub(crate) async fn read_limited_body<B>(body: B) -> Result<Bytes>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: std::error::Error + Send + Sync + 'static,
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut body = Vec::with_capacity(expected_len);
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if body.len() + chunk.len() > expected_len {
-            return Err(anyhow!("Body exceeds expected size of {expected_len} bytes"));
-        }
-        body.extend_from_slice(&chunk);
+    if body.size_hint().lower() > MAX_CONTENT_LENGTH as u64 {
+        return Err(anyhow!("Body exceeds the maximum of {MAX_CONTENT_LENGTH} bytes"));
     }
-
-    Ok(body)
+    let body = Limited::new(body, MAX_CONTENT_LENGTH)
+        .collect()
+        .await
+        .map_err(|e| anyhow!("Failed to read body: {e}"))?;
+    Ok(body.to_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use hyper::body::Frame;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    /// Wraps a body so it reports no exact size, the way a `Transfer-Encoding:
-    /// chunked` response does, so the streaming check is the one exercised.
-    struct UnknownLengthBody(reqwest::Body);
+    /// Wraps a body so it reports no size, the way a `Transfer-Encoding:
+    /// chunked` body does, so the streaming check is the one exercised.
+    struct UnknownLengthBody(Full<Bytes>);
 
     impl Body for UnknownLengthBody {
-        type Data = <reqwest::Body as Body>::Data;
-        type Error = <reqwest::Body as Body>::Error;
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
@@ -565,14 +539,7 @@ mod tests {
         }
     }
 
-    fn response(body: Vec<u8>) -> reqwest::Response { reqwest::Response::from(Response::new(body)) }
-
-    fn chunked_response(body: Vec<u8>) -> reqwest::Response {
-        let body = reqwest::Body::wrap(UnknownLengthBody(reqwest::Body::from(body)));
-        let response = reqwest::Response::from(Response::new(body));
-        assert_eq!(response.content_length(), None);
-        response
-    }
+    fn body(len: usize) -> Full<Bytes> { Full::new(Bytes::from(vec![0; len])) }
 
     #[tokio::test]
     async fn browser_get_explains_payjoin_url() {
@@ -585,46 +552,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_at_limit_is_read() {
-        let body = read_limited_response(response(vec![0; MAX_CONTENT_LENGTH])).await.unwrap();
-        assert_eq!(body.len(), MAX_CONTENT_LENGTH);
+    async fn body_at_limit_is_read() {
+        let read = read_limited_body(body(MAX_CONTENT_LENGTH)).await.unwrap();
+        assert_eq!(read.len(), MAX_CONTENT_LENGTH);
 
-        let body =
-            read_limited_response(chunked_response(vec![0; MAX_CONTENT_LENGTH])).await.unwrap();
-        assert_eq!(body.len(), MAX_CONTENT_LENGTH);
+        let read = read_limited_body(UnknownLengthBody(body(MAX_CONTENT_LENGTH))).await.unwrap();
+        assert_eq!(read.len(), MAX_CONTENT_LENGTH);
     }
 
     #[tokio::test]
-    async fn response_with_content_length_over_limit_is_rejected_before_reading() {
-        let err =
-            read_limited_response(response(vec![0; MAX_CONTENT_LENGTH + 1])).await.unwrap_err();
-        assert!(err.to_string().contains(&format!("of {} bytes", MAX_CONTENT_LENGTH + 1)));
+    async fn body_with_declared_length_over_limit_is_rejected_before_reading() {
+        let err = read_limited_body(body(MAX_CONTENT_LENGTH + 1)).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds the maximum"), "unexpected error: {err}");
     }
 
+    /// Goes through reqwest, as the sender does, to check that its response
+    /// still carries the declared length after the conversion.
     #[tokio::test]
-    async fn chunked_response_over_limit_is_rejected() {
-        assert!(read_limited_response(chunked_response(vec![0; MAX_CONTENT_LENGTH + 1]))
+    async fn response_with_declared_length_over_limit_is_rejected_before_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
+        let addr = listener.local_addr().expect("listener should have an address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept should succeed");
+            let _ = stream.read(&mut [0; 4096]).await;
+            let len = MAX_CONTENT_LENGTH + 1;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.expect("write should succeed");
+            // Hold the connection open without sending the body.
+            std::future::pending::<()>().await;
+        });
+
+        // reqwest needs the process-wide provider. Another test may have
+        // installed it already.
+        let _ = crate::install_crypto_provider();
+        let response =
+            reqwest::get(format!("http://{addr}")).await.expect("request should succeed");
+        let body = Response::from(response).into_body();
+        let err = tokio::time::timeout(Duration::from_secs(5), read_limited_body(body))
             .await
-            .is_err());
-    }
-
-    #[test]
-    fn expected_length_is_capped() {
-        assert_eq!(expected_length(None).unwrap(), MAX_CONTENT_LENGTH);
-        assert_eq!(expected_length(Some(10)).unwrap(), 10);
-        assert_eq!(expected_length(Some(MAX_CONTENT_LENGTH as u64)).unwrap(), MAX_CONTENT_LENGTH);
-        assert!(expected_length(Some(MAX_CONTENT_LENGTH as u64 + 1)).is_err());
+            .expect("the declared length should be refused without waiting for the body")
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds the maximum"), "unexpected error: {err}");
     }
 
     #[tokio::test]
-    async fn body_longer_than_expected_is_rejected() {
-        let chunks = || {
-            futures::stream::iter(vec![
-                Ok::<_, std::io::Error>(Bytes::from_static(b"abc")),
-                Ok(Bytes::from_static(b"def")),
-            ])
-        };
-        assert_eq!(read_limited_body(chunks(), 6).await.unwrap(), b"abcdef");
-        assert!(read_limited_body(chunks(), 5).await.is_err());
+    async fn chunked_body_over_limit_is_rejected() {
+        let err =
+            read_limited_body(UnknownLengthBody(body(MAX_CONTENT_LENGTH + 1))).await.unwrap_err();
+        assert!(err.to_string().contains("length limit exceeded"), "unexpected error: {err}");
     }
 }

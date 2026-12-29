@@ -477,7 +477,20 @@ impl AppTrait for App {
                         return Err(anyhow!("HTTP request failed: {e}"));
                     }
                 };
-                let psbt = match ctx.process_response(&response.bytes().await?) {
+                let body = hyper::Response::from(response).into_body();
+                let body = match crate::app::v1::read_limited_body(body).await {
+                    Ok(body) => body,
+                    Err(e) => {
+                        tracing::error!("Error reading response: {e}");
+                        println!("Payjoin failed. To broadcast the fallback transaction, run:");
+                        println!(
+                            "  bitcoin-cli -rpcwallet=<wallet> sendrawtransaction {:#}",
+                            payjoin::bitcoin::consensus::encode::serialize_hex(&fallback_tx)
+                        );
+                        return Err(e);
+                    }
+                };
+                let psbt = match ctx.process_response(&body) {
                     Ok(psbt) => psbt,
                     Err(e) => {
                         tracing::error!("Error processing response: {e:?}");

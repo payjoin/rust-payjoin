@@ -1116,6 +1116,81 @@ mod e2e {
         Ok(())
     }
 
+    /// A v2 sender paying a v1 receiver refuses a response that declares more
+    /// than the limit without waiting for it, and says how to broadcast the
+    /// fallback transaction.
+    #[cfg(all(feature = "v1", feature = "v2"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sender_refuses_oversized_v1_response_v2() -> Result<(), BoxError> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use payjoin_test_utils::local_cert_key;
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::rustls::crypto::aws_lc_rs;
+        use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::TlsAcceptor;
+
+        let (bitcoind, _sender, receiver) = init_bitcoind_sender_receiver(None, None)?;
+        let temp_dir = tempdir()?;
+
+        let cert = local_cert_key();
+        let cert_path = temp_dir.path().join("localhost.crt");
+        tokio::fs::write(&cert_path, cert.cert.der()).await?;
+        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der())?;
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            let mut stream = acceptor.accept(stream).await.expect("TLS handshake should succeed");
+            let _ = stream.read(&mut [0; 4096]).await;
+            let len = payjoin::MAX_CONTENT_LENGTH + 1;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.expect("write should succeed");
+            stream.flush().await.expect("flush should succeed");
+            // Hold the connection open without sending the body.
+            std::future::pending::<()>().await;
+        });
+
+        let address = receiver.new_address()?;
+        let bip21 = format!("bitcoin:{address}?amount=0.00054321&pj=https://localhost:{port}/");
+        let mut cli_sender = Command::new(env!("CARGO_BIN_EXE_payjoin-cli"))
+            .arg("--root-certificate")
+            .arg(&cert_path)
+            .arg("--rpchost")
+            .arg(format!("http://{}/wallet/sender", bitcoind.params.rpc_socket))
+            .arg("--cookie-file")
+            .arg(&bitcoind.params.cookie_file)
+            .arg("--db-path")
+            .arg(temp_dir.path().join("sender_db"))
+            // Required for v2, but never contacted when the receiver is v1.
+            .arg("--ohttp-relays")
+            .arg("https://localhost:1")
+            .arg("send")
+            .arg(&bip21)
+            .arg("--fee-rate")
+            .arg("1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let mut stdout = cli_sender.stdout.take().expect("failed to take stdout of child process");
+        let output = tokio::time::timeout(Duration::from_secs(30), read_all_stdout(&mut stdout))
+            .await
+            .expect("the sender should refuse the response without waiting for the body");
+        assert!(!cli_sender.wait().await?.success(), "the send should fail");
+        assert!(output.contains("sendrawtransaction"), "no fallback instructions: {output}");
+
+        Ok(())
+    }
+
     #[cfg(feature = "v2")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn sender_cancel_v2() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

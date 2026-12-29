@@ -51,6 +51,8 @@ expect "python/pyproject.toml version" "$python" \
     "$(sed -n 's/^version = "\(.*\)"$/\1/p' payjoin-ffi/python/pyproject.toml | head -1)"
 expect "javascript/package.json version" "$ffi" \
     "$(jq -r .version payjoin-ffi/javascript/package.json)"
+expect "react-native/package.json version" "$ffi" \
+    "$(jq -r .version payjoin-ffi/react-native/package.json)"
 expect "dart/pubspec.yaml version" "$ffi" \
     "$(sed -n 's/^version: *//p' payjoin-ffi/dart/pubspec.yaml)"
 expect "csharp/Payjoin.csproj Version" "$ffi" \

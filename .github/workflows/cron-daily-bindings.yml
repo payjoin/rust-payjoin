@@ -18,6 +18,9 @@ jobs:
     uses: $/.github/workflows/python.yml
   javascript:
     uses: $/.github/workflows/javascript.yml
+  react-native:
+    needs: [native, native-static]
+    uses: $/.github/workflows/react-native.yml
   csharp:
     needs: native
     uses: $/.github/workflows/csharp.yml

@@ -76,7 +76,7 @@ crate_published() {
 # and, for payjoin-ffi, each language binding's. bump.sh reads no others.
 changelog_dirs() {
     printf '%s\n' "$1/changelog.d"
-    [ "$1" != payjoin-ffi ] || printf '%s\n' payjoin-ffi/{python,javascript,dart}/changelog.d
+    [ "$1" != payjoin-ffi ] || printf '%s\n' payjoin-ffi/{python,javascript,dart,react-native}/changelog.d
 }
 
 # Print the [package] version of <crate>'s manifest at git <ref>, or

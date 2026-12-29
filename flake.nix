@@ -357,6 +357,55 @@
           AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";
         };
 
+        # Rust toolchain for the react-native dev shell: msrv, with the
+        # targets in payjoin-ffi/react-native/ubrn.config.yaml (rustup target
+        # add is a no-op against a nix-provided toolchain). iOS builds only
+        # on Darwin.
+        reactNativeRustToolchain = pkgs.rust-bin.stable.${msrv-version}.default.override {
+          extensions = [
+            "rust-src"
+            "rustfmt"
+          ];
+          targets = [
+            "aarch64-linux-android"
+            "armv7-linux-androideabi"
+            "i686-linux-android"
+            "x86_64-linux-android"
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+            "aarch64-apple-ios"
+            "aarch64-apple-ios-sim"
+          ];
+        };
+
+        # The iOS build runs Xcode's xcodebuild and clang. A shell with nix's
+        # compiler exports nix's Apple SDK, which hides Xcode's, so on Darwin
+        # the shell carries no compiler of its own. The toolchain still puts
+        # nix's clang wrapper first on PATH, which adds macOS flags to every
+        # compile and link, so the iOS targets name Xcode's clang outright.
+        reactNativeDevShell = (if pkgs.stdenv.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell) (
+          {
+            name = "react-native-dev";
+            packages = with pkgs; [
+              reactNativeRustToolchain
+              nodejs
+              cargo-ndk
+              bzip2 # needed for some machines to have access to libzip at runtime
+            ];
+            ANDROID_NDK_HOME = "${androidNdk}/libexec/android-sdk/ndk-bundle";
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
+            CC_aarch64_apple_ios = "/usr/bin/clang";
+            CC_aarch64_apple_ios_sim = "/usr/bin/clang";
+            CARGO_TARGET_AARCH64_APPLE_IOS_LINKER = "/usr/bin/clang";
+            CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER = "/usr/bin/clang";
+            # Without it Xcode's clang builds the C dependencies for the
+            # SDK's own iOS version, newer than an app links for. 13.0 is
+            # the native contract's floor (contrib/native/build.sh).
+            IPHONEOS_DEPLOYMENT_TARGET = "13.0";
+          }
+        );
+
         dartDevShell = pkgs.mkShell {
           name = "dart-dev";
           packages =
@@ -585,6 +634,7 @@
           release = releaseDevShell;
           python = pythonDevShell;
           javascript = javascriptDevShell;
+          react-native = reactNativeDevShell;
           csharp = csharpDevShell;
           dart = dartDevShell;
           kotlin = kotlinDevShell;

@@ -123,7 +123,7 @@ A fragment must be a visible, regular `.md` file with LF line endings. It holds 
 - Add `InputPair::outpoint`.
 ```
 
-The release PR moves the fragments into the new version's section of `CHANGELOG.md` and deletes them. `payjoin-ffi/CHANGELOG.md` is the release notes for the Python, JavaScript, C# and Dart packages, which are released together at its version. Changes specific to Python, JavaScript or Dart go in `payjoin-ffi/python/changelog.d/`, `payjoin-ffi/javascript/changelog.d/` or `payjoin-ffi/dart/changelog.d/`, respectively. C# changes go in the shared `payjoin-ffi/changelog.d/` directory.
+The release PR moves the fragments into the new version's section of `CHANGELOG.md` and deletes them. `payjoin-ffi/CHANGELOG.md` is the release notes for the Python, JavaScript, React Native, C# and Dart packages, which are released together at its version. Changes specific to Python, JavaScript, React Native or Dart go in `payjoin-ffi/python/changelog.d/`, `payjoin-ffi/javascript/changelog.d/`, `payjoin-ffi/react-native/changelog.d/` or `payjoin-ffi/dart/changelog.d/`, respectively. C# changes go in the shared `payjoin-ffi/changelog.d/` directory.
 
 If the change has no user-visible effect (refactoring, tests, CI, comments), say so in the pull request description and a maintainer will apply the `changelog: none` label. CI fails a pull request that touches one of those crates' `src/` without either a fragment or that label.
 

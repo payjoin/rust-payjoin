@@ -3,8 +3,9 @@
 Every bindings release attaches each native library it ships to its
 [GitHub release](https://github.com/payjoin/rust-payjoin/releases) as
 `payjoin_ffi-<version>-<target>.<ext>`, listed in `SHA256SUMS` and
-attested by the release workflow. The Python wheels, the NuGet package and
-the Dart package carry those same files, byte for byte.
+attested by the release workflow. The Python wheels, the NuGet package,
+the Dart package and the React Native package carry those same files,
+byte for byte.
 
 CI builds each library twice, on separate runners from different paths,
 and the release only goes ahead when both builds match. You can rebuild
@@ -36,6 +37,27 @@ sha256sum ~/.pub-cache/hosted/pub.dev/payjoin-<version>/prebuilt/<target>/*
 Use `$PUB_CACHE` in place of `~/.pub-cache` if you set it. The release
 also attests the staged package, `payjoin-dart.tar.gz`, which it
 attaches.
+
+## Check the React Native package
+
+The React Native package ships the Android libraries as
+`android/src/main/jniLibs/<abi>/libpayjoin_ffi.so` and the iOS static
+libraries inside `PayjoinRnFramework.xcframework`. From your app, compare
+them with the lines in `SHA256SUMS`:
+
+```shell
+sha256sum node_modules/payjoin-rn/android/src/main/jniLibs/*/libpayjoin_ffi.so
+sha256sum node_modules/payjoin-rn/PayjoinRnFramework.xcframework/*/libpayjoin_ffi.a
+```
+
+| Directory             | Target                    |
+| --------------------- | ------------------------- |
+| `arm64-v8a`           | `aarch64-linux-android`   |
+| `armeabi-v7a`         | `armv7-linux-androideabi` |
+| `x86`                 | `i686-linux-android`      |
+| `x86_64`              | `x86_64-linux-android`    |
+| `ios-arm64`           | `aarch64-apple-ios`       |
+| `ios-arm64-simulator` | `aarch64-apple-ios-sim`   |
 
 ## Rebuild a library
 

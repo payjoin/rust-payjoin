@@ -12,13 +12,14 @@ The directories below include instructions for using and building the language b
 See the [shared release instructions](RELEASING.md) for publishing all existing
 packages with one signed payjoin-ffi tag.
 
-| Language   | Platform              | Repository                           | Published Package                               |
-| ---------- | --------------------- | ------------------------------------ | ----------------------------------------------- |
-| Python     | linux, macOS          | [payjoin-ffi/python](python)         | [pypi](https://pypi.org/project/payjoin)        |
-| Dart       | linux, macOS          | [payjoin-ffi/dart](dart)             | [pub.dev](https://pub.dev/packages/payjoin)     |
-| JavaScript | linux, macOS          | [payjoin-ffi/javascript](javascript) | [npm](https://www.npmjs.com/package/payjoin)    |
-| C#         | linux, macOS, windows | [payjoin-ffi/csharp](csharp)         | [nuget](https://www.nuget.org/packages/Payjoin) |
-| Kotlin     | linux, macOS          | [payjoin-ffi/kotlin](kotlin)         | (not published)                                 |
+| Language     | Platform              | Repository                               | Published Package                               |
+| ------------ | --------------------- | ---------------------------------------- | ----------------------------------------------- |
+| Python       | linux, macOS          | [payjoin-ffi/python](python)             | [pypi](https://pypi.org/project/payjoin)        |
+| Dart         | linux, macOS          | [payjoin-ffi/dart](dart)                 | [pub.dev](https://pub.dev/packages/payjoin)     |
+| JavaScript   | linux, macOS          | [payjoin-ffi/javascript](javascript)     | [npm](https://www.npmjs.com/package/payjoin)    |
+| React Native | iOS, Android          | [payjoin-ffi/react-native](react-native) | [npm](https://www.npmjs.com/package/payjoin-rn) |
+| C#           | linux, macOS, windows | [payjoin-ffi/csharp](csharp)             | [nuget](https://www.nuget.org/packages/Payjoin) |
+| Kotlin       | linux, macOS          | [payjoin-ffi/kotlin](kotlin)             | (not published)                                 |
 
 ## Minimum Supported Rust Version (MSRV)
 

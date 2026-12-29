@@ -1,8 +1,10 @@
 # Releasing the language bindings
 
-Python, JavaScript, C#, and Dart share the `payjoin-ffi` version and are
-released together from one signed tag, `payjoin-ffi-<version>`. The
-first shared release is `payjoin-ffi-0.25.0`. Kotlin has no published
+Python, JavaScript, React Native, C#, and Dart share the `payjoin-ffi`
+version and are released together from one signed tag,
+`payjoin-ffi-<version>`. The first shared release is
+`payjoin-ffi-0.25.0`; React Native joins with the first tag after
+`payjoin-ffi-0.27.0`. Kotlin has no published
 package yet; the tag only runs its checks. The `payjoin-ffi` crate itself
 is not published to crates.io.
 
@@ -11,12 +13,13 @@ is not published to crates.io.
 `payjoin-ffi/Cargo.toml` holds the shared version. Each package manifest
 repeats it:
 
-| Manifest                  | Carries                   |
-| ------------------------- | ------------------------- |
-| `python/pyproject.toml`   | version, PEP 440 spelling |
-| `javascript/package.json` | `version`                 |
-| `dart/pubspec.yaml`       | `version`                 |
-| `csharp/Payjoin.csproj`   | `Version`                 |
+| Manifest                    | Carries                   |
+| --------------------------- | ------------------------- |
+| `python/pyproject.toml`     | version, PEP 440 spelling |
+| `javascript/package.json`   | `version`                 |
+| `react-native/package.json` | `version`                 |
+| `dart/pubspec.yaml`         | `version`                 |
+| `csharp/Payjoin.csproj`     | `Version`                 |
 
 Pre-releases are `-rc.N` only; Python spells `0.26.0-rc.1` as `0.26.0rc1`,
 and npm publishes pre-releases to the `next` dist-tag. The wrapped
@@ -31,11 +34,12 @@ Prepare the bump PR with:
 nix develop .#release -c contrib/release/bump.sh --no-lock payjoin-ffi X.Y.Z
 ```
 
-It sets the version in `payjoin-ffi/Cargo.toml`, the four package
-manifests, `python/uv.lock` and `javascript/package-lock.json`, moves
+It sets the version in `payjoin-ffi/Cargo.toml`, the five package
+manifests, `python/uv.lock`, `javascript/package-lock.json` and
+`react-native/package-lock.json`, moves
 the fragments in `payjoin-ffi/changelog.d/` into a new section of
 `payjoin-ffi/CHANGELOG.md` whose first entry names the wrapped `payjoin`
-release, opens a section in the Python, JavaScript and Dart changelogs with a stock entry
+release, opens a section in the Python, JavaScript, React Native and Dart changelogs with a stock entry
 pointing at it followed by that language's `changelog.d/` fragments,
 deletes the fragments it moved, and fills in the `0.0.0-unreleased`
 placeholders in `payjoin-ffi/src`, such as `Deprecated since payjoin
@@ -49,9 +53,10 @@ there, then run `contrib/update-lock-files.sh` from a rustup shell and
 `payjoin-ffi/CHANGELOG.md` is the canonical changelog and becomes the
 GitHub release body; pull requests add fragments to
 `payjoin-ffi/changelog.d/` as they do for the release crates. The
-Python, JavaScript and Dart changelogs record only changes specific to
-those languages, from fragments in `payjoin-ffi/python/changelog.d/`,
-`payjoin-ffi/javascript/changelog.d/` and `payjoin-ffi/dart/changelog.d/`,
+Python, JavaScript, React Native and Dart changelogs record only changes
+specific to those languages, from fragments in
+`payjoin-ffi/python/changelog.d/`, `payjoin-ffi/javascript/changelog.d/`,
+`payjoin-ffi/react-native/changelog.d/` and `payjoin-ffi/dart/changelog.d/`,
 respectively, and link to it; pub.dev displays Dart's. C# changes go in
 the shared `payjoin-ffi/changelog.d/` directory. Check the manifests
 agree with:
@@ -66,7 +71,8 @@ Before the first shared tag, point each trusted publisher at the new
 workflow, keeping the existing package identities: PyPI, npm, and NuGet
 use workflow `bindings-release.yml` and environment `release`; pub.dev
 [automated publishing] uses tag pattern `payjoin-ffi-{{version}}` and
-environment `release`. Keep required reviewers on the `release`
+environment `release`. The npm package `payjoin-rn` takes the same
+trusted publisher as `payjoin`. Keep required reviewers on the `release`
 environment, and allow `payjoin-ffi-*` in the repository's tag rules.
 
 ## Publishing
@@ -86,17 +92,17 @@ environment, and allow `payjoin-ffi-*` in the repository's tag rules.
    crate tags. Push the tag it prints.
 
 4. The `Release language bindings` run verifies the tag, builds and smoke
-   tests every language, then pauses four publish jobs on the `release`
-   environment. Approve the pending deployment once; it covers all four
-   jobs. Each registry except PyPI is published with OIDC from the
-   tested artifacts.
+   tests every language, then pauses five publish jobs on the `release`
+   environment. Approve the pending deployment once; it covers all five
+   jobs. Each registry is published with OIDC from the tested
+   artifacts, except PyPI, whose publish step is disabled.
 5. Once the builds pass, without waiting for the approval or the
    registries, the run creates the GitHub release from the tested
-   artifacts. It attaches the wheels, npm tarball, NuGet package, staged
-   Dart package, every native library as
+   artifacts. It attaches the wheels, both npm tarballs, NuGet package,
+   staged Dart package, every native library as
    `payjoin_ffi-<version>-<target>.<ext>`, and one `SHA256SUMS` covering
-   them all. The wheels, the NuGet package and the Dart package carry
-   those same native libraries, byte for byte. Verify an install from
+   them all. The wheels, the React Native package, the NuGet package
+   and the Dart package carry those same native libraries, byte for byte. Verify an install from
    npm, NuGet and pub.dev and check provenance with
    `gh attestation verify FILE -R payjoin/rust-payjoin`. Optionally sign
    `SHA256SUMS` locally and upload `SHA256SUMS.asc`; no signing key

@@ -1,0 +1,33 @@
+# Native React Native (iOS + Android) build config for
+# uniffi-bindgen-react-native.
+#
+# Unlike the sibling javascript/ bindings (which target WebAssembly via
+# `ubrn build web`), this builds the payjoin-ffi cdylib/staticlib directly for
+# native targets and wires it into a JSI Turbo Module.
+rust:
+    directory: ..
+    manifestPath: Cargo.toml
+
+bindings:
+    cpp: cpp/generated
+    ts: src/generated
+
+# The targets are the ones contrib/native/build.sh builds, so a release
+# can ship those libraries; see contrib/pack.sh.
+android:
+    targets:
+        - arm64-v8a
+        - armeabi-v7a
+        - x86
+        - x86_64
+    # The native build contract ships Android libraries as .so files.
+    useSharedLibrary: true
+
+ios:
+    targets:
+        - aarch64-apple-ios
+        - aarch64-apple-ios-sim
+
+turboModule:
+    cpp: cpp
+    ts: src

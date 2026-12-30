@@ -3,8 +3,9 @@
 Every bindings release attaches each native library it ships to its
 [GitHub release](https://github.com/payjoin/rust-payjoin/releases) as
 `payjoin_ffi-<version>-<target>.<ext>`, listed in `SHA256SUMS` and
-attested by the release workflow. The Python wheels, the NuGet package and
-the Dart package carry those same files, byte for byte.
+attested by the release workflow. The Python wheels, the NuGet package,
+the Dart package and the React Native package carry those same files,
+byte for byte.
 
 CI builds each library twice, on separate runners from different paths,
 and the release only goes ahead when both builds match. You can rebuild
@@ -37,6 +38,27 @@ Use `$PUB_CACHE` in place of `~/.pub-cache` if you set it. The release
 also attests the staged package, `payjoin-dart.tar.gz`, which it
 attaches.
 
+## Check the React Native package
+
+The React Native package ships the Android libraries as
+`android/src/main/jniLibs/<abi>/libpayjoin_ffi.so` and the iOS static
+libraries inside `PayjoinRnFramework.xcframework`. From your app, compare
+them with the lines in `SHA256SUMS`:
+
+```shell
+sha256sum node_modules/payjoin-rn/android/src/main/jniLibs/*/libpayjoin_ffi.so
+sha256sum node_modules/payjoin-rn/PayjoinRnFramework.xcframework/*/libpayjoin_ffi.a
+```
+
+| Directory             | Target                    |
+| --------------------- | ------------------------- |
+| `arm64-v8a`           | `aarch64-linux-android`   |
+| `armeabi-v7a`         | `armv7-linux-androideabi` |
+| `x86`                 | `i686-linux-android`      |
+| `x86_64`              | `x86_64-linux-android`    |
+| `ios-arm64`           | `aarch64-apple-ios`       |
+| `ios-arm64-simulator` | `aarch64-apple-ios-sim`   |
+
 ## Rebuild a library
 
 You need an x86_64 Linux machine with [nix](https://nixos.org/download/)
@@ -55,17 +77,19 @@ sha256sum /tmp/out/<target>/*
 ```
 
 Compare the hash with the line for `payjoin_ffi-<version>-<target>.<ext>`
-in `SHA256SUMS`. The Android targets need the NDK, which only the
+in `SHA256SUMS`. For the static library of an iOS target, add `--static`
+after `/tmp/out`. The Android targets need the NDK, which only the
 `.#native-android` devshell provides, so use it in place of `.#native`
 for them.
 
-| Target                                                                     | File                   |
-| -------------------------------------------------------------------------- | ---------------------- |
-| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`                    | `libpayjoin_ffi.so`    |
-| `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | `libpayjoin_ffi.so`    |
-| `aarch64-apple-darwin`, `x86_64-apple-darwin`                              | `libpayjoin_ffi.dylib` |
-| `aarch64-apple-ios`, `aarch64-apple-ios-sim`                               | `libpayjoin_ffi.dylib` |
-| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`                        | `payjoin_ffi.dll`      |
+| Target                                                                                           | File                   |
+| ------------------------------------------------------------------------------------------------ | ---------------------- |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`                                          | `libpayjoin_ffi.so`    |
+| `aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android` | `libpayjoin_ffi.so`    |
+| `aarch64-apple-darwin`, `x86_64-apple-darwin`                                                    | `libpayjoin_ffi.dylib` |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim`                                                     | `libpayjoin_ffi.dylib` |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim`, with `--static`                                    | `libpayjoin_ffi.a`     |
+| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`                                              | `payjoin_ffi.dll`      |
 
 `universal2-apple-darwin` is not built on its own. Build both macOS
 targets, then combine them:

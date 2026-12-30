@@ -94,7 +94,8 @@ with a publish dry run
    marker, which `contrib/publish.sh` refuses. The script also copies
    the native workflow's `payjoin-native` artifact of the same run, the
    libraries the release attaches, into `prebuilt/<target>/` for every
-   target but `universal2-apple-darwin`. Both the publish dry run and
+   target but `universal2-apple-darwin` and `i686-linux-android`, which
+   the hook does not map. Both the publish dry run and
    publication use the staged package. For local checks, with the
    libraries built under the
    [native build contract](../../contrib/native/README.md) in

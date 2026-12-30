@@ -1,0 +1,86 @@
+name: Build and Test React Native
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - payjoin-ffi/**
+      # The jobs run inside the flake's dev shell, so changes to the flake
+      # change this workflow's environment.
+      - flake.nix
+      - flake.lock
+
+permissions:
+  contents: read
+
+jobs:
+  # Pull requests run only the Linux build, which covers Android. The iOS
+  # build and the package run on bindings releases and the daily run.
+  build-react-native-android:
+    name: "Build react-native (android)"
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # unneeded: no git auth beyond checkout
+      - name: "Use cache"
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Set up nix
+        uses: $/.github/actions/setup-nix
+      - name: "Build and typecheck"
+        run: nix develop .#react-native -c ./payjoin-ffi/react-native/contrib/test.sh
+
+  build-react-native-macos:
+    name: "Build react-native (ios and android)"
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    # Builds ubrn, four Android ABIs and two iOS targets from source.
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # unneeded: no git auth beyond checkout
+      - name: "Use cache"
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Set up nix
+        uses: $/.github/actions/setup-nix
+      - name: "Build and typecheck"
+        run: nix develop .#react-native -c ./payjoin-ffi/react-native/contrib/test.sh
+
+  # The package ships the native workflow's libraries, so it is packed
+  # only where that workflow ran, on macOS for the xcframework.
+  pack-npm:
+    name: "Pack npm package"
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # unneeded: no git auth beyond checkout
+      - name: Set up nix
+        uses: $/.github/actions/setup-nix
+      - name: Download the native libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: payjoin-native
+          path: ${{ runner.temp }}/native
+      - name: Download the static libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: payjoin-native-static
+          path: ${{ runner.temp }}/native-static
+      - name: Build and pack
+        run: nix develop .#react-native -c ./payjoin-ffi/react-native/contrib/pack.sh "$RUNNER_TEMP/native" "$RUNNER_TEMP/native-static"
+      - name: Upload npm package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payjoin-react-native-npm-package
+          path: payjoin-ffi/react-native/artifacts/*.tgz
+          if-no-files-found: error

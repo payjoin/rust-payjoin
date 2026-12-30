@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 # Build the payjoin-ffi native library for one target triple under the
-# native build contract and copy it to $2/<triple>/.
+# native build contract and copy it to $2/<triple>/. With --static, build
+# the static library of an iOS target instead.
 set -euo pipefail
 
 target=$1
 out_dir=$(realpath -m "$2")
+static=false
+case ${3:-} in
+    "") ;;
+    --static) static=true ;;
+    *)
+        echo "usage: build.sh <triple> <out-dir> [--static]" >&2
+        exit 1
+        ;;
+esac
+if $static && [[ $target != aarch64-apple-ios && $target != aarch64-apple-ios-sim ]]; then
+    echo "no static library for target: $target" >&2
+    exit 1
+fi
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 target_dir=$(realpath -m "${CARGO_TARGET_DIR:-$repo/target}")
 target_env=${target//-/_}
@@ -106,7 +120,13 @@ case $target in
         export "CARGO_TARGET_${target_env^^}_LINKER=$repo/contrib/native/apple-cc.sh"
         export "CC_$target_env=$repo/contrib/native/apple-cc.sh"
         export "AR_$target_env=$(command -v zig) ar"
-        rustflags+=("-Clink-arg=-Wl,-install_name,@rpath/$lib")
+        if $static; then
+            lib=libpayjoin_ffi.a
+            # Nothing is linked: the app's linker takes the objects.
+            cargo=(cargo rustc --crate-type staticlib)
+        else
+            rustflags+=("-Clink-arg=-Wl,-install_name,@rpath/$lib")
+        fi
         ;;
     *)
         echo "unsupported target: $target" >&2

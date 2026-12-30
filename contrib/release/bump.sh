@@ -63,6 +63,9 @@ fragments() { # <changelog>
 # given. Blank lines within items stay intact when the section is folded.
 write_section() { # <changelog> <heading> [line]
     local changelog="$1" heading="$2" line="${3:-}" dir start end last tmp body
+    # A new binding's changelog starts out missing; its first section
+    # creates it.
+    [ -e "$changelog" ] || : >"$changelog"
     dir="$(dirname "$changelog")/changelog.d"
     tmp="$(mktemp -d -p "$WORK")"
     start="$(grep -n -m1 -xF -e "$heading" "$changelog" | cut -d: -f1 || true)"
@@ -95,7 +98,7 @@ write_section() { # <changelog> <heading> [line]
             start="$(grep -n -m1 '^## ' "$changelog" | cut -d: -f1 || true)"
             if [ -n "$start" ]; then
                 head -n "$((start - 1))" "$changelog"
-            else
+            elif [ -s "$changelog" ]; then
                 cat "$changelog"
                 echo
             fi
@@ -154,11 +157,15 @@ bump_bindings() { # <old> <new>
     echo "  $f: version -> $new_py"
 
     # The root entry of package.json and, in the lock, of packages[""].
-    for f in payjoin-ffi/javascript/package.json payjoin-ffi/javascript/package-lock.json; do
-        sed -i "/^ *\"name\": \"payjoin\",$/{n;s/^\( *\"version\": \"\)$old\"/\1$new\"/}" "$f"
-        [ "$(jq -r '[.version, .packages[""].version // .version] | unique | join(" ")' "$f")" = "$new" ] ||
-            die "could not set version in $f"
-        echo "  $f: version -> $new"
+    local dir name
+    for dir in javascript=payjoin react-native=payjoin-rn; do
+        name=${dir#*=}
+        for f in "payjoin-ffi/${dir%%=*}/package.json" "payjoin-ffi/${dir%%=*}/package-lock.json"; do
+            sed -i "/^ *\"name\": \"$name\",$/{n;s/^\( *\"version\": \"\)$old\"/\1$new\"/}" "$f"
+            [ "$(jq -r '[.version, .packages[""].version // .version] | unique | join(" ")' "$f")" = "$new" ] ||
+                die "could not set version in $f"
+            echo "  $f: version -> $new"
+        done
     done
 
     f=payjoin-ffi/dart/pubspec.yaml
@@ -209,7 +216,7 @@ trap 'rm -rf "$WORK"' EXIT
 # bump deletes them, so an uncommitted one would be lost from the tree
 # while its text ships in the release.
 changelog="$crate/CHANGELOG.md"
-LANGUAGE_CHANGELOGS=(payjoin-ffi/python/CHANGELOG.md payjoin-ffi/javascript/CHANGELOG.md payjoin-ffi/dart/CHANGELOG.md)
+LANGUAGE_CHANGELOGS=(payjoin-ffi/python/CHANGELOG.md payjoin-ffi/javascript/CHANGELOG.md payjoin-ffi/dart/CHANGELOG.md payjoin-ffi/react-native/CHANGELOG.md)
 mapfile -t dirs < <(changelog_dirs "$crate")
 untracked="$(git ls-files --others -- "${dirs[@]}")"
 [ -z "$untracked" ] || die "commit or remove the untracked files first: $untracked"

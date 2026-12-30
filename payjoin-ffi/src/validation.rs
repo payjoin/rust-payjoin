@@ -95,34 +95,12 @@ pub(crate) fn validate_weight_units(weight_units: u64) -> Result<Weight, FfiVali
     Ok(Weight::from_wu(weight_units))
 }
 
-pub(crate) fn validate_fee_rate_sat_per_vb(value: u64) -> Result<FeeRate, FfiValidationError> {
-    let fee_rate = FeeRate::from_sat_per_vb(value).ok_or_else(|| {
-        FfiValidationError::FeeRateOutOfRange { value, unit: "sat/vB".to_string() }
-    })?;
-    if fee_rate.checked_mul_by_weight(Weight::MAX_BLOCK).is_none() {
-        return Err(FfiValidationError::FeeRateOutOfRange { value, unit: "sat/vB".to_string() });
-    }
-    Ok(fee_rate)
-}
-
 pub(crate) fn validate_fee_rate_sat_per_kwu(value: u64) -> Result<FeeRate, FfiValidationError> {
     let fee_rate = FeeRate::from_sat_per_kwu(value);
     if fee_rate.checked_mul_by_weight(Weight::MAX_BLOCK).is_none() {
         return Err(FfiValidationError::FeeRateOutOfRange { value, unit: "sat/kwu".to_string() });
     }
     Ok(fee_rate)
-}
-
-pub(crate) fn validate_fee_rate_sat_per_vb_opt(
-    value: Option<u64>,
-) -> Result<Option<FeeRate>, FfiValidationError> {
-    value.map(validate_fee_rate_sat_per_vb).transpose()
-}
-
-pub(crate) fn validate_fee_rate_sat_per_kwu_opt(
-    value: Option<u64>,
-) -> Result<Option<FeeRate>, FfiValidationError> {
-    value.map(validate_fee_rate_sat_per_kwu).transpose()
 }
 
 pub(crate) fn validate_expiration_secs(seconds: u64) -> Result<Duration, FfiValidationError> {

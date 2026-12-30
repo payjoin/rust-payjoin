@@ -36,7 +36,7 @@ use payjoin::bitcoin::{Address, Amount, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_sender_event_log, CanBroadcast, InitializedTransitionOutcome, IsInputOwned,
+    replay_sender_event_log, CanBroadcast, FeeRate, InitializedTransitionOutcome, IsInputOwned,
     IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister, JsonSenderSessionPersister,
     OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt, ReceiveSession,
     ReceiverBuilder, SendSession, SenderBuilder,
@@ -107,7 +107,7 @@ enum Build {
 /// rare, so most mutated scenarios still reach the end of the protocol.
 struct Scenario {
     build: Build,
-    sender_min_fee_rate: u64,
+    sender_min_fee_rate: FeeRate,
     disable_output_substitution: bool,
     receiver_polls_early: bool,
     sender_polls_early: bool,
@@ -118,8 +118,8 @@ struct Scenario {
     inputs_owned: bool,
     inputs_seen: bool,
     outputs_not_mine: bool,
-    receiver_min_fee_rate: Option<u64>,
-    receiver_max_fee_rate: Option<u64>,
+    receiver_min_fee_rate: Option<FeeRate>,
+    receiver_max_fee_rate: Option<FeeRate>,
     faults: [Option<u16>; 4],
 }
 
@@ -127,13 +127,9 @@ fn flag(u: &mut Unstructured<'_>) -> bool { u.arbitrary().unwrap_or(false) }
 
 fn rarely(u: &mut Unstructured<'_>) -> bool { u.arbitrary::<u8>().unwrap_or(0) >= RARE_FROM }
 
-// The bindings take fee rates as plain integers, not `FeeRate`: sat/kwu for
-// the sender builders and sat/vb for `apply_fee_range`. The core roundtrip
-// uses `FeeRate` because it calls the Rust API directly; here u64 is what the
-// FFI surface accepts, so the scenario generates it directly.
-fn fee_rate(u: &mut Unstructured<'_>) -> u64 { u.int_in_range(0..=MAX_FEE_RATE).unwrap_or(0) }
-
-fn optional_fee_rate(u: &mut Unstructured<'_>) -> Option<u64> { rarely(u).then(|| fee_rate(u)) }
+fn optional_fee_rate(u: &mut Unstructured<'_>) -> Option<FeeRate> {
+    rarely(u).then(|| FeeRate { sat_per_kwu: u.int_in_range(0..=MAX_FEE_RATE).unwrap_or(0) })
+}
 
 fn fault(u: &mut Unstructured<'_>) -> Option<u16> {
     let byte = u.arbitrary::<u8>().unwrap_or(0);
@@ -154,7 +150,7 @@ impl Scenario {
         };
         Self {
             build,
-            sender_min_fee_rate: optional_fee_rate(&mut u).unwrap_or(0),
+            sender_min_fee_rate: optional_fee_rate(&mut u).unwrap_or(FeeRate { sat_per_kwu: 0 }),
             disable_output_substitution: flag(&mut u),
             receiver_polls_early: flag(&mut u),
             sender_polls_early: flag(&mut u),

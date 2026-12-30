@@ -73,6 +73,28 @@ OHTTP_KEYS = bytes.fromhex(
 )
 
 
+class TestFeeRate(unittest.TestCase):
+    def test_fractional_rates(self):
+        ceil = payjoin.fee_rate_from_sat_per_vb_ceil
+        floor = payjoin.fee_rate_from_sat_per_vb_floor
+        self.assertEqual(ceil(0.1), payjoin.fee_rate_from_sat_per_kwu(25))
+        self.assertEqual(floor(0.1), payjoin.fee_rate_from_sat_per_kwu(25))
+        self.assertEqual(ceil(0.101), payjoin.fee_rate_from_sat_per_kwu(26))
+        self.assertEqual(floor(0.101), payjoin.fee_rate_from_sat_per_kwu(25))
+        with self.assertRaises(payjoin.FfiValidationError.FeeRateInvalid):
+            ceil(-1.0)
+
+    def test_session_fee_cap(self):
+        builder = payjoin.ReceiverBuilder(
+            "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+            "https://example.com",
+            payjoin.OhttpKeys.decode(OHTTP_KEYS),
+        )
+        builder.with_max_fee_rate(payjoin.fee_rate_from_sat_per_vb_floor(0.0))
+        with self.assertRaises(payjoin.FfiValidationError.FeeRateOutOfRange):
+            builder.with_max_fee_rate(payjoin.FeeRate(sat_per_kwu=2**64 - 1))
+
+
 class TestPostQuantum(unittest.TestCase):
     def receiver_builder(self) -> payjoin.ReceiverBuilder:
         return payjoin.ReceiverBuilder(
@@ -135,7 +157,9 @@ class TestSenderPersistence(unittest.TestCase):
         persister = InMemorySenderPersister()
         psbt = payjoin.original_psbt()
         with_reply_key = (
-            payjoin.SenderBuilder(psbt, uri).build_recommended(1000).save(persister)
+            payjoin.SenderBuilder(psbt, uri)
+            .build_recommended(payjoin.fee_rate_from_sat_per_kwu(1000))
+            .save(persister)
         )
 
 
@@ -190,7 +214,7 @@ class TestSenderAsyncPersistence(unittest.TestCase):
             psbt = payjoin.original_psbt()
             with_reply_key = await (
                 payjoin.SenderBuilder(psbt, uri)
-                .build_recommended(1000)
+                .build_recommended(payjoin.fee_rate_from_sat_per_kwu(1000))
                 .save_async(persister)
             )
 
@@ -270,7 +294,9 @@ class TestSenderCancel(unittest.TestCase):
         persister = InMemorySenderPersister()
         psbt = payjoin.original_psbt()
         with_reply_key = (
-            payjoin.SenderBuilder(psbt, uri).build_recommended(1000).save(persister)
+            payjoin.SenderBuilder(psbt, uri)
+            .build_recommended(payjoin.fee_rate_from_sat_per_kwu(1000))
+            .save(persister)
         )
         cancel_transition = with_reply_key.cancel()
         pending_fallback = cancel_transition.save(persister)
@@ -309,7 +335,7 @@ class TestSenderCancelAsync(unittest.TestCase):
             psbt = payjoin.original_psbt()
             with_reply_key = await (
                 payjoin.SenderBuilder(psbt, uri)
-                .build_recommended(1000)
+                .build_recommended(payjoin.fee_rate_from_sat_per_kwu(1000))
                 .save_async(persister)
             )
             cancel_transition = with_reply_key.cancel()

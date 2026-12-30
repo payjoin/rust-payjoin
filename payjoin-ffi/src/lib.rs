@@ -1,6 +1,7 @@
 #![crate_name = "payjoin_ffi"]
 
 pub mod error;
+pub mod fee_rate;
 pub mod ohttp;
 pub mod output_substitution;
 pub mod receive;
@@ -13,6 +14,7 @@ mod validation;
 
 pub use payjoin::persist::InMemoryPersister;
 
+pub use crate::fee_rate::*;
 pub use crate::ohttp::*;
 pub use crate::output_substitution::*;
 pub use crate::receive::*;

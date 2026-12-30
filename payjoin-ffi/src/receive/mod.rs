@@ -7,17 +7,15 @@ pub use error::{
     ReceiverCreateRequestError, ReceiverError, SessionError, TransactionParseError,
 };
 use payjoin::bitcoin::psbt::Psbt;
-use payjoin::bitcoin::FeeRate;
 use payjoin::persist::{MaybeFatalTransition, NextStateTransition};
 
 use crate::error::ForeignError;
 pub use crate::error::{FfiValidationError, ImplementationError, SerdeJsonError};
+use crate::fee_rate::FeeRate;
 use crate::ohttp::OhttpKeys;
 use crate::receive::error::{ReceiverPersistedError, ReceiverReplayError};
-use crate::uri::error::FeeRateError;
 use crate::validation::{
-    validate_amount_sat, validate_expiration_secs, validate_fee_rate_sat_per_kwu_opt,
-    validate_fee_rate_sat_per_vb_opt, validate_optional_script, validate_script_bytes,
+    validate_amount_sat, validate_expiration_secs, validate_optional_script, validate_script_bytes,
     validate_script_vec, validate_weight_units, validate_witness_stack,
 };
 use crate::{ClientResponse, OutputSubstitution, Request};
@@ -711,10 +709,9 @@ impl ReceiverBuilder {
     /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
     pub fn with_max_fee_rate(
         &self,
-        max_effective_fee_rate_sat_per_vb: u64,
-    ) -> Result<Self, FeeRateError> {
-        let fee_rate = FeeRate::from_sat_per_vb(max_effective_fee_rate_sat_per_vb)
-            .ok_or_else(|| FeeRateError::overflow(max_effective_fee_rate_sat_per_vb))?;
+        max_effective_fee_rate: FeeRate,
+    ) -> Result<Self, FfiValidationError> {
+        let fee_rate = max_effective_fee_rate.into_core()?;
         Ok(Self(self.0.clone().with_max_fee_rate(fee_rate)))
     }
 
@@ -1028,10 +1025,10 @@ impl UncheckedOriginalPayload {
     /// payjoin's privacy model.
     pub fn check_broadcast_suitability(
         &self,
-        min_fee_rate_sat_per_kwu: Option<u64>,
+        min_fee_rate: Option<FeeRate>,
         can_broadcast: Arc<dyn CanBroadcast>,
     ) -> Result<UncheckedOriginalPayloadTransition, FfiValidationError> {
-        let min_fee_rate = validate_fee_rate_sat_per_kwu_opt(min_fee_rate_sat_per_kwu)?;
+        let min_fee_rate = min_fee_rate.map(FeeRate::into_core).transpose()?;
         Ok(UncheckedOriginalPayloadTransition(Arc::new(RwLock::new(Some(
             self.0.clone().check_broadcast_suitability(min_fee_rate, |transaction| {
                 can_broadcast
@@ -1072,10 +1069,10 @@ impl UncheckedOriginalPayload {
     /// yields a [`MaybeInputsOwned`] to continue validation.
     pub fn apply_broadcast_suitability(
         &self,
-        min_fee_rate_sat_per_kwu: Option<u64>,
+        min_fee_rate: Option<FeeRate>,
         is_broadcast_suitable: bool,
     ) -> Result<UncheckedOriginalPayloadTransition, FfiValidationError> {
-        let min_fee_rate = validate_fee_rate_sat_per_kwu_opt(min_fee_rate_sat_per_kwu)?;
+        let min_fee_rate = min_fee_rate.map(FeeRate::into_core).transpose()?;
         Ok(UncheckedOriginalPayloadTransition(Arc::new(RwLock::new(Some(
             self.0.clone().apply_broadcast_suitability(min_fee_rate, is_broadcast_suitable),
         )))))
@@ -1767,23 +1764,20 @@ impl WantsFeeRange {
     /// of zero indicates that the receiver is not willing to pay any additional
     /// fees. Errors if the final effective fee rate exceeds `max_effective_fee_rate`.
     ///
-    /// If not provided, `min_fee_rate_sat_per_vb` and `max_effective_fee_rate_sat_per_vb` default to the
-    /// minimum possible relay fee.
+    /// An omitted minimum defaults to the broadcast minimum. An omitted maximum
+    /// uses the session limit set by [`ReceiverBuilder::with_max_fee_rate`].
     ///
     /// The minimum effective fee limit is the highest of the minimum limit set by the sender in
-    /// the original proposal parameters and the limit passed in the `min_fee_rate_sat_per_vb` parameter.
+    /// the original proposal parameters and the limit passed in the `min_fee_rate` parameter.
     pub fn apply_fee_range(
         &self,
-        min_fee_rate_sat_per_vb: Option<u64>,
-        max_effective_fee_rate_sat_per_vb: Option<u64>,
+        min_fee_rate: Option<FeeRate>,
+        max_effective_fee_rate: Option<FeeRate>,
     ) -> Result<WantsFeeRangeTransition, FfiValidationError> {
-        let min_fee_rate_sat_per_vb = validate_fee_rate_sat_per_vb_opt(min_fee_rate_sat_per_vb)?;
-        let max_effective_fee_rate_sat_per_vb =
-            validate_fee_rate_sat_per_vb_opt(max_effective_fee_rate_sat_per_vb)?;
+        let min_fee_rate = min_fee_rate.map(FeeRate::into_core).transpose()?;
+        let max_effective_fee_rate = max_effective_fee_rate.map(FeeRate::into_core).transpose()?;
         Ok(WantsFeeRangeTransition(Arc::new(RwLock::new(Some(
-            self.0
-                .clone()
-                .apply_fee_range(min_fee_rate_sat_per_vb, max_effective_fee_rate_sat_per_vb),
+            self.0.clone().apply_fee_range(min_fee_rate, max_effective_fee_rate),
         )))))
     }
 }

@@ -20,6 +20,26 @@ packages with one signed payjoin-ffi tag.
 | C#         | linux, macOS, windows | [payjoin-ffi/csharp](csharp)         | [nuget](https://www.nuget.org/packages/Payjoin) |
 | Kotlin     | linux, macOS          | [payjoin-ffi/kotlin](kotlin)         | (not published)                                 |
 
+## Fee rates
+
+Sender and receiver methods take the same `FeeRate` record. Choose the helper
+that matches your wallet's units. For example, in Python:
+
+```python
+minimum = payjoin.fee_rate_from_sat_per_vb_ceil(0.1)
+assert minimum == payjoin.fee_rate_from_sat_per_kwu(25)
+
+unchecked.check_broadcast_suitability(minimum, can_broadcast)
+# Later, after choosing inputs and outputs, keep the session's fee cap.
+wants_fee_range.apply_fee_range(minimum, None)
+```
+
+The smallest step is 1 sat/kwu (0.004 sat/vB), so the sat/vB helpers name the
+direction they round in. Use `fee_rate_from_sat_per_vb_ceil` for a minimum and
+`fee_rate_from_sat_per_vb_floor` for a cap. For example, 0.101 sat/vB becomes
+26 sat/kwu with the first and 25 sat/kwu with the second. Both raise an error
+if the rate is negative, not finite or too large.
+
 ## Minimum Supported Rust Version (MSRV)
 
 This library should compile with any combination of features with Rust 1.85.0.

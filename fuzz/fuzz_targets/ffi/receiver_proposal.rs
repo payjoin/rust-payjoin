@@ -43,7 +43,7 @@ const MAX_RAW_SCRIPT: usize = 40;
 const MAX_OUTPUT_SAT: u64 = 100_000_000;
 /// The sender's minfeerate is capped at parse time at this many sat/kwu.
 const MAX_SENDER_FEE_RATE_SAT_PER_KWU: u64 = 6_250_000;
-const MAX_FEE_RATE_SAT_PER_VB: u64 = 500;
+const MAX_FEE_RATE_SAT_PER_KWU: u64 = 125_000;
 
 /// The seed's sender and receiver scripts, then one of each common type.
 const SCRIPTS: [&str; 7] = [
@@ -957,15 +957,13 @@ fn check_committed_inputs(
 // Stage 3: fee range
 // ---------------------------------------------------------------------------
 
-/// Roughly the largest sat/vB the FFI accepts. Validity is decided by
+/// Roughly the largest sat/kwu the FFI accepts. Validity is decided by
 /// `ffi_valid_fee_rate`, so this only has to land near the edge.
-const FEE_RATE_EDGE_SAT_PER_VB: u64 = (u64::MAX - 999) / 4_000_000 / 250;
+const FEE_RATE_EDGE_SAT_PER_KWU: u64 = (u64::MAX - 999) / 4_000_000;
 
 /// The FFI accepts a rate whose fee for a full block fits a u64.
-fn ffi_valid_fee_rate(sat_per_vb: u64) -> bool {
-    FeeRate::from_sat_per_vb(sat_per_vb)
-        .and_then(|rate| rate.checked_mul_by_weight(Weight::MAX_BLOCK))
-        .is_some()
+fn ffi_valid_fee_rate(sat_per_kwu: u64) -> bool {
+    FeeRate::from_sat_per_kwu(sat_per_kwu).checked_mul_by_weight(Weight::MAX_BLOCK).is_some()
 }
 
 /// A typical rate, or rarely one at the FFI's limit or past it, where the
@@ -975,9 +973,9 @@ fn fee_rate_arg(u: &mut Unstructured) -> arbitrary::Result<Option<u64>> {
         0 => None,
         _ if rare(u)? => Some(match u.int_in_range(0..=2u8)? {
             0 => u.arbitrary()?,
-            _ => FEE_RATE_EDGE_SAT_PER_VB - 2 + u.int_in_range(0..=4)?,
+            _ => FEE_RATE_EDGE_SAT_PER_KWU - 2 + u.int_in_range(0..=4)?,
         }),
-        _ => Some(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_VB)?),
+        _ => Some(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_KWU)?),
     })
 }
 
@@ -989,8 +987,8 @@ fn check_fee_range(
     inputs: &Psbt,
     inputs_event: &Value,
     change_vout: usize,
-    min_vb: Option<u64>,
-    max_vb: Option<u64>,
+    min_kwu: Option<u64>,
+    max_kwu: Option<u64>,
     outcome: &Outcome,
 ) {
     let input_weight: Weight = inputs_event["receiver_inputs"]
@@ -1001,11 +999,11 @@ fn check_fee_range(
         .sum();
     let output_weight: Weight = inputs.unsigned_tx.output.iter().map(TxOut::weight).sum();
     let output_weight = output_weight.checked_sub(original.output_weight()).unwrap_or(Weight::ZERO);
-    let min_rate = min_vb
-        .and_then(FeeRate::from_sat_per_vb)
+    let min_rate = min_kwu
+        .map(FeeRate::from_sat_per_kwu)
         .unwrap_or(FeeRate::BROADCAST_MIN)
         .max(original.min_fee_rate);
-    let max_rate = max_vb.and_then(FeeRate::from_sat_per_vb).unwrap_or(original.max_fee_rate);
+    let max_rate = max_kwu.map(FeeRate::from_sat_per_kwu).unwrap_or(original.max_fee_rate);
     // Weights and rates are each bounded by the FFI, but heavy inputs at a
     // high rate still overflow; the core must refuse those rather than wrap.
     // The sender's share comes off before the output fee is added, as in the
@@ -1239,20 +1237,27 @@ fn run(u: &mut Unstructured) -> arbitrary::Result<usize> {
 
     // Stage 3: fee range. The same range on the replayed state must persist
     // the same proposal.
-    let min_vb = fee_rate_arg(u)?;
-    let max_vb = match u.int_in_range(0..=2u8)? {
+    let min_kwu = fee_rate_arg(u)?;
+    let max_kwu = match u.int_in_range(0..=2u8)? {
         0 => None,
-        1 => Some(min_vb.unwrap_or(1).saturating_add(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_VB)?)),
+        1 => Some(
+            min_kwu
+                .unwrap_or(FeeRate::BROADCAST_MIN.to_sat_per_kwu())
+                .saturating_add(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_KWU)?),
+        ),
         _ => fee_rate_arg(u)?,
     };
-    let result = state.apply_fee_range(min_vb, max_vb);
-    let rates_valid = [min_vb, max_vb].into_iter().flatten().all(ffi_valid_fee_rate);
+    let as_record = |sat_per_kwu| payjoin_ffi::FeeRate { sat_per_kwu };
+    let min_rate = min_kwu.map(as_record);
+    let max_rate = max_kwu.map(as_record);
+    let result = state.apply_fee_range(min_rate, max_rate);
+    let rates_valid = [min_kwu, max_kwu].into_iter().flatten().all(ffi_valid_fee_rate);
     assert_eq!(result.is_ok(), rates_valid, "apply_fee_range misjudged its fee rates");
     let Ok(transition) = result else { return Ok(2) };
     let (next, outcome) = save!(&Store::draw(&log, u)?, transition);
-    check_fee_range(&original, &inputs, &inputs_event, change_vout, min_vb, max_vb, &outcome);
+    check_fee_range(&original, &inputs, &inputs_event, change_vout, min_kwu, max_kwu, &outcome);
     let replayed = replayed!(&log, WantsFeeRange)
-        .apply_fee_range(min_vb, max_vb)
+        .apply_fee_range(min_rate, max_rate)
         .expect("validated once already");
     let (_, replayed_outcome) = save!(&Store::draw(&log, u)?, replayed);
     assert_eq!(outcome, replayed_outcome, "the replayed session applied the fee range differently");

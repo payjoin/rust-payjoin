@@ -19,10 +19,11 @@ pub struct OhttpKeys(payjoin::OhttpKeys);
 
 #[uniffi::export]
 impl OhttpKeys {
-    /// Decode an OHTTP KeyConfig
+    /// Decode an OHTTP KeyConfig, or the first secp256k1 one that decodes in a list of them
     ///
-    /// The configuration's KEM must be DHKEM(secp256k1, HKDF-SHA256), the only one payjoin
-    /// encodes these keys for.
+    /// `bytes` is either an `application/ohttp-keys` list (RFC 9458 section 3.2) or a single
+    /// configuration without a length prefix. The configuration's KEM must be
+    /// DHKEM(secp256k1, HKDF-SHA256), the only one payjoin encodes these keys for.
     #[uniffi::constructor]
     pub fn decode(bytes: Vec<u8>) -> Result<Self, OhttpError> {
         payjoin::OhttpKeys::decode(bytes.as_slice()).map(Into::into).map_err(Into::into)

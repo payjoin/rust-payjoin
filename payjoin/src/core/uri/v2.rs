@@ -11,19 +11,22 @@ use crate::ohttp::OhttpKeys;
 use crate::time::{ParseTimeError, Time};
 use crate::uri::ShortId;
 
+/// Decode a parameter's value, which must be the one encoding of its bytes: the fewest
+/// characters that hold them, with the leftover bits of the last character set to zero.
+fn decode_param(param: &str, hrp: &str) -> Option<Vec<u8>> {
+    let hrp = Hrp::parse(hrp).expect("parsing a valid HRP constant should never fail");
+    let (decoded_hrp, bytes) = crate::bech32::nochecksum::decode(param).ok()?;
+    (decoded_hrp == hrp && crate::bech32::nochecksum::is_canonical(param, hrp, &bytes))
+        .then_some(bytes)
+}
+
 /// Retrieve the receiver's public key from the URL fragment
 fn receiver_pubkey(url: &Url) -> Result<HpkePublicKey, ParseReceiverPubkeyParamError> {
-    let value = get_param(url, "RK1")
+    let value = get_param(url, "RK")
         .map_err(ParseReceiverPubkeyParamError::InvalidFragment)?
         .ok_or(ParseReceiverPubkeyParamError::MissingPubkey)?;
 
-    let (hrp, bytes) = crate::bech32::nochecksum::decode(value)
-        .map_err(|_| ParseReceiverPubkeyParamError::InvalidFormat)?;
-
-    let rk_hrp: Hrp = Hrp::parse("RK").expect("parsing a valid HRP constant should never fail");
-    if hrp != rk_hrp {
-        return Err(ParseReceiverPubkeyParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "RK").ok_or(ParseReceiverPubkeyParamError::InvalidFormat)?;
 
     HpkePublicKey::from_compressed_bytes(&bytes[..])
         .map_err(ParseReceiverPubkeyParamError::InvalidPubkey)
@@ -41,17 +44,11 @@ fn set_receiver_pubkey(url: &mut Url, pubkey: &HpkePublicKey) {
 
 /// Retrieve the ohttp parameter from the URL fragment
 fn ohttp(url: &Url) -> Result<OhttpKeys, ParseOhttpKeysParamError> {
-    let value = get_param(url, "OH1")
+    let value = get_param(url, "OH")
         .map_err(ParseOhttpKeysParamError::InvalidFragment)?
         .ok_or(ParseOhttpKeysParamError::MissingOhttpKeys)?;
 
-    let (hrp, bytes) = crate::bech32::nochecksum::decode(value)
-        .map_err(|_| ParseOhttpKeysParamError::InvalidFormat)?;
-
-    let oh_hrp: Hrp = Hrp::parse("OH").expect("parsing a valid HRP constant should never fail");
-    if hrp != oh_hrp {
-        return Err(ParseOhttpKeysParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "OH").ok_or(ParseOhttpKeysParamError::InvalidFormat)?;
 
     OhttpKeys::try_from(&bytes[..]).map_err(ParseOhttpKeysParamError::InvalidOhttpKeys)
 }
@@ -61,17 +58,11 @@ fn set_ohttp(url: &mut Url, ohttp: &OhttpKeys) { set_param(url, &ohttp.to_string
 
 /// Retrieve the EX parameter from the URL fragment
 fn expiration(url: &Url) -> Result<Time, ParseExpParamError> {
-    let value = get_param(url, "EX1")
+    let value = get_param(url, "EX")
         .map_err(ParseExpParamError::InvalidFragment)?
         .ok_or(ParseExpParamError::MissingExp)?;
 
-    let (hrp, bytes) =
-        crate::bech32::nochecksum::decode(value).map_err(|_| ParseExpParamError::InvalidFormat)?;
-
-    let ex_hrp: Hrp = Hrp::parse("EX").expect("parsing a valid HRP constant should never fail");
-    if hrp != ex_hrp {
-        return Err(ParseExpParamError::InvalidFormat);
-    }
+    let bytes = decode_param(value, "EX").ok_or(ParseExpParamError::InvalidFormat)?;
 
     Time::from_bytes(&bytes).map_err(ParseExpParamError::InvalidExp)
 }
@@ -123,19 +114,23 @@ impl PjParam {
         };
 
         if let Some(fragment) = url.fragment() {
+            // A fragment without all three parameters makes this a BIP 78 endpoint, so its other
+            // contents are not ours to check.
+            if !has_mailbox_keys(fragment) {
+                return Err(PjParseError::NotV2);
+            }
+
             if fragment.chars().any(|c| c.is_lowercase()) {
                 return Err(PjParseError::LowercaseFragment);
             }
 
-            if !fragment.contains("RK1") || !fragment.contains("OH1") || !fragment.contains("EX1") {
-                return Err(PjParseError::NotV2);
-            }
+            parse_fragment(fragment).map_err(PjParseError::InvalidFragment)?;
         }
 
         let rk = receiver_pubkey(&url).map_err(PjParseError::InvalidReceiverPubkey)?;
         let oh = ohttp(&url).map_err(PjParseError::InvalidOhttpKeys)?;
         let ex = expiration(&url).map_err(PjParseError::InvalidExp)?;
-        let pq = get_param(&url, "PQ1").ok().flatten().map(str::to_owned);
+        let pq = get_param(&url, "PQ").ok().flatten().map(str::to_owned);
 
         Ok(Self { pq, ..Self::new(url, id, ex, oh, rk) })
     }
@@ -172,7 +167,8 @@ const PQ_FLAG: &str = "PQ1";
 #[derive(Debug)]
 pub(crate) enum ParseFragmentError {
     InvalidChar(char),
-    AmbiguousDelimiter,
+    MissingSeparator(String),
+    RepeatedKey(String),
 }
 
 impl std::error::Error for ParseFragmentError {
@@ -184,61 +180,62 @@ impl std::fmt::Display for ParseFragmentError {
         use ParseFragmentError::*;
 
         match &self {
-            InvalidChar(c) => write!(f, "invalid character: {c} (must be uppercase)"),
-            AmbiguousDelimiter => write!(f, "ambiguous fragment delimiter (both + and - found)"),
+            InvalidChar(c) => write!(f, "invalid character: {c}"),
+            MissingSeparator(param) => write!(f, "parameter {param:?} has no key and separator"),
+            RepeatedKey(key) => write!(f, "parameter {key} appears more than once"),
         }
     }
 }
 
-fn check_fragment_delimiter(fragment: &str) -> Result<char, ParseFragmentError> {
-    // For backwards compatibility, also accept `+` as a
-    // fragment parameter delimiter. This was previously
-    // specified, but may be interpreted as ` ` by some
-    // URI parsing libraries. Therefore if `-` is missing,
-    // assume the URI was generated following the older
-    // version of the spec.
+/// The bech32 character set in uppercase.
+const BECH32_UPPERCASE_CHARSET: &str = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
 
-    let has_dash = fragment.contains('-');
-    let has_plus = fragment.contains('+');
+/// Split a fragment into its parameters, keyed by HRP.
+///
+/// Every parameter, including one this crate does not implement, must be a key of uppercase
+/// letters and digits other than `1`, then the `1` separator, then a value in the uppercase
+/// bech32 character set, and no key may appear twice.
+fn parse_fragment(fragment: &str) -> Result<BTreeMap<&str, &str>, ParseFragmentError> {
+    use ParseFragmentError::*;
 
-    // Even though fragment is a &str, it should be ascii so bytes() correspond
-    // to chars(), except that it's easier to check that they are in range
-    for c in fragment.bytes() {
-        // These character ranges are more permissive than uppercase bech32, but
-        // also more restrictive than bech32 in general since lowercase is not
-        // allowed
-        if !(b'0'..b'9' + 1).contains(&c)
-            && !(b'A'..b'Z' + 1).contains(&c)
-            && c != b'-'
-            && c != b'+'
-        {
-            return Err(ParseFragmentError::InvalidChar(c.into()));
+    let mut params = BTreeMap::new();
+    if fragment.is_empty() {
+        return Ok(params);
+    }
+    // The spec says these MUST be ordered lexicographically.
+    // However, this was a late spec change, and only matters
+    // for privacy reasons (fingerprinting implementations).
+    // To maintain compatibility, we don't care about the order
+    // of the parameters.
+    for param in fragment.split('-') {
+        let (key, value) = match param.split_once('1') {
+            Some((key, value)) if !key.is_empty() => (key, value),
+            _ => return Err(MissingSeparator(param.to_owned())),
+        };
+        if let Some(c) = key.chars().find(|c| !c.is_ascii_uppercase() && !c.is_ascii_digit()) {
+            return Err(InvalidChar(c));
+        }
+        if let Some(c) = value.chars().find(|c| !BECH32_UPPERCASE_CHARSET.contains(*c)) {
+            return Err(InvalidChar(c));
+        }
+        if params.insert(key, param).is_some() {
+            return Err(RepeatedKey(key.to_owned()));
         }
     }
-
-    match (has_dash, has_plus) {
-        (true, true) => Err(ParseFragmentError::AmbiguousDelimiter),
-        (false, true) => Ok('+'),
-        _ => Ok('-'),
-    }
+    Ok(params)
 }
 
-fn get_param<'a>(url: &'a Url, prefix: &str) -> Result<Option<&'a str>, ParseFragmentError> {
-    if let Some(fragment) = url.fragment() {
-        let delim = check_fragment_delimiter(fragment)?;
+/// Whether a fragment has the `EX`, `OH` and `RK` keys of a mailbox endpoint, however
+/// malformed it is otherwise.
+fn has_mailbox_keys(fragment: &str) -> bool {
+    let keys: Vec<&str> =
+        fragment.split('-').filter_map(|param| param.split_once('1').map(|(key, _)| key)).collect();
+    ["EX", "OH", "RK"].iter().all(|key| keys.contains(key))
+}
 
-        // The spec says these MUST be ordered lexicographically.
-        // However, this was a late spec change, and only matters
-        // for privacy reasons (fingerprinting implementations).
-        // To maintain compatibility, we don't care about the order
-        // of the parameters.
-        for param in fragment.split(delim) {
-            if param.starts_with(prefix) {
-                return Ok(Some(param));
-            }
-        }
-    }
-    Ok(None)
+/// Retrieve the parameter whose key is `key`, including its HRP and separator.
+fn get_param<'a>(url: &'a Url, key: &str) -> Result<Option<&'a str>, ParseFragmentError> {
+    Ok(parse_fragment(url.fragment().unwrap_or(""))?.get(key).copied())
 }
 
 /// Set a URL fragment parameter, inserting it or replacing it depending on
@@ -247,13 +244,11 @@ fn get_param<'a>(url: &'a Url, prefix: &str) -> Result<Option<&'a str>, ParseFra
 /// Parameters are sorted lexicographically by prefix.
 fn set_param(url: &mut Url, new_param: &str) {
     let fragment = url.fragment().unwrap_or("");
-    let delim = check_fragment_delimiter(fragment)
-        .expect("set_param must be called on a URL with a valid fragment");
 
     // In case of an invalid fragment parameter the following will still attempt
     // to retain the existing data
     let mut params = fragment
-        .split(delim)
+        .split('-')
         .filter(|param| !param.is_empty())
         .map(|param| {
             let key = param.split('1').next().unwrap_or(param);
@@ -278,6 +273,7 @@ fn set_param(url: &mut Url, new_param: &str) {
 pub(super) enum PjParseError {
     NotV2,
     LowercaseFragment,
+    InvalidFragment(ParseFragmentError),
     InvalidReceiverPubkey(ParseReceiverPubkeyParamError),
     InvalidOhttpKeys(ParseOhttpKeysParamError),
     InvalidExp(ParseExpParamError),
@@ -288,6 +284,7 @@ impl std::fmt::Display for PjParseError {
         match &self {
             PjParseError::NotV2 => write!(f, "URL is not a valid v2 URL"),
             PjParseError::LowercaseFragment => write!(f, "fragment contains lowercase characters"),
+            PjParseError::InvalidFragment(e) => write!(f, "invalid URL fragment: {e}"),
             PjParseError::InvalidReceiverPubkey(e) => write!(f, "invalid receiver pubkey: {e}"),
             PjParseError::InvalidOhttpKeys(e) => write!(f, "invalid ohttp keys: {e}"),
             PjParseError::InvalidExp(e) => write!(f, "invalid exp: {e}"),
@@ -300,6 +297,7 @@ impl std::error::Error for PjParseError {
         match &self {
             PjParseError::NotV2 => None,
             PjParseError::LowercaseFragment => None,
+            PjParseError::InvalidFragment(e) => Some(e),
             PjParseError::InvalidReceiverPubkey(e) => Some(e),
             PjParseError::InvalidOhttpKeys(e) => Some(e),
             PjParseError::InvalidExp(e) => Some(e),
@@ -447,6 +445,15 @@ mod tests {
             Err(ParseOhttpKeysParamError::InvalidFragment(_))
         ));
 
+        // A last character with nonzero leftover bits
+        let non_canonical_ohttp_url =
+            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQE")
+                .unwrap();
+        assert!(matches!(
+            ohttp(&non_canonical_ohttp_url),
+            Err(ParseOhttpKeysParamError::InvalidFormat)
+        ));
+
         let too_long_ohttp_url =
             Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQCC")
                 .unwrap();
@@ -458,7 +465,7 @@ mod tests {
         ));
 
         let too_short_ohttp_url =
-            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQ")
+            Url::parse("https://example.com?pj=https://test-payjoin-url#OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMG")
                 .unwrap();
         assert!(matches!(
             ohttp(&too_short_ohttp_url),
@@ -499,22 +506,33 @@ mod tests {
             Err(ParseExpParamError::InvalidFragment(_))
         ));
 
+        // I, O and B are not in the bech32 character set
         let invalid_bech32_exp_url =
             Url::parse("http://example.com?pj=https://test-payjoin-url#EX1INVALIDBECH32").unwrap();
         assert!(matches!(
             expiration(&invalid_bech32_exp_url),
+            Err(ParseExpParamError::InvalidFragment(ParseFragmentError::InvalidChar('I')))
+        ));
+
+        // The first `1` ends the key, so the second one is in the value
+        let invalid_hrp_exp_url =
+            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1010").unwrap();
+        assert!(matches!(
+            expiration(&invalid_hrp_exp_url),
+            Err(ParseExpParamError::InvalidFragment(ParseFragmentError::InvalidChar('1')))
+        ));
+
+        // A last character with nonzero leftover bits
+        let non_canonical_exp_url =
+            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1C4UC6E3").unwrap();
+        assert!(matches!(
+            expiration(&non_canonical_exp_url),
             Err(ParseExpParamError::InvalidFormat)
         ));
 
-        // Since the HRP is everything to the left of the right-most separator, the invalid url in
-        // this test would have it's HRP being parsed as EX101 instead of the expected EX1
-        let invalid_hrp_exp_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1010").unwrap();
-        assert!(matches!(expiration(&invalid_hrp_exp_url), Err(ParseExpParamError::InvalidFormat)));
-
         // Not enough data to decode into a u32
         let invalid_timestamp_exp_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#EX10").unwrap();
+            Url::parse("http://example.com?pj=https://test-payjoin-url#EX1QQQQQ").unwrap();
         assert!(matches!(
             expiration(&invalid_timestamp_exp_url),
             Err(ParseExpParamError::InvalidExp(_))
@@ -537,25 +555,39 @@ mod tests {
             Err(ParseReceiverPubkeyParamError::InvalidFragment(_))
         ));
 
+        // I, O and B are not in the bech32 character set
         let invalid_bech32_receiver_pubkey_url =
             Url::parse("http://example.com?pj=https://test-payjoin-url#RK1INVALIDBECH32").unwrap();
         assert!(matches!(
             receiver_pubkey(&invalid_bech32_receiver_pubkey_url),
-            Err(ParseReceiverPubkeyParamError::InvalidFormat)
+            Err(ParseReceiverPubkeyParamError::InvalidFragment(ParseFragmentError::InvalidChar(
+                'I'
+            )))
         ));
 
-        // Since the HRP is everything to the left of the right-most separator, the invalid url in
-        // this test would have it's HRP being parsed as RK101 instead of the expected RK1
+        // The first `1` ends the key, so the second one is in the value
         let invalid_hrp_receiver_pubkey_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#RK101").unwrap();
+            Url::parse("http://example.com?pj=https://test-payjoin-url#RK1010").unwrap();
         assert!(matches!(
             receiver_pubkey(&invalid_hrp_receiver_pubkey_url),
+            Err(ParseReceiverPubkeyParamError::InvalidFragment(ParseFragmentError::InvalidChar(
+                '1'
+            )))
+        ));
+
+        // A character more than the key needs
+        let non_canonical_receiver_pubkey_url = Url::parse(
+            "http://example.com?pj=https://test-payjoin-url#RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EVQ",
+        )
+        .unwrap();
+        assert!(matches!(
+            receiver_pubkey(&non_canonical_receiver_pubkey_url),
             Err(ParseReceiverPubkeyParamError::InvalidFormat)
         ));
 
-        // Not enough data to decode into a u32
+        // Not enough data to decode into a public key
         let invalid_receiver_pubkey_url =
-            Url::parse("http://example.com?pj=https://test-payjoin-url#RK10").unwrap();
+            Url::parse("http://example.com?pj=https://test-payjoin-url#RK1QQQQQ").unwrap();
         assert!(matches!(
             receiver_pubkey(&invalid_receiver_pubkey_url),
             Err(ParseReceiverPubkeyParamError::InvalidPubkey(_))
@@ -587,16 +619,11 @@ mod tests {
 
     #[test]
     fn test_v2_failed_url_fragment() -> Result<(), BoxError> {
-        let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=0.01\
-                   &pjos=0&pj=HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
-                   %23ex1c4uc6es-oh1qypm5jxyns754y4r45qwe336qfx6zr8dqgvqculvztv20tfveydmfqc-rk1q0djs3vvdxwqqtlq8022qgxsx7ml9phz6edsf6akewqg758jps2ev";
-        let err = Uri::try_from(uri).expect_err("lowercase fragment should fail to parse");
-        assert!(matches!(
-            err.payjoin_params(),
-            Some(crate::uri::PjParseError(crate::uri::InternalPjParseError::V2(
-                PjParseError::LowercaseFragment
-            )))
-        ));
+        // Lowercase keys are not the `EX`, `OH` and `RK` keys, so this is a BIP 78 endpoint
+        let url = Url::parse("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   #ex1c4uc6es-oh1qypm5jxyns754y4r45qwe336qfx6zr8dqgvqculvztv20tfveydmfqc-rk1q0djs3vvdxwqqtlq8022qgxsx7ml9phz6edsf6akewqg758jps2ev")
+        .unwrap();
+        assert!(matches!(PjParam::parse(url), Err(PjParseError::NotV2)));
 
         let uri = "bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?amount=0.01\
                    &pjos=0&pj=HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
@@ -612,28 +639,24 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_delimiter_backwards_compatibility() {
-        // ensure + is still accepted as a delimiter
-        let url = "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
-                   #EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+    fn test_plus_is_not_a_delimiter() {
+        let url = Url::parse(
+            "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+             #EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV",
+        )
+        .unwrap();
+        assert!(matches!(PjParam::parse(url), Err(PjParseError::NotV2)));
 
-        let mut endpoint = Url::parse(url).unwrap();
-        assert!(ohttp(&endpoint).is_ok());
-        assert!(expiration(&endpoint).is_ok());
-
-        // Before setting the delimiter should be preserved
-        assert_eq!(
-            endpoint.fragment(),
-            Some("EX1C4UC6ES+OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC+RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
-        );
-
-        let exp = expiration(&endpoint).unwrap();
-        // Upon setting any value, the delimiter should be normalized to `-`
-        set_expiration(&mut endpoint, &exp);
-        assert_eq!(
-            endpoint.fragment(),
-            Some("EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
-        );
+        // A mailbox endpoint's fragment is rejected for one
+        let url = Url::parse(
+            "HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+             #EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV+ZZ1Q",
+        )
+        .unwrap();
+        assert!(matches!(
+            PjParam::parse(url),
+            Err(PjParseError::InvalidFragment(ParseFragmentError::InvalidChar('+')))
+        ));
     }
 
     #[test]
@@ -666,19 +689,85 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_mixed_delimiter() {
-        // mixing current and deprecated delimiters should fail
-        let fragment = "23RK1QG2RH36X9ZWRK\
-7UWCCQE0WD8T89XKK2W55KTK9UHSZLEG8Q2TGEGG-OH1QYP87E2AVMDKXDTU6R25WCPQ5ZUF02XHNPA65JMD8ZA2W4YRQN6UUWG+EX1XPK8Y6Q";
+    fn test_fragment_characters() {
+        let valid = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let parse = |fragment: &str| {
+            PjParam::parse(
+                Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap(),
+            )
+        };
+
+        // A parameter this crate does not implement is ignored if it is well formed
+        assert!(parse(&format!("A2Z1QPZRY-{valid}")).is_ok());
+
+        // B, I and O are not in the bech32 character set
+        for value in ["B", "I", "O"] {
+            assert!(matches!(
+                parse(&format!("ZZ1{value}-{valid}")),
+                Err(PjParseError::InvalidFragment(ParseFragmentError::InvalidChar(_)))
+            ));
+        }
+        // The first `1` ends the key, so another one is in the value
         assert!(matches!(
-            check_fragment_delimiter(fragment),
-            Err(ParseFragmentError::AmbiguousDelimiter)
+            parse(&format!("ZZ1Q1Q-{valid}")),
+            Err(PjParseError::InvalidFragment(ParseFragmentError::InvalidChar('1')))
+        ));
+        for param in ["ZZ", "1Q", ""] {
+            assert!(matches!(
+                parse(&format!("{param}-{valid}")),
+                Err(PjParseError::InvalidFragment(ParseFragmentError::MissingSeparator(_)))
+            ));
+        }
+    }
+
+    /// The fragment rules apply to a mailbox endpoint's fragment. Without the `EX`, `OH` and `RK`
+    /// keys the URL is a BIP 78 endpoint, whatever else its fragment holds.
+    #[test]
+    fn test_non_mailbox_fragment_is_not_checked() {
+        for fragment in [
+            "ZZ1B-ZZ1B",
+            "section",
+            "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-ex1",
+        ] {
+            let url = Url::parse(&format!("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ#{fragment}")).unwrap();
+            assert!(matches!(PjParam::parse(url), Err(PjParseError::NotV2)), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn test_fragment_repeated_key() {
+        let url = Url::parse("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   #EX1C4UC6ES-EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV")
+        .unwrap();
+        assert!(matches!(
+            PjParam::parse(url),
+            Err(PjParseError::InvalidFragment(ParseFragmentError::RepeatedKey(key))) if key == "EX"
+        ));
+
+        // A repeated key this crate does not implement is rejected too
+        let url = Url::parse("HTTPS://EXAMPLE.COM/TXJCGKTKXLUUZ\
+                   #EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV-ZZ1-ZZ1Q")
+        .unwrap();
+        assert!(matches!(
+            PjParam::parse(url),
+            Err(PjParseError::InvalidFragment(ParseFragmentError::RepeatedKey(key))) if key == "ZZ"
         ));
     }
 
+    #[test]
+    fn test_non_canonical_short_id_is_not_v2() {
+        let fragment = "EX1C4UC6ES-OH1QYPM5JXYNS754Y4R45QWE336QFX6ZR8DQGVQCULVZTV20TFVEYDMFQC-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        let parse = |id: &str| {
+            PjParam::parse(Url::parse(&format!("HTTPS://EXAMPLE.COM/{id}#{fragment}")).unwrap())
+        };
+        assert!(parse("TXJCGKTKXLUUZ").is_ok());
+        // The same bytes with the last bit set, or with a character more
+        for id in ["TXJCGKTKXLUUR", "TXJCGKTKXLUUZQ"] {
+            assert!(matches!(parse(id), Err(PjParseError::NotV2)), "{id}");
+        }
+    }
+
     /// Test that all three parameters (RK1, OH1, EX1) are required in the fragment
-    /// This test specifically targets the logic: !fragment.contains("RK1") || !fragment.contains("OH1") || !fragment.contains("EX1")
-    /// to catch mutants that change || to &&
     #[test]
     fn test_fragment_parameter_validation() {
         // Missing RK1 parameter only

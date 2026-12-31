@@ -45,6 +45,17 @@ pub(crate) struct Mailboxes {
     ttl: Duration,
 }
 
+/// The outcome of [`DiskStorage::try_insert`].
+#[derive(Debug, PartialEq, Eq)]
+enum Insert {
+    /// The mailbox was empty and now holds the contents, created at this time.
+    Created(SystemTime),
+    /// The mailbox already held these exact contents, created at this time.
+    Existing(SystemTime),
+    /// The mailbox already holds different contents, which are kept.
+    Conflict,
+}
+
 #[derive(Debug)]
 struct DiskStorage {
     dir: PathBuf,
@@ -103,11 +114,7 @@ impl DiskStorage {
         Ok(Some((created, buffer)))
     }
 
-    async fn try_insert(
-        &self,
-        id: &ShortId,
-        contents: impl AsRef<[u8]>,
-    ) -> io::Result<Option<SystemTime>> {
+    async fn try_insert(&self, id: &ShortId, contents: impl AsRef<[u8]>) -> io::Result<Insert> {
         let mailbox_path = self.mailbox_path(id);
 
         // Before attempting to write the file, check if it exists and fail
@@ -119,11 +126,11 @@ impl DiskStorage {
             // of OHTTP retries for the same e2e message.
             if let Ok(Some((created, existing_contents))) = self.get(id).await {
                 if &existing_contents[..] == contents.as_ref() {
-                    return Ok(Some(created));
+                    return Ok(Insert::Existing(created));
                 }
             }
 
-            return Ok(None);
+            return Ok(Insert::Conflict);
         }
 
         // Obfuscate the contents to avoid triggering antiviruses etc due to
@@ -144,8 +151,8 @@ impl DiskStorage {
 
         // Return the creation time upon successful write
         match link_ret {
-            Ok(()) => Ok(Some(file.metadata().await?.created()?)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Ok(()) => Ok(Insert::Created(file.metadata().await?.created()?)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Insert::Conflict),
             Err(e) => Err(e),
         }
     }
@@ -267,14 +274,7 @@ impl DbTrait for FilesDb {
         id: &ShortId,
         payload: Vec<u8>,
     ) -> Result<Arc<Vec<u8>>, DbError<Self::OperationalError>> {
-        let receiver = {
-            self.mailboxes
-                .lock()
-                .await
-                .post_v1_req_and_wait(id, payload)
-                .await?
-                .ok_or(DbError::OverCapacity)?
-        };
+        let receiver = { self.mailboxes.lock().await.post_v1_req_and_wait(id, payload).await? };
 
         trace!("v1 sender waiting for v2 receiver's response");
 
@@ -368,12 +368,24 @@ impl Mailboxes {
     }
 
     async fn post_v2(&mut self, id: &ShortId, payload: Vec<u8>) -> Result<Option<()>, Error> {
-        if !self.has_capacity().await? {
+        // A BIP 78 request waiting in the mailbox is read in place of
+        // anything posted after it, so the mailbox is occupied.
+        if self.pending_v1.contains_key(id) {
+            return Ok(None);
+        }
+
+        // A post to an occupied mailbox stores nothing, so it is answered even
+        // when the store is full.
+        if !self.has_capacity().await? && !self.persistent_storage.contains_key(id).await? {
             return Err(Error::OverCapacity);
         }
 
-        let Some(created) = self.persistent_storage.try_insert(id, &payload).await? else {
-            return Ok(None);
+        let created = match self.persistent_storage.try_insert(id, &payload).await? {
+            Insert::Created(created) => created,
+            // The mailbox is already in insert_order, and a reader waiting on it
+            // would have read it from disk.
+            Insert::Existing(_) => return Ok(Some(())),
+            Insert::Conflict => return Ok(None),
         };
 
         self.insert_order.push_back((created, *id));
@@ -395,23 +407,24 @@ impl Mailboxes {
         &mut self,
         id: &ShortId,
         payload: Vec<u8>,
-    ) -> Result<Option<oneshot::Receiver<Vec<u8>>>, Error> {
+    ) -> Result<oneshot::Receiver<Vec<u8>>, Error> {
         // Edge case: pruning a v2 entry here can make room for this v1 insert,
         // so v1 writers may see effective capacity of n-1 instead of n.
-        if !self.has_capacity().await? {
+        let has_capacity = self.has_capacity().await?;
+
+        // Don't overwrite in flight requests, and refuse a mailbox that holds a
+        // stored message, which the receiver would otherwise read in its place.
+        if self.pending_v1.contains_key(id) || self.persistent_storage.contains_key(id).await? {
+            return Err(Error::Occupied);
+        }
+
+        if !has_capacity {
             return Err(Error::OverCapacity);
         }
 
-        let mut ret = None;
         let payload = Arc::new(payload);
-
-        // Don't overwrite in flight requests
-        self.pending_v1.entry(*id).or_insert_with(|| {
-            let payload = payload.clone();
-            let (sender, receiver) = oneshot::channel::<Vec<u8>>();
-            ret = Some(receiver);
-            V1WaitMapEntry { payload: Some(payload), sender }
-        });
+        let (sender, receiver) = oneshot::channel::<Vec<u8>>();
+        self.pending_v1.insert(*id, V1WaitMapEntry { payload: Some(payload.clone()), sender });
 
         // If there are pending readers, satisfy them with the payload
         // and clear the in-memory copy for data minimization
@@ -423,7 +436,7 @@ impl Mailboxes {
             }
         }
 
-        Ok(ret)
+        Ok(receiver)
     }
 
     async fn remove(&mut self, id: &ShortId) -> io::Result<Option<()>> {
@@ -494,9 +507,13 @@ impl Mailboxes {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Operation rejected due to lack of capacity
     OverCapacity,
+
+    /// The mailbox already holds a message or an in flight V1 request
+    Occupied,
 
     /// Indicates receiver already consumed the plaintext V1 request payload
     AlreadyRead,
@@ -517,6 +534,7 @@ impl From<Error> for DbError<std::io::Error> {
         match val {
             Error::V1SenderUnavailable => DbError::V1SenderUnavailable,
             Error::OverCapacity => DbError::OverCapacity,
+            Error::Occupied => DbError::Occupied,
             Error::AlreadyRead => DbError::AlreadyRead,
             Error::IO(e) => DbError::Operational(e),
         }
@@ -537,6 +555,7 @@ impl std::fmt::Display for Error {
         use Error::*;
         match self {
             OverCapacity => "Database over capacity".fmt(f),
+            Occupied => "Mailbox occupied".fmt(f),
             AlreadyRead => "Mailbox payload already read".fmt(f),
             V1SenderUnavailable => "Sender no longer connected".fmt(f),
             IO(e) => write!(f, "Internal Error: {e}"),
@@ -554,7 +573,7 @@ mod tests {
     use payjoin::directory::ShortId;
     use tokio::fs;
 
-    use crate::db::files::DiskStorage;
+    use crate::db::files::{DiskStorage, Insert};
     use crate::db::{Db as DbTrait, Error as DbError, FilesDb};
 
     #[tokio::test]
@@ -624,11 +643,11 @@ mod tests {
         let contents1 = b"OH HAI";
         let contents2 = b"HI FREN";
 
-        let created1 = storage
-            .try_insert(&id1, contents1)
-            .await
-            .expect("writing should succeed")
-            .expect("writing should return a creation time");
+        let Insert::Created(created1) =
+            storage.try_insert(&id1, contents1).await.expect("writing should succeed")
+        else {
+            panic!("writing should return a creation time");
+        };
 
         match storage.get(&id1).await {
             Ok(Some((got_created, got_contents))) => {
@@ -642,28 +661,28 @@ mod tests {
 
         assert!(matches!(storage.get(&id2).await, Ok(None)));
 
-        assert!(
+        assert_eq!(
             storage
                 .try_insert(&id1, contents2)
                 .await
-                .expect("writing a second time should not fail with IO error")
-                .is_none(),
+                .expect("writing a second time should not fail with IO error"),
+            Insert::Conflict,
             "writing a second time should be rejected",
         );
 
         assert_eq!(
             storage.try_insert(&id1, contents1).await.expect("idempotent write should not fail"),
-            Some(created1),
+            Insert::Existing(created1),
             "idempotent write should have the same creation time",
         );
 
         tokio::time::sleep(Duration::from_millis(1)).await;
 
-        let created2 = storage
-            .try_insert(&id2, contents2)
-            .await
-            .expect("writing should succeed")
-            .expect("writing should return a creation time");
+        let Insert::Created(created2) =
+            storage.try_insert(&id2, contents2).await.expect("writing should succeed")
+        else {
+            panic!("writing should return a creation time");
+        };
 
         assert!(created1 < created2, "creation times should be ordered as expected");
 
@@ -719,6 +738,41 @@ mod tests {
 
         let res = db.wait_for_v2_payload(&id).await.expect("waiting for payload should succeed");
         assert_eq!(&res[..], contents, "posted payload should be retrievable");
+
+        Ok(())
+    }
+
+    /// Reposting the payload a mailbox holds succeeds without tracking the
+    /// mailbox again, so it counts once toward capacity and is pruned once.
+    #[tokio::test]
+    async fn test_identical_repost_is_tracked_once() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = FilesDb::init(
+            Duration::from_millis(10),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await
+        .expect("initializing mailbox database should succeed");
+        let id = ShortId([0u8; 8]);
+
+        for _ in 0..2 {
+            db.post_v2_payload(&id, b"foo bar".to_vec())
+                .await
+                .expect("posting payload should succeed")
+                .expect("identical contents should be accepted");
+        }
+        assert!(
+            db.post_v2_payload(&id, b"baz".to_vec())
+                .await
+                .expect("posting payload should succeed")
+                .is_none(),
+            "different contents should be rejected"
+        );
+
+        let guard = db.mailboxes.lock().await;
+        assert_eq!(guard.insert_order.len(), 1, "the mailbox should be tracked once");
+        assert_eq!(guard.len(), 1, "the mailbox should count once toward capacity");
 
         Ok(())
     }
@@ -810,7 +864,7 @@ mod tests {
         assert!(
             matches!(
                 db.post_v1_request_and_wait_for_response(&id, b"different request".to_vec()).await,
-                Err(DbError::OverCapacity),
+                Err(DbError::Occupied),
             ),
             "second v1 sender with the same shortid should be rejected while request is in flight",
         );
@@ -832,6 +886,114 @@ mod tests {
             ),
             "posting without a v1 sender waiting should fail"
         );
+
+        Ok(())
+    }
+
+    /// A V1 POST to a mailbox that holds a stored message is refused, so the
+    /// receiver reads the stored message and the V1 payload is never kept.
+    #[tokio::test]
+    async fn test_v1_request_to_stored_mailbox_is_refused() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = FilesDb::init(
+            Duration::from_millis(50),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await
+        .expect("initializing mailbox database should succeed");
+        let id = ShortId([0u8; 8]);
+
+        db.post_v2_payload(&id, b"stored".to_vec())
+            .await
+            .expect("posting payload should succeed")
+            .expect("the mailbox should have been empty");
+        assert!(
+            matches!(
+                db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await,
+                Err(DbError::Occupied)
+            ),
+            "a V1 POST to a stored mailbox should be refused"
+        );
+        assert!(db.mailboxes.lock().await.pending_v1.is_empty(), "no V1 request should be kept");
+
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"stored", "the stored message should be read");
+
+        Ok(())
+    }
+
+    /// A V2 POST to a mailbox where a V1 request waits is refused, since the
+    /// reader would get the V1 request in its place.
+    #[tokio::test]
+    async fn test_v2_post_to_pending_v1_mailbox_is_refused() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = FilesDb::init(
+            Duration::from_secs(5),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await
+        .expect("initializing mailbox database should succeed");
+        let id = ShortId([0u8; 8]);
+
+        let v1 = tokio::spawn({
+            let db = db.clone();
+            async move { db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await }
+        });
+        while !db.mailboxes.lock().await.pending_v1.contains_key(&id) {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            db.post_v2_payload(&id, b"message".to_vec()).await.expect("posting should succeed"),
+            None,
+            "a V2 POST to a mailbox with a waiting V1 request should conflict"
+        );
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"request");
+        assert!(db.mailboxes.lock().await.persistent_storage.get(&id).await?.is_none());
+
+        db.post_v1_response(&id, b"response".to_vec()).await.expect("responding should succeed");
+        assert_eq!(
+            &v1.await.unwrap().expect("the V1 sender should get the response")[..],
+            b"response"
+        );
+        Ok(())
+    }
+
+    /// With nothing stored, a V1 POST is still delivered to the reader.
+    #[tokio::test]
+    async fn test_v1_request_is_read_from_empty_mailbox() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            FilesDb::init(
+                Duration::from_millis(500),
+                dir.path().to_owned(),
+                Duration::from_secs(60 * 60 * 24 * 7),
+            )
+            .await
+            .expect("initializing mailbox database should succeed"),
+        );
+        let id = ShortId([0u8; 8]);
+
+        let v1_sender_task = tokio::spawn({
+            let db = db.clone();
+            async move { db.post_v1_request_and_wait_for_response(&id, b"request".to_vec()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let res = db.wait_for_v2_payload(&id).await.expect("reading payload should succeed");
+        assert_eq!(&res[..], b"request", "the V1 request should be read");
+
+        db.post_v1_response(&id, b"response".to_vec())
+            .await
+            .expect("posting response should succeed");
+        let res = v1_sender_task
+            .await
+            .expect("joining task should succeed")
+            .expect("v1 sender should get response");
+        assert_eq!(&res[..], b"response");
 
         Ok(())
     }
@@ -1005,6 +1167,32 @@ mod tests {
         }
 
         assert_all_paths_over_capacity(&db).await;
+
+        Ok(())
+    }
+
+    /// A full store still answers a post to a mailbox it holds, since the post
+    /// stores nothing new.
+    #[tokio::test]
+    async fn test_repost_at_capacity() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let db = FilesDb::init(
+            Duration::from_millis(2),
+            dir.path().to_owned(),
+            Duration::from_secs(60 * 60 * 24 * 7),
+        )
+        .await?;
+
+        db.mailboxes.lock().await.capacity = 1;
+
+        let id = ShortId([1; 8]);
+        db.post_v2_payload(&id, b"data".to_vec()).await.unwrap();
+
+        assert!(matches!(db.post_v2_payload(&id, b"data".to_vec()).await, Ok(Some(()))));
+        assert!(matches!(db.post_v2_payload(&id, b"other".to_vec()).await, Ok(None)));
+        assert_all_paths_over_capacity(&db).await;
+        assert_eq!(db.mailboxes.lock().await.len(), 1);
 
         Ok(())
     }

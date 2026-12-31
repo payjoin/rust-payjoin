@@ -13,6 +13,13 @@ pub mod nochecksum {
         bech32::encode_upper::<NoChecksum>(hrp, data)
     }
 
+    /// Whether `encoded` is the one encoding of `data`: uppercase, with the fewest characters
+    /// that hold it and the leftover bits of the last character set to zero. [`decode`] accepts
+    /// other strings for the same bytes.
+    pub fn is_canonical(encoded: &str, hrp: Hrp, data: &[u8]) -> bool {
+        encode(hrp, data).is_ok_and(|canonical| canonical == encoded)
+    }
+
     #[cfg(feature = "v2")]
     pub fn encode_to_fmt(
         f: &mut core::fmt::Formatter,
@@ -48,5 +55,20 @@ mod test {
         let decoded = nochecksum::decode(&corrupted).unwrap();
         assert_eq!(decoded.0, hrp);
         assert_ne!(decoded, (hrp, bytes.to_vec()));
+    }
+
+    #[test]
+    fn canonical_encoding() {
+        let hrp = Hrp::parse("EX").unwrap();
+        let bytes = [0xff; 3];
+        let encoded = nochecksum::encode(hrp, &bytes).unwrap();
+        assert_eq!(encoded, "EX1LLLL7");
+        assert!(nochecksum::is_canonical(&encoded, hrp, &bytes));
+
+        // Lowercase, nonzero leftover bits and an extra character each decode to the same bytes
+        for other in ["ex1llll7", "EX1LLLLL", "EX1LLLL7Q"] {
+            assert_eq!(nochecksum::decode(other).unwrap(), (hrp, bytes.to_vec()), "{other}");
+            assert!(!nochecksum::is_canonical(other, hrp, &bytes), "{other}");
+        }
     }
 }

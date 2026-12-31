@@ -174,13 +174,25 @@ pub(crate) fn process_get_res(
     }
 }
 
+/// What the directory did with a message posted to a mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Posted {
+    /// The mailbox holds the message: the directory stored it, or already held
+    /// these exact bytes (`200 OK`).
+    Stored,
+    /// The mailbox already holds a different message, which the directory
+    /// keeps (`409 Conflict`).
+    Conflict,
+}
+
 pub(crate) fn process_post_res(
     res: &[u8],
     ohttp_context: OhttpResponse,
-) -> Result<(), DirectoryResponseError> {
+) -> Result<Posted, DirectoryResponseError> {
     let response = process_ohttp_res(res, ohttp_context)?;
     match response.status() {
-        http::StatusCode::OK => Ok(()),
+        http::StatusCode::OK => Ok(Posted::Stored),
+        http::StatusCode::CONFLICT => Ok(Posted::Conflict),
         status_code => Err(DirectoryResponseError::UnexpectedStatusCode(status_code)),
     }
 }
@@ -272,11 +284,35 @@ impl error::Error for OhttpEncapsulationError {
 pub struct OhttpKeys(ohttp::KeyConfig);
 
 impl OhttpKeys {
-    /// Decode an OHTTP KeyConfig
+    /// Decode an OHTTP KeyConfig, or the first secp256k1 one that decodes in a list of them
     ///
-    /// The configuration's KEM must be DHKEM(secp256k1, HKDF-SHA256), the only one payjoin
-    /// encodes these keys for.
+    /// `bytes` is either an `application/ohttp-keys` list (RFC 9458 section 3.2), each
+    /// configuration prefixed by its u16 length, or a single configuration without a prefix,
+    /// as directories served before. They are read as a list only if the entries use up all of
+    /// `bytes`. From a list, the first configuration with KEM DHKEM(secp256k1, HKDF-SHA256) that
+    /// decodes is taken, since that KEM is the only one payjoin encodes these keys for and RFC
+    /// 9458 has a client use a configuration it supports. A single configuration must have that
+    /// KEM.
     pub fn decode(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
+        let Some(configs) = split_key_config_list(bytes) else {
+            return Self::decode_config(bytes);
+        };
+        let mut first_error = None;
+        for config in configs.iter().filter(|config| config.get(1..3) == Some(KEM_ID)) {
+            match Self::decode_config(config) {
+                Ok(keys) => return Ok(keys),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        // Report why the first secp256k1 configuration failed, or, with none, the first
+        // configuration's KEM.
+        first_error.map_or_else(|| Self::decode_config(configs[0]), Err)
+    }
+
+    /// Decode a single OHTTP KeyConfig, which must have KEM DHKEM(secp256k1, HKDF-SHA256).
+    fn decode_config(bytes: &[u8]) -> Result<Self, OhttpKeysError> {
         // A key configuration starts with a one byte key ID and the two byte KEM ID. Check the
         // KEM before decoding, so another KEM is refused the same way whichever KEMs the `ohttp`
         // crate was built with.
@@ -308,6 +344,27 @@ impl OhttpKeys {
 
         Ok(buf)
     }
+}
+
+/// Split an `application/ohttp-keys` list into its key configurations.
+///
+/// Returns `None` unless `bytes` is one or more non-empty entries, each a u16 length and that
+/// many bytes, with nothing left over. A single secp256k1 configuration with one symmetric suite
+/// and no length prefix never reads as a list: its key ID and the first KEM byte, 0x00, would
+/// declare an empty entry or one longer than the 72 bytes that follow.
+fn split_key_config_list(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut configs = Vec::new();
+    while !bytes.is_empty() {
+        let (len, rest) = bytes.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*len));
+        if len == 0 || len > rest.len() {
+            return None;
+        }
+        let (config, rest) = rest.split_at(len);
+        configs.push(config);
+        bytes = rest;
+    }
+    (!configs.is_empty()).then_some(configs)
 }
 
 /// An opaque OHTTP client context.
@@ -496,6 +553,86 @@ pub(crate) mod test {
         // One symmetric suite: HKDF-SHA256 and ChaCha20Poly1305
         config.extend_from_slice(&[0x00, 0x04, 0x00, 0x01, 0x00, 0x03]);
         assert!(matches!(OhttpKeys::decode(&config), Err(OhttpKeysError::UnsupportedKem(0xffff))));
+    }
+
+    /// A secp256k1 key configuration with `key_id`, without a length prefix.
+    fn bare_config(key_id: u8) -> Vec<u8> {
+        ohttp::KeyConfig::new(key_id, KEM, Vec::from(SYMMETRIC)).unwrap().encode().unwrap()
+    }
+
+    /// An `application/ohttp-keys` list of `configs`.
+    fn config_list(configs: &[&[u8]]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for config in configs {
+            list.extend_from_slice(&(config.len() as u16).to_be_bytes());
+            list.extend_from_slice(config);
+        }
+        list
+    }
+
+    /// Keys decode from a bare configuration and from a list holding it, for key IDs whose
+    /// first byte could be taken for a zero or a nonzero length prefix.
+    #[test]
+    fn test_ohttp_keys_decode_list_and_bare_config() {
+        for key_id in [0x00, 0x01] {
+            let config = bare_config(key_id);
+            let expected = OhttpKeys(ohttp::KeyConfig::decode(&config).unwrap());
+            assert!(OhttpKeys::decode(&config).unwrap() == expected, "bare, key ID {key_id}");
+            let list = config_list(&[&config]);
+            assert!(OhttpKeys::decode(&list).unwrap() == expected, "list, key ID {key_id}");
+        }
+    }
+
+    /// From a list, the first secp256k1 configuration is taken, after any with another KEM.
+    #[test]
+    fn test_ohttp_keys_decode_list_takes_first_secp256k1_config() {
+        let mut other_kem = vec![0x07, 0x00, 0x20];
+        other_kem.extend_from_slice(&[0x42; 32]);
+        other_kem.extend_from_slice(&[0x00, 0x04, 0x00, 0x01, 0x00, 0x01]);
+        let first = bare_config(0x00);
+        let list = config_list(&[&other_kem, &first, &bare_config(0x01)]);
+        let keys = OhttpKeys::decode(&list).unwrap();
+        assert_eq!(keys.encode().unwrap(), first);
+
+        let only_other_kem = config_list(&[&other_kem]);
+        assert!(matches!(
+            OhttpKeys::decode(&only_other_kem),
+            Err(OhttpKeysError::UnsupportedKem(0x0020))
+        ));
+    }
+
+    /// A secp256k1 configuration that does not decode, such as one with an unsupported
+    /// symmetric suite, is skipped for a later one that does. With none that decodes, the first
+    /// one's error is returned.
+    #[test]
+    fn test_ohttp_keys_decode_list_skips_undecodable_secp256k1_config() {
+        let mut unsupported_suite = bare_config(0x00);
+        let suite_len = unsupported_suite.len() - 4;
+        // AEAD 0x9999 is not one the `ohttp` crate knows
+        unsupported_suite[suite_len + 2..].copy_from_slice(&[0x99, 0x99]);
+        assert!(matches!(OhttpKeys::decode(&unsupported_suite), Err(OhttpKeysError::Decode(_))));
+
+        let usable = bare_config(0x01);
+        let keys = OhttpKeys::decode(&config_list(&[&unsupported_suite, &usable])).unwrap();
+        assert_eq!(keys.encode().unwrap(), usable);
+
+        assert!(matches!(
+            OhttpKeys::decode(&config_list(&[&unsupported_suite])),
+            Err(OhttpKeysError::Decode(_))
+        ));
+    }
+
+    /// Bytes that do not split into a list exactly are decoded as one bare configuration, and
+    /// fail to.
+    #[test]
+    fn test_ohttp_keys_decode_inexact_list_is_not_a_list() {
+        let config = bare_config(0x01);
+        let mut trailing = config_list(&[&config]);
+        trailing.push(0x00);
+        assert!(OhttpKeys::decode(&trailing).is_err());
+        let truncated = config_list(&[&config]);
+        assert!(OhttpKeys::decode(&truncated[..truncated.len() - 1]).is_err());
+        assert!(OhttpKeys::decode(&[]).is_err());
     }
 
     #[test]

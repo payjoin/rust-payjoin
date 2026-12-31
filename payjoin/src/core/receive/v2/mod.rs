@@ -51,8 +51,8 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse,
+    ohttp_encapsulate, process_get_res, process_post_res, DirectoryResponseError,
+    OhttpEncapsulationError, OhttpKeys, OhttpResponse, Posted,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -1003,13 +1003,22 @@ impl PqReceiverBuilder {
     ///
     /// An `Err` is fatal: the directory refused the request with a client error status or
     /// answered with a malformed response, so asking again would get the same answer. An error that another request may cure is returned in [`PqKeyPostStep::Retry`].
+    ///
+    /// A `409 Conflict` means the key mailbox holds a different key message, so a sender
+    /// would not find this session's key there. It is fatal, and the URI must not be shared.
     pub fn process_key_response(
         self,
         res: &[u8],
         ohttp_context: OhttpResponse,
     ) -> Result<PqKeyPostStep, ProtocolError> {
         match process_post_res(res, ohttp_context) {
-            Ok(()) => Ok(PqKeyPostStep::Stored(initialize(self.session_context))),
+            Ok(Posted::Stored) => Ok(PqKeyPostStep::Stored(initialize(self.session_context))),
+            Ok(Posted::Conflict) => Err(ProtocolError::V2(
+                InternalSessionError::DirectoryResponse(
+                    DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::CONFLICT),
+                )
+                .into(),
+            )),
             Err(e) => {
                 let is_fatal = e.is_fatal();
                 let e = ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
@@ -1147,7 +1156,7 @@ impl Receiver<Initialized> {
     }
 
     fn extract_proposal_from_v1(self, response: &str) -> Result<OriginalPayload, ProtocolError> {
-        self.unchecked_from_payload(response)
+        self.unchecked_from_payload(response, Version::One)
     }
 
     fn extract_proposal_from_v2(
@@ -1161,28 +1170,39 @@ impl Receiver<Initialized> {
         }
         .map_err(|e| ProtocolError::V2(InternalSessionError::Hpke(e).into()))?;
         let original = if pq_reply_key.is_some() {
-            self.unchecked_from_parsed(parse_pq_payload(&payload_bytes))
+            self.unchecked_from_parsed(parse_pq_payload(&payload_bytes), Version::Two)
         } else {
             let payload = std::str::from_utf8(&payload_bytes).map_err(|e| {
                 ProtocolError::OriginalPayload(InternalPayloadError::Utf8(e).into())
             })?;
-            self.unchecked_from_payload(payload)
+            self.unchecked_from_payload(payload, Version::Two)
         };
         original.map(|original| (OriginalPayload { pq_reply_key, ..original }, reply_key))
     }
 
-    fn unchecked_from_payload(self, payload: &str) -> Result<OriginalPayload, ProtocolError> {
+    fn unchecked_from_payload(
+        self,
+        payload: &str,
+        version: Version,
+    ) -> Result<OriginalPayload, ProtocolError> {
         let (base64, padded_query) = payload.split_once('\n').unwrap_or_default();
         let query = padded_query.trim_matches('\0');
         tracing::trace!("Received query: {query}, base64: {base64}"); // my guess is no \n so default is wrong
-        self.unchecked_from_parsed(parse_payload(base64, query, SUPPORTED_VERSIONS))
+        self.unchecked_from_parsed(parse_payload(base64, query, SUPPORTED_VERSIONS), version)
     }
 
+    /// Finish parsing an Original PSBT that arrived as `version`.
+    ///
+    /// The way the message arrived decides its version, not its `v` parameter: a message that
+    /// passed HPKE decryption is v2 and a plaintext body is BIP 78, whatever `v` says. A `v` this
+    /// receiver doesn't know is still refused with `version-unsupported`, since `parsed` failed.
     fn unchecked_from_parsed(
         self,
         parsed: Result<(Psbt, Params), PayloadError>,
+        version: Version,
     ) -> Result<OriginalPayload, ProtocolError> {
         let (psbt, mut params) = parsed.map_err(ProtocolError::OriginalPayload)?;
+        params.v = version;
 
         // Output substitution must be disabled for V1 sessions in V2 contexts.
         //
@@ -2137,7 +2157,9 @@ impl Receiver<PayjoinProposal> {
         Self,
     > {
         match process_post_res(res, ohttp_context) {
-            Ok(_) => MaybeFatalTransition::success(
+            // A conflict means the sender's reply mailbox already holds a message, most
+            // likely the proposal from an earlier post whose response was lost.
+            Ok(Posted::Stored | Posted::Conflict) => MaybeFatalTransition::success(
                 SessionEvent::PostedPayjoinProposal(),
                 Receiver {
                     state: Monitor { psbt_context: self.state.psbt_context.clone() },
@@ -2204,8 +2226,14 @@ impl Receiver<HasReplyableError> {
         }
     }
 
-    /// Construct an OHTTP encapsulated POST request to post the replyable error to the
+    /// Construct an OHTTP encapsulated request to post the replyable error to the
     /// Payjoin directory so it can be retrieved by the sender.
+    ///
+    /// - v2 sender (has a reply key): POST the error, encrypted as Message B, to the
+    ///   sender's reply mailbox.
+    /// - v1 sender (no reply key): PUT a generic `unavailable` error as cleartext to the
+    ///   receiver's own mailbox, where the directory answers the waiting BIP 78 request,
+    ///   as [`Receiver<PayjoinProposal>::create_post_request`] does with the proposal.
     pub fn create_error_request(
         &self,
         ohttp_relay: impl IntoUrl,
@@ -2214,21 +2242,23 @@ impl Receiver<HasReplyableError> {
         if session_context.expiration.elapsed() {
             return Err(InternalCreateRequestError::Expired(self.session_context.expiration).into());
         }
-        let mailbox =
-            mailbox_endpoint(&session_context.directory, &session_context.reply_mailbox_id());
-        let body = {
-            let error_reply = self.error_reply.to_json().to_string().into_bytes();
-            if let Some(reply) = session_context.encrypt_reply(error_reply)? {
-                reply
-            } else {
+        let error_reply = self.error_reply.to_json().to_string().into_bytes();
+        let (mailbox, body, method) = match session_context.encrypt_reply(error_reply)? {
+            Some(reply) => (session_context.reply_mailbox_id(), reply, "POST"),
+            None => {
                 // Post a generic unavailable error message in the case where we don't have a reply key
                 let err =
                     JsonReply::new(crate::error_codes::ErrorCode::Unavailable, "Receiver error");
-                err.to_json().to_string().as_bytes().to_vec()
+                (
+                    session_context.proposal_mailbox_id(),
+                    err.to_json().to_string().into_bytes(),
+                    "PUT",
+                )
             }
         };
+        let mailbox = mailbox_endpoint(&session_context.directory, &mailbox);
         let (body, ohttp_ctx) =
-            ohttp_encapsulate(&session_context.ohttp_keys, "POST", mailbox.as_str(), Some(&body))
+            ohttp_encapsulate(&session_context.ohttp_keys, method, mailbox.as_str(), Some(&body))
                 .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
         let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
         Ok((req, ohttp_ctx))
@@ -2253,10 +2283,13 @@ impl Receiver<HasReplyableError> {
         let protocol_error =
             |e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
 
+        // A conflict means the sender's reply mailbox already holds a message, most likely
+        // the error from an earlier post whose response was lost.
         match (process_post_res(res, ohttp_context), pending) {
-            (Ok(_), Some(pending_fallback)) =>
+            (Ok(Posted::Stored | Posted::Conflict), Some(pending_fallback)) =>
                 MaybeTerminalSuccessTransition::advance(event, pending_fallback),
-            (Ok(_), None) => MaybeTerminalSuccessTransition::terminate(event),
+            (Ok(Posted::Stored | Posted::Conflict), None) =>
+                MaybeTerminalSuccessTransition::terminate(event),
             (Err(e), _) if !e.is_fatal() =>
                 MaybeTerminalSuccessTransition::transient(protocol_error(e), self),
             (Err(e), Some(pending_fallback)) => MaybeTerminalSuccessTransition::fatal_advance(
@@ -3464,6 +3497,43 @@ pub mod test {
         Ok(())
     }
 
+    /// A BIP 78 sender gets its error reply the way it gets a proposal, by a PUT to the
+    /// receiver's mailbox. A v2 sender gets it in its reply mailbox.
+    #[test]
+    fn create_error_request_targets_sender_version() -> Result<(), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let gateway = payjoin_test_utils::ohttp_server();
+        let error_request = |session_context: SessionContext| {
+            let receiver = Receiver {
+                state: HasReplyableError { error_reply: mock_err(), fallback_tx: None },
+                session_context,
+            };
+            let (req, _ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+            Ok::<_, BoxError>(answer_classic(&gateway, &req.body, 200, &[]).0)
+        };
+        let mailbox_path =
+            |id: ShortId| mailbox_endpoint(&SHARED_CONTEXT.directory, &id).path().to_string();
+
+        let v1 = error_request(SHARED_CONTEXT.clone())?;
+        assert_eq!(v1.control().method(), Some(&b"PUT"[..]));
+        assert_eq!(
+            v1.control().path(),
+            Some(mailbox_path(SHARED_CONTEXT.proposal_mailbox_id()).as_bytes())
+        );
+        let reply: serde_json::Value = serde_json::from_slice(v1.content())?;
+        assert_eq!(reply["errorCode"], "unavailable");
+
+        let reply_key = HpkeKeyPair::gen_keypair().public_key().clone();
+        let v2 = error_request(SessionContext {
+            reply_key: Some(reply_key.clone()),
+            ..SHARED_CONTEXT.clone()
+        })?;
+        assert_eq!(v2.control().method(), Some(&b"POST"[..]));
+        assert_eq!(v2.control().path(), Some(mailbox_path(ShortId::from(&reply_key)).as_bytes()));
+        Ok(())
+    }
+
     #[test]
     fn test_create_error_request_expiration() -> Result<(), BoxError> {
         let now = crate::time::Time::now();
@@ -3507,6 +3577,47 @@ pub mod test {
 
         assert_eq!(pending_fallback.fallback_tx(), &expected_tx);
         assert_events(&persister, &[SessionEvent::ProtocolFailed], false);
+        Ok(())
+    }
+
+    /// A conflict means the sender's reply mailbox already holds a message, most likely the
+    /// error reply from an earlier post, so the error counts as delivered.
+    #[test]
+    fn process_error_response_conflict_is_delivered() -> Result<(), BoxError> {
+        let receiver = receiver(HasReplyableError {
+            error_reply: mock_err(),
+            fallback_tx: Some(mock_fallback_tx()),
+        });
+        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        let pending_fallback = receiver.process_error_response(&response, ctx).save(&persister)?;
+
+        assert!(pending_fallback.is_some());
+        assert_events(&persister, &[SessionEvent::ProtocolFailed], false);
+        Ok(())
+    }
+
+    /// A conflict means the sender's reply mailbox already holds a message, most likely the
+    /// proposal from an earlier post, so the receiver goes on to monitor for the payjoin
+    /// transaction.
+    #[test]
+    fn conflict_response_to_payjoin_proposal_monitors() -> Result<(), BoxError> {
+        let psbt_context = PsbtContext {
+            original_psbt: PARSED_ORIGINAL_PSBT.clone(),
+            payjoin_psbt: PARSED_PAYJOIN_PROPOSAL.clone(),
+        };
+        let proposal = receiver(PayjoinProposal { psbt_context });
+        let (req, ctx) = proposal.create_post_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        proposal.process_response(&response, ctx).save(&persister)?;
+
+        assert_events(&persister, &[SessionEvent::PostedPayjoinProposal()], false);
         Ok(())
     }
 
@@ -3806,7 +3917,7 @@ pub mod test {
         let payload = format!("{base64}\n{query}");
         let receiver = Receiver { state: Initialized {}, session_context: SHARED_CONTEXT.clone() };
         let proposal = receiver
-            .unchecked_from_payload(&payload)
+            .unchecked_from_payload(&payload, Version::One)
             .expect("unchecked_from_payload should parse valid v1 PSBT payload");
         assert_eq!(proposal.params.output_substitution, OutputSubstitution::Disabled);
     }
@@ -3888,6 +3999,27 @@ pub mod test {
             err,
             ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
                 DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::BAD_REQUEST)
+            )))
+        ));
+        Ok(())
+    }
+
+    /// A key mailbox holding a different key message would not give a sender this session's key,
+    /// so a conflict is fatal.
+    #[test]
+    fn process_key_response_conflict_is_fatal() -> Result<(), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let (gateway, builder) = pq_builder();
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(&gateway, &request.body, 409, &[]);
+        let err = builder
+            .process_key_response(&response, ohttp_ctx)
+            .expect_err("a conflicting key message is a fatal error");
+        assert!(matches!(
+            err,
+            ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
+                DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::CONFLICT)
             )))
         ));
         Ok(())
@@ -4124,21 +4256,95 @@ pub mod test {
     /// A classic session still accepts a plaintext BIP 78 body.
     #[test]
     fn classic_session_accepts_bip78_body() -> Result<(), BoxError> {
+        let unchecked = poll_classic_mailbox(&bip78_body())?;
+        assert_eq!(unchecked.state.original.psbt, PARSED_ORIGINAL_PSBT.clone());
+        assert_eq!(unchecked.session_context.reply_key, None);
+        Ok(())
+    }
+
+    /// Poll a classic session and answer with a mailbox holding `body`.
+    fn poll_classic_mailbox(body: &[u8]) -> Result<Receiver<UncheckedOriginalPayload>, BoxError> {
+        let persister = InMemoryPersister::default();
+        match process_classic_mailbox(body)?.save(&persister)? {
+            OptionalTransitionOutcome::Progress(unchecked) => Ok(unchecked),
+            OptionalTransitionOutcome::Stasis(_) => panic!("the mailbox holds an Original PSBT"),
+        }
+    }
+
+    /// Poll a classic session and process the answer of a mailbox holding `body`.
+    fn process_classic_mailbox(
+        body: &[u8],
+    ) -> Result<
+        MaybeFatalTransitionWithNoResults<
+            SessionEvent,
+            Receiver<UncheckedOriginalPayload>,
+            Receiver<Initialized>,
+            ProtocolError,
+        >,
+        BoxError,
+    > {
         let receiver = receiver(Initialized {});
         let (request, ohttp_ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
         let mut message = bhttp::Message::response(bhttp::StatusCode::OK);
-        message.write_content(bip78_body());
+        message.write_content(body);
         let mut bhttp = Vec::new();
         message.write_bhttp(bhttp::Mode::KnownLength, &mut bhttp)?;
         let response = payjoin_test_utils::ohttp_gateway_response(&request.body, &bhttp);
+        Ok(receiver.process_response(&response, ohttp_ctx))
+    }
+
+    /// A Message A that leaves out `v` is still v2, so output substitution stays enabled.
+    #[test]
+    fn message_a_without_v_is_v2() -> Result<(), BoxError> {
+        let reply = HpkeKeyPair::gen_keypair();
+        let body = format!("{ORIGINAL_PSBT}\n{QUERY_PARAMS}").into_bytes();
+        let message_a = crate::hpke::encrypt_message_a(
+            body,
+            reply.public_key(),
+            SHARED_CONTEXT.receiver_key.public_key(),
+        )?;
+
+        let unchecked = poll_classic_mailbox(&message_a)?;
+        assert_eq!(unchecked.session_context.reply_key.as_ref(), Some(reply.public_key()));
+        let params = &unchecked.state.original.params;
+        assert_eq!(params.v, Version::Two);
+        assert_eq!(params.output_substitution, OutputSubstitution::Enabled);
+        Ok(())
+    }
+
+    /// Arriving encrypted makes a Message A v2, but does not make an unknown `v` acceptable: the
+    /// receiver still refuses it as `version-unsupported` and closes the session.
+    #[test]
+    fn message_a_with_unknown_v_is_refused() -> Result<(), BoxError> {
+        let reply = HpkeKeyPair::gen_keypair();
+        let body = format!("{ORIGINAL_PSBT}\nv=3&{QUERY_PARAMS}").into_bytes();
+        let message_a = crate::hpke::encrypt_message_a(
+            body,
+            reply.public_key(),
+            SHARED_CONTEXT.receiver_key.public_key(),
+        )?;
 
         let persister = InMemoryPersister::default();
-        let unchecked = match receiver.process_response(&response, ohttp_ctx).save(&persister)? {
-            OptionalTransitionOutcome::Progress(unchecked) => unchecked,
-            OptionalTransitionOutcome::Stasis(_) => panic!("the mailbox holds a BIP 78 body"),
-        };
-        assert_eq!(unchecked.state.original.psbt, PARSED_ORIGINAL_PSBT.clone());
+        let err = process_classic_mailbox(&message_a)?
+            .save(&persister)
+            .expect_err("an unknown version is refused");
+        assert!(err.is_fatal(), "{err:?}");
+        let api_error = err.api_error().expect("the refusal is an api error");
+        assert_eq!(JsonReply::from(&api_error).to_json()["errorCode"], "version-unsupported");
+        assert_events(&persister, &[SessionEvent::Closed(SessionOutcome::Aborted)], true);
+        Ok(())
+    }
+
+    /// A plaintext body is BIP 78 even when it claims `v=2`, so output substitution is disabled.
+    #[test]
+    fn bip78_body_claiming_v2_is_v1() -> Result<(), BoxError> {
+        let body = format!("{ORIGINAL_PSBT}\nv=2&{QUERY_PARAMS}").into_bytes();
+
+        let unchecked = poll_classic_mailbox(&body)?;
         assert_eq!(unchecked.session_context.reply_key, None);
+        let params = &unchecked.state.original.params;
+        assert_eq!(params.v, Version::One);
+        assert_eq!(params.output_substitution, OutputSubstitution::Disabled);
         Ok(())
     }
 

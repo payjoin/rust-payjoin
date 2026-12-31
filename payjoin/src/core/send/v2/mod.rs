@@ -41,7 +41,7 @@ use super::*;
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
-use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse};
+use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse, Posted};
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
@@ -538,7 +538,9 @@ impl Sender<WithReplyKey> {
     ///
     /// This function decapsulates the response using the provided OHTTP context. A
     /// successful encapsulated response status indicates that the Original PSBT has been
-    /// accepted. Otherwise, it returns an error with the encapsulated response status code.
+    /// accepted. So does `409 Conflict`, which means the receiver's mailbox already holds a
+    /// message, such as one from an earlier post whose response was lost, so the sender keeps
+    /// polling. Otherwise, it returns an error with the encapsulated response status code.
     ///
     /// Returns a [`MaybeFatalTransition`] that, once successfully persisted, yields a
     /// [`Sender<PollingForProposal>`] to poll for the receiver's Payjoin proposal.
@@ -549,7 +551,7 @@ impl Sender<WithReplyKey> {
     ) -> MaybeFatalTransition<SessionEvent, Sender<PollingForProposal>, DecapsulationError, (), Self>
     {
         match process_post_res(response, post_ctx) {
-            Ok(()) => {}
+            Ok(Posted::Stored | Posted::Conflict) => {}
             Err(e) =>
                 if e.is_fatal() {
                     return MaybeFatalTransition::fatal(
@@ -684,35 +686,12 @@ impl Sender<PollingForProposal> {
             .expect("Could not parse url")
             .join(&mailbox.to_string())
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-        let reply_pk = HpkeKeyPair::from_secret_key(&self.session_context.reply_key).1;
-        let receiver_pk = self.session_context.pj_param.receiver_pubkey();
-        let body = match &self.session_context.pq {
-            // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
-            // poll looks like any other request, and its randomness comes from a fresh seed, not
-            // the session seed.
-            Some(pq) => {
-                use hpke::rand_core::RngCore;
-
-                let mut seed = [0; 32];
-                hpke::rand_core::OsRng.fill_bytes(&mut seed);
-                crate::pq::encrypt_message_a(
-                    Vec::new(),
-                    &reply_pk,
-                    receiver_pk,
-                    &pq.ek,
-                    seed,
-                    &mut hpke::rand_core::OsRng,
-                )
-                .map(|(message_a, _)| message_a)
-            }
-            None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
-        }
-        .map_err(InternalCreateRequestError::Hpke)?;
+        // A GET has no body, like the receiver's poll, so the directory cannot tell the two apart.
         let (body, ohttp_ctx) = ohttp_encapsulate(
             self.session_context.pj_param.ohttp_keys(),
             "GET",
             url.as_str(),
-            Some(&body),
+            None,
         )
         .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
@@ -984,6 +963,25 @@ mod test {
         Ok(())
     }
 
+    /// A conflict means the receiver's mailbox already holds a message, such as the Original
+    /// PSBT from an earlier post whose response was lost, so the sender goes on to poll.
+    #[test]
+    fn conflict_response_to_original_psbt_polls() -> Result<(), BoxError> {
+        let expiration = Time::from_now(Duration::from_secs(60))?;
+        let sender = create_sender_context(expiration)?;
+        let (req, ctx) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::CONFLICT.as_u16());
+        let persister = InMemoryPersister::default();
+
+        sender.process_response(&response, ctx).save(&persister)?;
+
+        let inner = persister.inner.lock().expect("Shouldn't be poisoned");
+        assert_eq!(inner.events, vec![SessionEvent::PostedOriginalPsbt()]);
+        assert!(!inner.is_closed);
+        Ok(())
+    }
+
     #[test]
     fn undecapsulatable_response_to_poll_is_transient() -> Result<(), BoxError> {
         let expiration = Time::from_now(Duration::from_secs(60))?;
@@ -1163,7 +1161,9 @@ mod test {
             &mut hpke::rand_core::OsRng,
         )?;
         let (request, ctx) = sender.create_poll_request(EXAMPLE_URL)?;
-        let (_, response) = answer_classic(&gateway, &request.body, 200, &message_b);
+        let (poll, response) = answer_classic(&gateway, &request.body, 200, &message_b);
+        assert_eq!(poll.control().method(), Some(&b"GET"[..]));
+        assert!(poll.content().is_empty(), "a poll has no body");
         match sender.process_response(&response, ctx).save(&persister)? {
             OptionalTransitionOutcome::Progress(proposal) =>
                 assert_eq!(proposal.unsigned_tx, PARSED_PAYJOIN_PROPOSAL.unsigned_tx),

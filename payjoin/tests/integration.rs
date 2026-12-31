@@ -1131,6 +1131,110 @@ mod integration {
             Ok(())
         }
 
+        /// A BIP 78 sender waiting on the directory gets a v2 receiver's error reply as its
+        /// response.
+        #[cfg(feature = "v1")]
+        #[tokio::test]
+        async fn v1_to_v2_error_reply() -> Result<(), BoxSendSyncError> {
+            init_tracing();
+            let mut services = TestServices::initialize().await?;
+            let result = tokio::select!(
+            err = services.take_ohttp_relay_handle() => panic!("Ohttp relay exited early: {:?}", err),
+            err = services.take_directory_handle() => panic!("Directory server exited early: {:?}", err),
+            res = do_v1_to_v2_error_reply(&services) => res
+            );
+
+            assert!(result.is_ok(), "v1 to v2 error reply failed: {:#?}", result.unwrap_err());
+
+            async fn do_v1_to_v2_error_reply(services: &TestServices) -> Result<(), BoxError> {
+                let (_bitcoind, sender, receiver) = init_bitcoind_sender_receiver(None, None)?;
+                let agent = services.http_agent();
+                services.wait_for_services_ready().await?;
+                let ohttp_keys = services.fetch_ohttp_keys().await?;
+                let recv_persister = InMemoryPersister::default();
+                let session = ReceiverBuilder::new(
+                    receiver.new_address()?,
+                    services.directory_url().as_str(),
+                    ohttp_keys,
+                )?
+                .build()
+                .save(&recv_persister)?;
+
+                let pj_uri = Uri::from_str(&session.pj_uri().to_string())
+                    .map_err(|e| e.to_string())?
+                    .assume_checked()
+                    .check_pj_supported()
+                    .map_err(|e| e.to_string())?;
+                let psbt = build_original_psbt(&sender, &pj_uri)?;
+                let req_ctx = payjoin::send::v1::SenderBuilder::new(psbt, pj_uri)
+                    .build_with_additional_fee(
+                        Amount::from_sat(10000),
+                        None,
+                        FeeRate::ZERO,
+                        false,
+                    )?;
+                let (Request { url, body, content_type, .. }, send_ctx) =
+                    req_ctx.create_v1_post_request();
+
+                let ohttp_relay = services.ohttp_relay_url().to_string();
+                let receiver_agent = agent.clone();
+                let receiver_loop = tokio::task::spawn(async move {
+                    let proposal = loop {
+                        let (req, ctx) = session.create_poll_request(&ohttp_relay)?;
+                        let response = receiver_agent
+                            .post(req.url)
+                            .header("Content-Type", req.content_type)
+                            .body(req.body)
+                            .send()
+                            .await?;
+                        if let OptionalTransitionOutcome::Progress(proposal) = session
+                            .clone()
+                            .process_response(&response.bytes().await?, ctx)
+                            .save(&recv_persister)?
+                        {
+                            break proposal;
+                        }
+                    };
+                    proposal
+                        .assume_interactive_receiver()
+                        .save(&recv_persister)?
+                        .check_inputs_not_owned(&mut |_| Ok(true))
+                        .save(&recv_persister)
+                        .expect_err("the receiver rejects an input it owns");
+                    let has_error = match replay_receiver_event_log(&recv_persister)?.0 {
+                        ReceiveSession::HasReplyableError(r) => r,
+                        session => panic!("Expected HasReplyableError, got {session:?}"),
+                    };
+                    let (req, ctx) = has_error.create_error_request(&ohttp_relay)?;
+                    let response = receiver_agent
+                        .post(req.url)
+                        .header("Content-Type", req.content_type)
+                        .body(req.body)
+                        .send()
+                        .await?;
+                    has_error
+                        .process_error_response(&response.bytes().await?, ctx)
+                        .save(&recv_persister)
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, BoxSendSyncError>(())
+                });
+
+                let response =
+                    agent.post(url).header("Content-Type", content_type).body(body).send().await?;
+                // The directory forwards the error reply with a 200 status.
+                assert_eq!(response.status(), StatusCode::OK);
+                match send_ctx.process_response(&response.bytes().await?) {
+                    Err(ResponseError::WellKnown(e)) =>
+                        assert_eq!(e.code(), payjoin::send::ErrorCode::Unavailable),
+                    res => panic!("Expected an unavailable error, got {res:?}"),
+                }
+                receiver_loop.await?.map_err(|e| e.to_string())?;
+                Ok(())
+            }
+
+            Ok(())
+        }
+
         fn handle_directory_proposal(
             receiver: &bitcoind::Client,
             proposal: Receiver<UncheckedOriginalPayload>,

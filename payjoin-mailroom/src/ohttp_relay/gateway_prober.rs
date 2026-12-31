@@ -626,7 +626,7 @@ impl Prober {
             }
         }
 
-        let declared = parse_alpn_encoded(&body).ok()?;
+        let declared = parse_alpn_encoded(&body).or_else(|_| parse_alpn_entry_count(&body)).ok()?;
         if purposes.any_of(&declared) {
             return Some(());
         }
@@ -704,33 +704,57 @@ impl Prober {
     }
 }
 
-/// Parses a u16 count followed by that many u8-length-prefixed entries.
+/// Parses a TLS ALPN protocol list (RFC 7301 section 3.1): a u16 byte length
+/// followed by that many bytes of u8-length-prefixed entries. The list and
+/// each entry must be non-empty.
 fn parse_alpn_encoded(input: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
     let mut input = input;
-    let count = usize::from(input.read_u16::<BigEndian>()?);
-    // Each entry takes at least its length byte, so a count larger than the
-    // remaining input is malformed and must not size an allocation.
-    if count > input.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Declared entry count exceeds the input",
-        ));
+    let len = usize::from(input.read_u16::<BigEndian>()?);
+    if len != input.len() {
+        return Err(invalid("Declared list length does not match the input"));
     }
-    let mut output: Vec<Vec<u8>> = Vec::with_capacity(count);
+    if input.is_empty() {
+        return Err(invalid("Empty protocol list"));
+    }
+    let mut output: Vec<Vec<u8>> = Vec::new();
 
-    for _ in 0..count {
-        let mut buf = vec![0u8; input.read_u8()?.into()];
+    while !input.is_empty() {
+        let entry_len = input.read_u8()?;
+        if entry_len == 0 {
+            return Err(invalid("Empty protocol name"));
+        }
+        let mut buf = vec![0u8; entry_len.into()];
         input.read_exact(&mut buf)?;
         output.push(buf);
     }
 
-    if !input.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Unexpected trailing data",
-        ));
-    }
+    Ok(output)
+}
 
+/// Parses the form directories served before they wrote [`parse_alpn_encoded`]'s:
+/// a u16 count of the entries, rather than their byte length, followed by
+/// entries that use up the input. Accepted so that a relay can still forward to
+/// a directory that has not upgraded. A list of non-empty entries never reads
+/// as both forms, since the count is less than the length.
+// TODO: remove once directories no longer serve the count form.
+fn parse_alpn_entry_count(input: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    let mut input = input;
+    let count = usize::from(input.read_u16::<BigEndian>()?);
+    let mut output: Vec<Vec<u8>> = Vec::new();
+    while !input.is_empty() {
+        let entry_len = input.read_u8()?;
+        if entry_len == 0 {
+            return Err(invalid("Empty protocol name"));
+        }
+        let mut buf = vec![0u8; entry_len.into()];
+        input.read_exact(&mut buf)?;
+        output.push(buf);
+    }
+    if output.is_empty() || output.len() != count {
+        return Err(invalid("Declared entry count does not match the input"));
+    }
     Ok(output)
 }
 
@@ -811,7 +835,7 @@ mod tests {
     use super::*;
     use crate::ohttp_relay::gateway_uri::RFC_9540_GATEWAY_PATH;
 
-    const BIP77_OPT_IN_RESPONSE: &[u8] = b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e";
+    const BIP77_OPT_IN_RESPONSE: &[u8] = b"\x00\x2b\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e";
     const TIMESTEP: Duration = Duration::from_secs(1); // only used with advance()
     const EPSILON: Duration = Duration::from_millis(1); // only used with advance()
 
@@ -1098,11 +1122,13 @@ mod tests {
 
     /// An `allowed_purposes` response listing `purposes`.
     fn purposes_response(purposes: &[&[u8]]) -> Vec<u8> {
-        let mut body = (purposes.len() as u16).to_be_bytes().to_vec();
+        let mut entries = Vec::new();
         for p in purposes {
-            body.push(p.len() as u8);
-            body.extend_from_slice(p);
+            entries.push(p.len() as u8);
+            entries.extend_from_slice(p);
         }
+        let mut body = (entries.len() as u16).to_be_bytes().to_vec();
+        body.extend_from_slice(&entries);
         body
     }
 
@@ -1661,11 +1687,7 @@ mod tests {
         assert!(result.is_err(), "null byte should not be valid");
 
         let result = parse_alpn_encoded(b"\x00\x00");
-        assert_eq!(
-            result.expect("a list of length 0 should parse without error").len(),
-            0,
-            "empty list should have len 0"
-        );
+        assert!(result.is_err(), "an empty list should be invalid");
 
         let result = parse_alpn_encoded(b"\x00\x00\x00");
         assert!(result.is_err(), "trailing data should be invalid");
@@ -1673,32 +1695,34 @@ mod tests {
         let result = parse_alpn_encoded(b"\x00\x01");
         assert!(result.is_err(), "a truncated list of length 1 should be invalid");
 
-        let result = parse_alpn_encoded(b"\x00\x01\x00")
-            .expect("a list with one empty element should parse without error");
-        assert_eq!(result.len(), 1, "should contain 1 element");
-        assert_eq!(result[0].len(), 0, "the single element should be of length 0");
+        let result = parse_alpn_encoded(b"\x00\x01\x00");
+        assert!(result.is_err(), "an empty entry should be invalid");
 
-        let result = parse_alpn_encoded(b"\x00\x01\x01a")
+        let result = parse_alpn_encoded(b"\x00\x02\x01a")
             .expect("a list with one element of length 1 should parse without error");
         assert_eq!(result.len(), 1, "should contain 1 element");
         assert_eq!(result[0].len(), 1, "element length should be 1");
         assert_eq!(result[0][0], b'a', "the element value should be the single byte 'a'");
 
-        let result = parse_alpn_encoded(b"\x00\x02\x01\x00\x00")
+        let result = parse_alpn_encoded(b"\x00\x04\x01\x00\x01b")
             .expect("list with two elements should parse correctly");
         assert_eq!(result.len(), 2, "two element list should be valid");
-        assert_eq!(result[0].len(), 1, "the first element should be a 1 byte long");
-        assert_eq!(result[0][0], 0, "the first element should be a null byte");
-        assert_eq!(result[1].len(), 0, "the second element should be empty");
+        assert_eq!(result[0], b"\x00", "the first element should be a null byte");
+        assert_eq!(result[1], b"b", "the second element should be the single byte 'b'");
+
+        let result = parse_alpn_encoded(b"\x00\x03\x01a\x00");
+        assert!(result.is_err(), "an empty entry after a valid one should be invalid");
+
+        let result = parse_alpn_encoded(b"\x00\x02\x02a");
+        assert!(result.is_err(), "an entry overrunning the list should be invalid");
 
         let result = parse_alpn_encoded(b"\xff\xff\x00");
-        assert!(result.is_err(), "a count larger than the input should be invalid");
+        assert!(result.is_err(), "a length larger than the input should be invalid");
 
-        let mut max_empty_entries = vec![0xff, 0xff];
-        max_empty_entries.resize(2 + usize::from(u16::MAX), 0);
-        let result = parse_alpn_encoded(&max_empty_entries)
-            .expect("a list of 65535 empty elements should parse without error");
-        assert_eq!(result.len(), usize::from(u16::MAX), "every declared element should be read");
+        // The entry-count form deployed before is not a valid list.
+        let count_form = b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e";
+        let result = parse_alpn_encoded(count_form);
+        assert!(result.is_err(), "a u16 entry count should be invalid");
 
         let result = parse_alpn_encoded(BIP77_OPT_IN_RESPONSE)
             .expect("stock BIP 77 opt in response should parse correctly");
@@ -1707,6 +1731,29 @@ mod tests {
             result[0], MAGIC_BIP77_PURPOSE,
             "the element should be the bip77 opt-in magic string"
         );
+    }
+
+    #[test]
+    fn test_parse_alpn_entry_count() {
+        let result =
+            parse_alpn_entry_count(b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e")
+                .expect("the count form directories served before should parse");
+        assert_eq!(result, [MAGIC_BIP77_PURPOSE.to_vec()]);
+
+        let result = parse_alpn_entry_count(b"\x00\x02\x01a\x01b").expect("two entries");
+        assert_eq!(result, [b"a".to_vec(), b"b".to_vec()]);
+
+        for (input, why) in [
+            (&b""[..], "empty input"),
+            (b"\x00\x00", "an empty list"),
+            (b"\x00\x02\x01a", "too few entries"),
+            (b"\x00\x01\x01a\x01b", "too many entries"),
+            (b"\x00\x01\x00", "an empty entry"),
+            (b"\x00\x01\x02a", "an entry overrunning the input"),
+            (BIP77_OPT_IN_RESPONSE, "the length form"),
+        ] {
+            assert!(parse_alpn_entry_count(input).is_err(), "{why} should be invalid");
+        }
     }
 
     // Probes run with the clock unpaused: a paused clock auto-advances to

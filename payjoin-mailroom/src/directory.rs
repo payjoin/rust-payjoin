@@ -289,17 +289,28 @@ impl<D: Db> Service<D> {
         }
     }
 
+    /// Store a message in a mailbox.
+    ///
+    /// Answers `200 OK` if the message is stored, or if the mailbox already
+    /// holds these exact bytes, so a client can repeat a request whose
+    /// response it lost. Answers `409 Conflict` if the mailbox holds
+    /// different bytes, which are kept. Answers `400 Bad Request` to an empty
+    /// body, which is not stored.
     async fn post_mailbox(&self, id: &str, body: Body) -> Result<Response<Body>, HandlerError> {
-        let none_response = Response::builder().status(StatusCode::OK).body(empty())?;
         let id = ShortId::from_str(id)?;
         let req = collect_body(body).await?;
+        if req.is_empty() {
+            return Err(HandlerError::BadRequest(anyhow::anyhow!("empty mailbox payload")));
+        }
         if req.len() > MAX_MAILBOX_PAYLOAD_BYTES {
             return Err(HandlerError::PayloadTooLarge);
         }
-        match self.db.post_v2_payload(&id, req.into()).await {
-            Ok(_) => Ok(none_response),
-            Err(e) => Err(handle_db_error(e)),
-        }
+        let status = match self.db.post_v2_payload(&id, req.into()).await {
+            Ok(Some(())) => StatusCode::OK,
+            Ok(None) => StatusCode::CONFLICT,
+            Err(e) => return Err(handle_db_error(e)),
+        };
+        Ok(Response::builder().status(status).body(empty())?)
     }
 
     async fn get_mailbox(&self, id: &str) -> Result<Response<Body>, HandlerError> {
@@ -335,7 +346,10 @@ impl<D: Db> Service<D> {
         let req = collect_body(body).await?;
 
         let body_str = std::str::from_utf8(&req).map_err(|e| HandlerError::BadRequest(e.into()))?;
-        self.check_v1_blocklist(body_str).await?;
+        // An error reply holds no addresses to screen, and isn't a PSBT to parse.
+        if !is_v1_error_reply(body_str) {
+            self.check_v1_blocklist(body_str).await?;
+        }
 
         match self.db.post_v1_response(&id, req.into()).await {
             Ok(_) => Ok(ok_response),
@@ -361,6 +375,10 @@ impl<D: Db> Service<D> {
             Ok(collected) => collected.to_bytes(),
             Err(_) => return Ok(bad_request_body_res),
         };
+        // An empty body is no PSBT, and BIP 77 has the directory refuse an empty POST.
+        if body_bytes.is_empty() {
+            return Ok(bad_request_body_res);
+        }
         let body_str = match String::from_utf8(body_bytes.to_vec()) {
             Ok(body_str) => body_str,
             Err(_) => return Ok(bad_request_body_res),
@@ -377,10 +395,14 @@ impl<D: Db> Service<D> {
             )));
         }
         let id = ShortId::from_str(id)?;
-        handle_peek(
-            self.db.post_v1_request_and_wait_for_response(&id, v2_compat_body.into()).await,
-            none_response,
-        )
+        match self.db.post_v1_request_and_wait_for_response(&id, v2_compat_body.into()).await {
+            // The mailbox holds a message or another sender's request, which
+            // this request must not displace.
+            Err(DbError::Occupied) => Ok(Response::builder()
+                .status(StatusCode::CONFLICT)
+                .body(full(V1_UNAVAILABLE_RES_JSON))?),
+            result => handle_peek(result, none_response),
+        }
     }
 
     async fn handle_ohttp_gateway_get(&self, query: &str) -> Result<Response<Body>, HandlerError> {
@@ -404,8 +426,11 @@ impl<D: Db> Service<D> {
     }
 
     async fn get_ohttp_allowed_purposes(&self) -> Response<Body> {
-        // Encode the magic string in the same format as a TLS ALPN protocol list (a
-        // U16BE length encoded list of U8 length encoded strings).
+        // Encode the magic string as a U16BE entry count, then each entry as a
+        // U8 length encoded string. RFC 7301 section 3.1, which BIP 77 uses,
+        // puts the list's byte length (0x002b) where the count is, but relays
+        // that have not upgraded read only the count.
+        // TODO: write the byte length once relays read both forms.
         //
         // The string is just "BIP77" followed by a UUID, that signals to relays
         // that this OHTTP gateway will accept any requests associated with this
@@ -442,7 +467,8 @@ fn handle_peek<E: SendableError>(
 ///
 /// Operational failures are the server's fault and must not be reported as
 /// a bad request. Reads turn `Timeout` and `AlreadyRead` into a timeout
-/// response before calling this, so here they are unexpected.
+/// response before calling this, and V1 posts answer `Occupied` themselves,
+/// so here they are unexpected.
 fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
     match e {
         DbError::Operational(err) =>
@@ -451,7 +477,7 @@ fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
             HandlerError::ServiceUnavailable(anyhow::Error::msg("mailbox storage at capacity")),
         DbError::V1SenderUnavailable =>
             HandlerError::SenderGone(anyhow::Error::msg("Sender is unavailable try a new request")),
-        DbError::Timeout(_) | DbError::AlreadyRead =>
+        DbError::Timeout(_) | DbError::AlreadyRead | DbError::Occupied =>
             HandlerError::InternalServerError(anyhow::anyhow!("Unexpected storage error: {e}")),
     }
 }
@@ -651,7 +677,9 @@ impl From<axum::http::Error> for HandlerError {
 
 impl From<ShortIdError> for HandlerError {
     fn from(_: ShortIdError) -> Self {
-        HandlerError::BadRequest(anyhow::anyhow!("mailbox ID must be 13 bech32 characters"))
+        HandlerError::BadRequest(anyhow::anyhow!(
+            "mailbox ID must be 13 uppercase bech32 characters ending in a zero bit"
+        ))
     }
 }
 
@@ -664,6 +692,10 @@ fn not_found() -> Response<Body> {
 fn empty() -> Body { Body::empty() }
 
 fn full<T: Into<Bytes>>(chunk: T) -> Body { Body::from(chunk.into()) }
+
+/// Whether a receiver's V1 response is BIP 78 error JSON rather than a
+/// proposal PSBT, whose base64 never starts with `{`.
+fn is_v1_error_reply(body: &str) -> bool { body.trim_start().starts_with('{') }
 
 enum ScreenResult {
     Blocked,
@@ -768,6 +800,23 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, V1_VERSION_UNSUPPORTED_RES_JSON);
+    }
+
+    #[tokio::test]
+    async fn post_v1_with_empty_body_returns_reject() {
+        let mut svc = test_service(Some(V1::new(None))).await;
+        let id = valid_short_id_path();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://localhost/{id}?v=1"))
+            .body(Body::empty())
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        let (status, body) = collect_body(res).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, V1_REJECT_RES_JSON);
     }
 
     #[tokio::test]
@@ -982,6 +1031,27 @@ mod tests {
         }
     }
 
+    /// Reposting the bytes a mailbox holds succeeds, so a client can repeat a
+    /// request whose response it lost. Posting different bytes is a conflict
+    /// and leaves the stored message in place.
+    #[tokio::test]
+    async fn mailbox_repost_succeeds_only_with_identical_bytes() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+        let payload = vec![0x42; 7680];
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &payload).await;
+        assert_eq!(status, StatusCode::OK, "an identical repost is not a conflict");
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &[0x43; 7680]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, content) = through_gateway(&mut svc, "GET", &path, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content, payload, "the first message is kept");
+    }
+
     /// The largest payload a client can fit in one request is stored and
     /// handed back intact.
     #[tokio::test]
@@ -1041,6 +1111,55 @@ mod tests {
 
         let (status, _) = through_gateway(&mut svc, "POST", "/not-a-mailbox", b"payload").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A GET is answered the same whether or not it carries a body, which
+    /// BIP 77 says a directory ignores.
+    #[tokio::test]
+    async fn mailbox_get_ignores_a_body() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, content) = through_gateway(&mut svc, "GET", &path, b"ignored").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content, b"payload");
+    }
+
+    /// An empty POST is refused and leaves the mailbox empty.
+    #[tokio::test]
+    async fn empty_mailbox_post_is_a_bad_request() {
+        let mut svc = test_service(None).await;
+        let path = format!("/{}", valid_short_id_path());
+
+        let (status, _) = through_gateway(&mut svc, "POST", &path, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+        assert_eq!(status, StatusCode::OK, "nothing was stored");
+    }
+
+    /// A Short ID that decodes to a mailbox's bytes but is not their one
+    /// encoding is refused, so that each mailbox has one path.
+    #[tokio::test]
+    async fn non_canonical_mailbox_id_is_a_bad_request() {
+        let mut svc = test_service(None).await;
+        let canonical = valid_short_id_path();
+        assert_eq!(canonical, "QQQQQQQQQQQQQ");
+
+        // The last bit set, an extra character, and lowercase
+        for id in ["QQQQQQQQQQQQP", "QQQQQQQQQQQQQQ", "qqqqqqqqqqqqq"] {
+            let path = format!("/{id}");
+            let (status, _) = through_gateway(&mut svc, "POST", &path, b"payload").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "POST {id}");
+            let (status, _) = through_gateway(&mut svc, "GET", &path, &[]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "GET {id}");
+        }
+
+        // Nothing was stored in the mailbox those IDs decode to
+        let path = format!("/{canonical}");
+        let (status, _) = through_gateway(&mut svc, "POST", &path, b"other").await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1105,6 +1224,28 @@ mod tests {
         let (status, body) = collect_body(res).await;
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, V1_UNAVAILABLE_RES_JSON);
+    }
+
+    #[tokio::test]
+    async fn post_v1_to_occupied_mailbox_returns_conflict() {
+        let mut svc = test_service(Some(V1::new(None))).await;
+        let id = valid_short_id_path();
+        svc.db
+            .post_v2_payload(&ShortId::from_str(&id).unwrap(), b"stored".to_vec())
+            .await
+            .expect("posting payload should succeed")
+            .expect("the mailbox should have been empty");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://localhost/{id}"))
+            .body(Body::from("base64-psbt"))
+            .unwrap();
+
+        let res = tower::Service::call(&mut svc, req).await.unwrap();
+        let (status, body) = collect_body(res).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body, V1_UNAVAILABLE_RES_JSON);
     }
 
@@ -1250,6 +1391,12 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, V1_REJECT_RES_JSON);
+    }
+
+    #[test]
+    fn v1_error_reply_is_told_from_a_psbt() {
+        assert!(is_v1_error_reply(r#"{"errorCode":"unavailable","message":"Receiver error"}"#));
+        assert!(!is_v1_error_reply(&make_test_psbt_base64("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")));
     }
 
     #[test]

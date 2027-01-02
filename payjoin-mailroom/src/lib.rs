@@ -681,20 +681,102 @@ mod tests {
         )
     }
 
-    async fn start_service(
+    /// A mailroom instance served over manual TLS (or, with `tls(false)`,
+    /// plain HTTP) for tests. It owns its storage dir and certificate, and
+    /// the builder exposes only the settings tests vary; everything else
+    /// matches `test_config`.
+    struct TestMailroom {
+        port: u16,
+        base_url: String,
+        client: Arc<reqwest::Client>,
         cert_der: Vec<u8>,
-        key_der: Vec<u8>,
-    ) -> (u16, tokio::task::JoinHandle<anyhow::Result<()>>, tempfile::TempDir) {
-        let tempdir = tempdir().unwrap();
-        let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-        let tls_config = test_tls_config(cert_der, key_der);
+        _handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+        _tempdir: tempfile::TempDir,
+    }
 
-        let (port, handle) =
-            serve_manual_tls(test_config(tempdir.path()), Some(tls_config), root_store, None)
+    #[derive(Default)]
+    struct TestMailroomBuilder {
+        tls: Option<bool>,
+        cert: Option<(Vec<u8>, Vec<u8>)>,
+        extra_allowed_purposes: Vec<String>,
+        pinned_gateways: Vec<String>,
+        #[cfg(feature = "access-control")]
+        blocked_ips: Vec<String>,
+    }
+
+    impl TestMailroom {
+        fn builder() -> TestMailroomBuilder { TestMailroomBuilder::default() }
+
+        /// Blocks until the service answers a readiness probe.
+        async fn wait_ready(&self) {
+            wait_for_service_ready(&self.base_url, self.client.clone())
                 .await
-                .unwrap();
-        (port, handle, tempdir)
+                .expect("service should become ready");
+        }
+    }
+
+    impl TestMailroomBuilder {
+        /// Serve over TLS (the default) or, with `false`, in the clear.
+        #[cfg(feature = "access-control")]
+        fn tls(mut self, tls: bool) -> Self {
+            self.tls = Some(tls);
+            self
+        }
+
+        /// Reuse a certificate and key, so several instances share roots a
+        /// single client trusts.
+        fn cert(mut self, cert_der: Vec<u8>, key_der: Vec<u8>) -> Self {
+            self.cert = Some((cert_der, key_der));
+            self
+        }
+
+        fn extra_allowed_purposes(mut self, purposes: Vec<String>) -> Self {
+            self.extra_allowed_purposes = purposes;
+            self
+        }
+
+        fn pinned_gateways(mut self, gateways: Vec<String>) -> Self {
+            self.pinned_gateways = gateways;
+            self
+        }
+
+        #[cfg(feature = "access-control")]
+        fn blocked_ips(mut self, blocked_ips: Vec<String>) -> Self {
+            self.blocked_ips = blocked_ips;
+            self
+        }
+
+        async fn start(self) -> TestMailroom {
+            let tls = self.tls.unwrap_or(true);
+            let (cert_der, key_der) = self.cert.unwrap_or_else(|| {
+                let cert = local_cert_key();
+                (cert.cert.der().to_vec(), cert.signing_key.serialize_der())
+            });
+
+            let tempdir = tempdir().unwrap();
+            let mut config = test_config(tempdir.path());
+            config.ohttp_relay.extra_allowed_purposes = self.extra_allowed_purposes;
+            config.ohttp_relay.pinned_gateways =
+                self.pinned_gateways.iter().map(|g| g.parse().unwrap()).collect();
+            #[cfg(feature = "access-control")]
+            if !self.blocked_ips.is_empty() {
+                config.access_control = Some(crate::config::AccessControlConfig {
+                    blocked_ips: self.blocked_ips,
+                    ..Default::default()
+                });
+            }
+
+            let tls_config = tls.then(|| test_tls_config(cert_der.clone(), key_der));
+            let mut root_store = RootCertStore::empty();
+            root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
+            let (port, handle) =
+                serve_manual_tls(config, tls_config, root_store, None).await.unwrap();
+
+            let client = Arc::new(http_agent(cert_der.clone()).unwrap());
+            let scheme = if tls { "https" } else { "http" };
+            let base_url = format!("{scheme}://localhost:{port}");
+            TestMailroom { port, base_url, client, cert_der, _handle: handle, _tempdir: tempdir }
+        }
     }
 
     /// Serves one request to `/health` from a fresh instance whose
@@ -702,29 +784,15 @@ mod tests {
     /// and reports the status it answered with.
     #[cfg(feature = "access-control")]
     async fn health_status(tls: bool, blocked_ips: &[&str]) -> axum::http::StatusCode {
-        let tempdir = tempdir().unwrap();
-        let mut config = test_config(tempdir.path());
-        config.access_control = Some(crate::config::AccessControlConfig {
-            blocked_ips: blocked_ips.iter().map(|ip| ip.to_string()).collect(),
-            ..Default::default()
-        });
+        let mailroom = TestMailroom::builder()
+            .tls(tls)
+            .blocked_ips(blocked_ips.iter().map(|ip| ip.to_string()).collect())
+            .start()
+            .await;
 
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-        let tls_config = match tls {
-            true => Some(test_tls_config(cert_der.clone(), key_der)),
-            false => None,
-        };
-        let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-
-        let (port, _handle) = serve_manual_tls(config, tls_config, root_store, None).await.unwrap();
-
-        let scheme = if tls { "https" } else { "http" };
-        http_agent(cert_der)
-            .unwrap()
-            .get(format!("{scheme}://localhost:{port}/health"))
+        mailroom
+            .client
+            .get(format!("{}/health", mailroom.base_url))
             .send()
             .await
             .expect("request should complete")
@@ -766,18 +834,11 @@ mod tests {
 
     #[tokio::test]
     async fn tls_handshake_negotiates_hybrid_post_quantum_key_exchange() {
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-
-        let (port, _handle, _tempdir) = start_service(cert_der.clone(), key_der).await;
-        let base_url = format!("https://localhost:{port}");
-        wait_for_service_ready(&base_url, Arc::new(http_agent(cert_der.clone()).unwrap()))
-            .await
-            .unwrap();
+        let mailroom = TestMailroom::builder().start().await;
+        mailroom.wait_ready().await;
 
         let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der)).unwrap();
+        root_store.add(CertificateDer::from(mailroom.cert_der.clone())).unwrap();
         let client_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -785,7 +846,7 @@ mod tests {
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
 
-        let tcp = tokio::net::TcpStream::connect(("localhost", port)).await.unwrap();
+        let tcp = tokio::net::TcpStream::connect(("localhost", mailroom.port)).await.unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let tls = connector.connect(server_name, tcp).await.expect("TLS handshake");
 
@@ -799,21 +860,15 @@ mod tests {
 
     #[tokio::test]
     async fn self_loop_request_is_rejected() {
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-
-        let (port, _handle, _tempdir) = start_service(cert_der.clone(), key_der).await;
-
-        let client = Arc::new(http_agent(cert_der.clone()).unwrap());
-        let base_url = format!("https://localhost:{}", port);
-        wait_for_service_ready(&base_url, client.clone()).await.unwrap();
+        let mailroom = TestMailroom::builder().start().await;
+        mailroom.wait_ready().await;
 
         // Make a request through the relay that targets this same instance's directory.
         // The path format is /{gateway_url} where gateway_url points back to ourselves.
-        let ohttp_req_url = format!("{base_url}/{base_url}");
+        let ohttp_req_url = format!("{0}/{0}", mailroom.base_url);
 
-        let response = client
+        let response = mailroom
+            .client
             .post(&ohttp_req_url)
             .header("Content-Type", "message/ohttp-req")
             .body(vec![0u8; 100])
@@ -830,27 +885,23 @@ mod tests {
 
     #[tokio::test]
     async fn cross_instance_request_is_accepted() {
+        // Both instances share one certificate, so the relay's client trusts
+        // the directory it is pointed at.
         let cert = local_cert_key();
         let cert_der = cert.cert.der().to_vec();
         let key_der = cert.signing_key.serialize_der();
 
-        let (relay_port, _relay_handle, _relay_tempdir) =
-            start_service(cert_der.clone(), key_der.clone()).await;
-        let (directory_port, _directory_handle, _directory_tempdir) =
-            start_service(cert_der.clone(), key_der).await;
-
-        let client = Arc::new(http_agent(cert_der).unwrap());
-        let relay_url = format!("https://localhost:{}", relay_port);
-        let directory_url = format!("https://localhost:{}", directory_port);
-
-        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
-        wait_for_service_ready(&directory_url, client.clone()).await.unwrap();
+        let relay = TestMailroom::builder().cert(cert_der.clone(), key_der.clone()).start().await;
+        let directory = TestMailroom::builder().cert(cert_der, key_der).start().await;
+        relay.wait_ready().await;
+        directory.wait_ready().await;
 
         // Make a request through the relay instance to the directory instance.
         // Since they're different instances with different sentinel tags, this should work.
-        let ohttp_req_url = format!("{}/{}", relay_url, directory_url);
+        let ohttp_req_url = format!("{}/{}", relay.base_url, directory.base_url);
 
-        let response = client
+        let response = relay
+            .client
             .post(&ohttp_req_url)
             .header("Content-Type", "message/ohttp-req")
             .body(vec![0u8; 100])
@@ -893,24 +944,13 @@ mod tests {
             .create_async()
             .await;
 
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-        let tempdir = tempdir().unwrap();
-        let mut config = test_config(tempdir.path());
-        config.ohttp_relay.extra_allowed_purposes = extra_allowed_purposes;
-        let tls_config = test_tls_config(cert_der.clone(), key_der);
-        let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-        let (port, _handle) =
-            serve_manual_tls(config, Some(tls_config), root_store, None).await.unwrap();
+        let mailroom =
+            TestMailroom::builder().extra_allowed_purposes(extra_allowed_purposes).start().await;
+        mailroom.wait_ready().await;
 
-        let client = Arc::new(http_agent(cert_der).unwrap());
-        let relay_url = format!("https://localhost:{port}");
-        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
-
-        let status = client
-            .post(format!("{relay_url}/{}", gateway.url()))
+        let status = mailroom
+            .client
+            .post(format!("{}/{}", mailroom.base_url, gateway.url()))
             .header("Content-Type", "message/ohttp-req")
             .body(vec![0u8; 100])
             .send()
@@ -952,26 +992,16 @@ mod tests {
             .create_async()
             .await;
 
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-        let tempdir = tempdir().unwrap();
-        let mut config = test_config(tempdir.path());
+        let mut builder = TestMailroom::builder();
         if pin {
-            config.ohttp_relay.pinned_gateways = vec![gateway.url().parse().unwrap()];
+            builder = builder.pinned_gateways(vec![gateway.url()]);
         }
-        let tls_config = test_tls_config(cert_der.clone(), key_der);
-        let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-        let (port, _handle) =
-            serve_manual_tls(config, Some(tls_config), root_store, None).await.unwrap();
+        let mailroom = builder.start().await;
+        mailroom.wait_ready().await;
 
-        let client = Arc::new(http_agent(cert_der).unwrap());
-        let relay_url = format!("https://localhost:{port}");
-        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
-
-        let status = client
-            .post(format!("{relay_url}/{}", gateway.url()))
+        let status = mailroom
+            .client
+            .post(format!("{}/{}", mailroom.base_url, gateway.url()))
             .header("Content-Type", "message/ohttp-req")
             .body(vec![0u8; 100])
             .send()
@@ -1092,25 +1122,15 @@ mod tests {
             .create_async()
             .await;
 
-        let cert = local_cert_key();
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-        let tempdir = tempdir().unwrap();
-        let mut config = test_config(tempdir.path());
-        config.ohttp_relay.extra_allowed_purposes =
-            vec![String::from_utf8(OTHER_PURPOSE.to_vec()).unwrap()];
-        let tls_config = test_tls_config(cert_der.clone(), key_der);
-        let mut root_store = RootCertStore::empty();
-        root_store.add(CertificateDer::from(cert_der.clone())).unwrap();
-        let (port, _handle) =
-            serve_manual_tls(config, Some(tls_config), root_store, None).await.unwrap();
+        let mailroom = TestMailroom::builder()
+            .extra_allowed_purposes(vec![String::from_utf8(OTHER_PURPOSE.to_vec()).unwrap()])
+            .start()
+            .await;
+        mailroom.wait_ready().await;
 
-        let client = Arc::new(http_agent(cert_der).unwrap());
-        let relay_url = format!("https://localhost:{port}");
-        wait_for_service_ready(&relay_url, client.clone()).await.unwrap();
-
-        let status = client
-            .post(format!("{relay_url}/{}", gateway.url()))
+        let status = mailroom
+            .client
+            .post(format!("{}/{}", mailroom.base_url, gateway.url()))
             .header("Content-Type", "message/ohttp-req")
             .body(vec![0u8; body_len])
             .send()

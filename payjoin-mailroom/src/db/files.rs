@@ -539,7 +539,7 @@ impl std::fmt::Display for Error {
             OverCapacity => "Database over capacity".fmt(f),
             AlreadyRead => "Mailbox payload already read".fmt(f),
             V1SenderUnavailable => "Sender no longer connected".fmt(f),
-            IO(e) => write!(f, "Internal Error: {e}"),
+            IO(_) => "Internal Error".fmt(f),
         }
     }
 }
@@ -556,6 +556,27 @@ mod tests {
 
     use crate::db::files::DiskStorage;
     use crate::db::{Db as DbTrait, Error as DbError, FilesDb};
+
+    /// Format an error the way a chain-aware printer such as anyhow's `{:#}`
+    /// does, so a repeated message in the source chain is visible.
+    fn format_chain(error: &dyn std::error::Error) -> String {
+        let mut formatted = error.to_string();
+        let mut source = error.source();
+        while let Some(error) = source {
+            formatted.push_str(": ");
+            formatted.push_str(&error.to_string());
+            source = error.source();
+        }
+        formatted
+    }
+
+    #[test]
+    fn io_error_reports_the_cause_once() {
+        let error = super::Error::IO(std::io::Error::other("disk full"));
+        assert_eq!(error.to_string(), "Internal Error");
+        assert_eq!(format_chain(&error), "Internal Error: disk full");
+        assert_eq!(format_chain(&error).matches("disk full").count(), 1);
+    }
 
     #[tokio::test]
     async fn test_disk_storage_initialization() -> std::io::Result<()> {

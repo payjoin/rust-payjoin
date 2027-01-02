@@ -35,8 +35,8 @@ impl<E: SendableError> std::fmt::Display for Error<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use Error::*;
         match &self {
-            Operational(error) => write!(f, "Db error: {error}"),
-            Timeout(timeout) => write!(f, "Timeout: {timeout}"),
+            Operational(_) => "Db error".fmt(f),
+            Timeout(_) => "Timeout".fmt(f),
             OverCapacity => "Database over capacity".fmt(f),
             AlreadyRead => "Mailbox payload already read".fmt(f),
             V1SenderUnavailable => "Sender no longer connected".fmt(f),
@@ -286,5 +286,33 @@ impl<D: Db> Db for MetricsDb<D> {
         let result = self.inner.post_v1_request_and_wait_for_response(mailbox_id, data).await?;
         self.metrics.record_db_entry(PayjoinVersion::One);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Format an error the way a chain-aware printer such as anyhow's `{:#}`
+    /// does, so a repeated message in the source chain is visible.
+    fn format_chain(error: &dyn std::error::Error) -> String {
+        let mut formatted = error.to_string();
+        let mut source = error.source();
+        while let Some(error) = source {
+            formatted.push_str(": ");
+            formatted.push_str(&error.to_string());
+            source = error.source();
+        }
+        formatted
+    }
+
+    #[test]
+    fn wrapped_errors_report_the_cause_once() {
+        let error = Error::<std::io::Error>::from(std::io::Error::other("disk full"));
+        assert_eq!(error.to_string(), "Db error");
+        assert_eq!(format_chain(&error), "Db error: disk full");
+        assert_eq!(format_chain(&error).matches("disk full").count(), 1);
+        // A variant with no wrapped source still renders its own message.
+        assert_eq!(Error::<std::io::Error>::OverCapacity.to_string(), "Database over capacity");
     }
 }

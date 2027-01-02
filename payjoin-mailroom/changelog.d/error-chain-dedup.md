@@ -1,0 +1,1 @@
+- Stop `db::Error` and the files backend `Error` from repeating the wrapped error's message in their source chain
